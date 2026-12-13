@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Executable entrypoint for the Collie FreeHand ACP plugin."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+_PLUGIN_DIR = Path(__file__).resolve().parent.parent
+if str(_PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_DIR))
+os.environ.setdefault("FREEHAND_PLUGIN_DIR", str(_PLUGIN_DIR))
+
+from freehand_acp import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

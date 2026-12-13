@@ -1,6 +1,7 @@
 {
   "plugins": [
     "templates/acp-agent/plugin.json",
-    "plugins/dsh/plugin.json"
+    "plugins/dsh/plugin.json",
+    "plugins/freehand/plugin.json"
   ]
 }

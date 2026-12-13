@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "id": "freehand",
+  "name": "FreeHand",
+  "subtitle": "Microsoft FreeHand ACP worker",
+  "description": "Run Microsoft FreeHand (freehand-ai) as a Collie ACP worker with model-aware protocol routing, dynamic model discovery, workspace snapshot guardrails, and isolated install/uninstall.",
+  "version": "0.1.0",
+  "kind": "bridge",
+  "author": "lihuanyu0w0",
+  "license": "MIT",
+  "repository": "https://github.com/lihuanyu0w0/collie-plugins",
+  "min_collie_version": "0.4.4",
+  "icon": "cpu",
+  "keywords": [
+    "acp",
+    "freehand",
+    "agent",
+    "anthropic",
+    "openai",
+    "openrouter"
+  ],
+  "requires": {
+    "os": ["linux", "darwin"],
+    "bins": ["python3"],
+    "min_versions": {
+      "python3": "3.10.0"
+    }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "none",
+    "network": [
+      "api.anthropic.com",
+      "api.openai.com",
+      "openrouter.ai"
+    ]
+  },
+  "agent_file": "agent.json",
+  "install_cmd": ["${PLUGIN_DIR}/scripts/install.sh"],
+  "update_cmd": ["${PLUGIN_DIR}/scripts/install.sh", "--upgrade"],
+  "uninstall_cmd": ["${PLUGIN_DIR}/scripts/uninstall.sh"],
+  "doctor_cmd": ["${PLUGIN_DIR}/bin/freehand-acp", "--doctor"]
+}

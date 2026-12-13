@@ -32,6 +32,7 @@ collie plugin validate --strict ./collie-plugins/templates/acp-agent
 ## Community plugins
 
 - [DeepSeek Harness (`dsh`)](plugins/dsh/README.md) — native ACP worker (requires Collie v0.4.4+).
+- [Microsoft FreeHand (`freehand`)](plugins/freehand/README.md) — minimalist ACP worker with model-aware protocol routing, dynamic `--models` discovery, workspace snapshot guardrails, and isolated install/uninstall (requires Collie v0.4.4+).
 
 ## Layout
 
@@ -39,6 +40,7 @@ collie plugin validate --strict ./collie-plugins/templates/acp-agent
 collie-plugins.json          # pack index for git installs
 templates/acp-agent/         # minimal ACP engine bridge template
 plugins/dsh/                 # DeepSeek Harness ACP bridge
+plugins/freehand/            # Microsoft FreeHand ACP bridge
 ```
 
 ## Contribute

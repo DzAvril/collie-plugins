@@ -1,0 +1,45 @@
+{
+  "id": "freehand",
+  "name": "FreeHand",
+  "subtitle": "Microsoft FreeHand ACP worker",
+  "description": "Microsoft FreeHand ACP worker with native protocol routing and workspace snapshot guardrails.",
+  "protocol": "acp",
+  "command": "collie-freehand-acp",
+  "args": [],
+  "models_command": ["--models", "--json"],
+  "model_flag": "--model",
+  "effort_flag": "--effort",
+  "default_effort": "high",
+  "supports_effort": true,
+  "send_config_set_model": false,
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "label": "Claude Opus 5.5",
+      "note": "Anthropic Messages",
+      "efforts": ["none", "low", "medium", "high", "max"],
+      "context_window": 1000000
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "label": "Claude Sonnet 5.5",
+      "note": "Anthropic Messages",
+      "efforts": ["none", "low", "medium", "high", "max"],
+      "context_window": 1000000
+    },
+    {
+      "id": "gpt-6.1-sol",
+      "label": "GPT-6.1 Sol",
+      "note": "OpenAI Responses",
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "context_window": 500000
+    },
+    {
+      "id": "gpt-6-astra",
+      "label": "GPT-6 Astra",
+      "note": "OpenAI Responses",
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "context_window": 272000
+    }
+  ]
+}
