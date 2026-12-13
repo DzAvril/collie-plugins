@@ -31,7 +31,7 @@ collie plugin validate --strict ./collie-plugins/templates/acp-agent
 
 ## Community plugins
 
-- [DeepSeek Harness (`dsh`)](plugins/dsh/README.md) — native ACP worker (requires the ACP v1.4 bridge compatibility changes in Collie).
+- [DeepSeek Harness (`dsh`)](plugins/dsh/README.md) — native ACP worker (requires Collie v0.4.4+).
 
 ## Layout
 

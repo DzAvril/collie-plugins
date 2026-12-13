@@ -4,7 +4,7 @@ Run [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) as a Col
 
 ## Requirements
 
-- Collie with plugin schema v2, based on v0.4.3 or later, **including the Layer A ACP v1.4 bridge compatibility changes**. The version in `plugin.json` is a lower bound, not a guarantee that a stock release contains Layer A. The bridge must support `session/resume`, `session/set_config_option`, grouped model options and their opaque values, `reasoning_effort`, tool-call permission details, and graceful `session/close` / EOF. Use a build in which `dsh` is not already a built-in engine; a built-in ID cannot be registered as an external ACP engine.
+- Collie v0.4.4+ (plugin schema v2 with ACP v1.4 bridge support, including `session/resume`, `session/set_config_option`, grouped model options and their opaque values, `reasoning_effort`, tool-call permission details, and graceful `session/close` / EOF). Use a build in which `dsh` is not already a built-in engine; a built-in ID cannot be registered as an external ACP engine.
 - DeepSeek Harness with its built-in ACP profile (developer preview; CLI and model availability may change). For `dsh` 0.2.2-rc.5, Node.js >= 24.9.0 is required. Install it on each machine that will run the worker, and ensure `dsh` is on the Collie node's `PATH`:
 
   ```bash
@@ -14,7 +14,7 @@ Run [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) as a Col
 
 ## Authentication
 
-Set `DEEPSEEK_API_KEY` in the environment of the Collie node that launches `dsh`, or configure the DeepSeek key in DeepSeek Harness (`dsh web`, Settings → Models). DSH stores its local credential in `~/.dsh/.credentials.yaml` (`$DSH_HOME/.credentials.yaml` when `DSH_HOME` is set). In DSH 0.2.2-rc.5 the saved credential takes precedence; the environment is a fallback when no saved value exists (older preview releases used different precedence). See the [DSH model configuration guide](https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/guide/providers.md). Configure a key before starting a worker: DSH hides the API-key provider’s selectable model catalog while credentials are missing. Do not put real keys in either plugin JSON file or commit personal DSH settings.
+Set `DEEPSEEK_API_KEY` in the environment of the Collie node that launches `dsh`, or configure the DeepSeek key in DeepSeek Harness (`dsh web`, Settings → Models). DSH stores its local credential in `~/.dsh/.credentials.yaml` (`$DSH_HOME/.credentials.yaml` when `DSH_HOME` is set). In DSH 0.2.2-rc.5 the saved credential takes precedence; the environment is a fallback when no saved value exists (older preview releases used different precedence). See the [DSH model configuration guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md). Configure a key before starting a worker: DSH hides the API-key provider’s selectable model catalog while credentials are missing. Do not put real keys in either plugin JSON file or commit personal DSH settings.
 
 ## Validate and install
 
