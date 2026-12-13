@@ -3,8 +3,8 @@
   "id": "freehand",
   "name": "FreeHand",
   "subtitle": "Microsoft FreeHand ACP worker",
-  "description": "Run Microsoft FreeHand (freehand-ai) as a Collie ACP worker with model-aware protocol routing, dynamic model discovery, workspace snapshot guardrails, and isolated install/uninstall.",
-  "version": "0.1.0",
+  "description": "Run Microsoft FreeHand (freehand-ai) as a Collie ACP worker with Web UI custom endpoint configuration, model-aware protocol routing, dynamic model discovery, workspace snapshot guardrails, and isolated install/uninstall.",
+  "version": "0.2.0",
   "kind": "bridge",
   "author": "lihuanyu0w0",
   "license": "MIT",
@@ -35,6 +35,83 @@
       "openrouter.ai"
     ]
   },
+  "config_file": "${COLLIE_DIR}/freehand/config.json",
+  "config_schema": [
+    {
+      "key": "api_base",
+      "label": "API Base URL",
+      "type": "string",
+      "help": "Custom gateway or provider base URL (e.g. https://api.example.com/v1). Trailing /v1 is stripped automatically for Anthropic Messages and normalized with /v1 for OpenAI Responses/Chat. Leave blank for direct upstream defaults."
+    },
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "secret",
+      "env": "FREEHAND_API_KEY",
+      "help": "Stored only in 0600 ~/.collie/secrets.json under plugin:freehand (never written to config.json, logs, or CLI argv). Leave blank to reuse an existing environment variable."
+    },
+    {
+      "key": "default_model",
+      "label": "Default Model ID",
+      "type": "string",
+      "help": "Default model ID when no --model is specified (e.g. claude-opus-5-5, gpt-6.1-sol, or provider/model-id)."
+    },
+    {
+      "key": "provider",
+      "label": "Protocol Mode",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "Auto (route by model family)" },
+        { "value": "anthropic", "label": "Anthropic Messages" },
+        { "value": "openai-responses", "label": "OpenAI Responses" },
+        { "value": "openai-chat", "label": "OpenAI-Compatible Chat" },
+        { "value": "openrouter", "label": "OpenRouter" },
+        { "value": "gateway", "label": "Multi-Protocol Gateway" }
+      ],
+      "help": "Wire protocol routing. Auto selects Anthropic Messages for Claude models and OpenAI Responses for GPT/o-series models."
+    },
+    {
+      "key": "default_effort",
+      "label": "Default Reasoning Effort",
+      "type": "select",
+      "default": "high",
+      "options": [
+        { "value": "high", "label": "High (default)" },
+        { "value": "medium", "label": "Medium" },
+        { "value": "low", "label": "Low" },
+        { "value": "none", "label": "None (disable thinking)" },
+        { "value": "xhigh", "label": "Extra High (xhigh)" },
+        { "value": "max", "label": "Max" }
+      ],
+      "help": "Default reasoning effort when --effort is not passed. Choose 'none' to natively disable thinking on Anthropic/Chat endpoints."
+    },
+    {
+      "key": "api_key_env",
+      "label": "API Key Env Var (Optional)",
+      "type": "string",
+      "help": "Optional existing host environment variable name (e.g. GATEWAY_API_KEY) to reuse without re-entering an API key above."
+    },
+    {
+      "key": "discover_models",
+      "label": "Auto-Discover Models",
+      "type": "boolean",
+      "default": true,
+      "help": "Automatically query /models (3s timeout with graceful fallback) when a custom API Base URL and credentials are configured."
+    },
+    {
+      "key": "workspace_guard",
+      "label": "Workspace Snapshot Guardrail",
+      "type": "select",
+      "default": "strict",
+      "options": [
+        { "value": "strict", "label": "Strict (block large non-git directories)" },
+        { "value": "warn", "label": "Warn (log warning and continue)" },
+        { "value": "off", "label": "Off" }
+      ],
+      "help": "Protects against per-turn /undo git snapshot stalls in large non-git aggregation workspaces."
+    }
+  ],
   "agent_file": "agent.json",
   "install_cmd": ["${PLUGIN_DIR}/scripts/install.sh"],
   "update_cmd": ["${PLUGIN_DIR}/scripts/install.sh", "--upgrade"],

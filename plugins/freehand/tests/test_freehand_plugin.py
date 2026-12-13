@@ -49,7 +49,9 @@ def _write_fake_freehand(
             f"Path({str(record_file)!r}).write_text(json.dumps({{"
             "'argv': sys.argv[1:], "
             "'cwd': os.getcwd(), "
-            "'freehand_home': os.environ.get('FREEHAND_HOME', '')"
+            "'freehand_home': os.environ.get('FREEHAND_HOME', ''), "
+            "'freehand_api_key': os.environ.get('FREEHAND_API_KEY', ''), "
+            "'gateway_api_key': os.environ.get('GATEWAY_API_KEY', '')"
             "}), encoding='utf-8')\n"
         )
     script = (
@@ -124,11 +126,40 @@ class ManifestAndLayoutTests(unittest.TestCase):
 
         self.assertEqual(plugin["schema_version"], 2)
         self.assertEqual(plugin["id"], "freehand")
+        self.assertEqual(plugin["version"], "0.2.0")
         self.assertEqual(plugin["kind"], "bridge")
+        self.assertEqual(plugin["config_file"], "${COLLIE_DIR}/freehand/config.json")
         self.assertEqual(plugin["agent_file"], "agent.json")
         self.assertEqual(plugin["permissions"]["access"], "read_write")
         self.assertEqual(plugin["permissions"]["write_confirmation"], "none")
         self.assertIn("plugins/freehand/plugin.json", pack["plugins"])
+
+        schema_by_key = {f["key"]: f for f in plugin["config_schema"]}
+        self.assertEqual(
+            list(schema_by_key.keys()),
+            [
+                "api_base",
+                "api_key",
+                "default_model",
+                "provider",
+                "default_effort",
+                "api_key_env",
+                "discover_models",
+                "workspace_guard",
+            ],
+        )
+        self.assertEqual(schema_by_key["api_key"]["type"], "secret")
+        self.assertEqual(schema_by_key["api_key"]["env"], "FREEHAND_API_KEY")
+        self.assertEqual(schema_by_key["provider"]["type"], "select")
+        self.assertEqual(
+            [o["value"] for o in schema_by_key["provider"]["options"]],
+            ["auto", "anthropic", "openai-responses", "openai-chat", "openrouter", "gateway"],
+        )
+        self.assertEqual(schema_by_key["default_effort"]["type"], "select")
+        self.assertIn("none", [o["value"] for o in schema_by_key["default_effort"]["options"]])
+        self.assertEqual(schema_by_key["discover_models"]["type"], "boolean")
+        self.assertTrue(schema_by_key["discover_models"]["default"])
+        self.assertEqual(schema_by_key["workspace_guard"]["default"], "strict")
 
         self.assertEqual(agent["id"], "freehand")
         self.assertEqual(agent["protocol"], "acp")
@@ -136,6 +167,7 @@ class ManifestAndLayoutTests(unittest.TestCase):
         self.assertEqual(agent["models_command"], ["--models", "--json"])
         self.assertEqual(agent["model_flag"], "--model")
         self.assertEqual(agent["effort_flag"], "--effort")
+        self.assertNotIn("default_effort", agent)
         self.assertTrue(agent["supports_effort"])
         self.assertFalse(agent["send_config_set_model"])
         self.assertTrue(agent["models"])
@@ -732,6 +764,69 @@ class SandboxInstallUninstallTests(unittest.TestCase):
             self.assertFalse(state_dir.exists())
             self.assertFalse((sandbox_home / ".freehand").exists())
 
+    def test_uninstall_preserves_config_by_default_and_purge_removes_it_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sandbox_home = root / "home"
+            collie_dir = sandbox_home / ".collie"
+            cfg_dir = collie_dir / "freehand"
+            cfg_dir.mkdir(parents=True)
+            cfg_file = cfg_dir / "config.json"
+            cfg_file.write_text(json.dumps({"api_base": "https://api.example.com/v1"}), encoding="utf-8")
+            cfg_file.chmod(0o600)
+            state_dir = collie_dir / "plugins" / "freehand" / ".state"
+            bin_dir = root / "bin"
+            wheel = _build_fake_freehand_wheel(root)
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(sandbox_home),
+                "COLLIE_DIR": str(collie_dir),
+            }
+
+            subprocess.run(
+                [
+                    str(INSTALL_SH),
+                    "--installer",
+                    "venv",
+                    "--python",
+                    sys.executable,
+                    "--state-dir",
+                    str(state_dir),
+                    "--bin-dir",
+                    str(bin_dir),
+                    "--package",
+                    str(wheel),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+
+            # Default uninstall keeps ~/.collie/freehand/config.json intact (matches Collie keep_config=1).
+            subprocess.run(
+                [str(UNINSTALL_SH), "--state-dir", str(state_dir), "--bin-dir", str(bin_dir)],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertFalse((bin_dir / "collie-freehand-acp").exists())
+            self.assertFalse(state_dir.exists())
+            self.assertTrue(cfg_file.is_file())
+
+            # --purge removes ~/.collie/freehand/config.json and empty parent dir cleanly.
+            subprocess.run(
+                [str(UNINSTALL_SH), "--state-dir", str(state_dir), "--bin-dir", str(bin_dir), "--purge"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertFalse(cfg_file.exists())
+            self.assertFalse(cfg_dir.exists())
+            self.assertFalse((sandbox_home / ".freehand").exists())
+
     def test_install_and_uninstall_refuse_to_touch_unmanaged_shim(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -777,6 +872,605 @@ class SandboxInstallUninstallTests(unittest.TestCase):
             self.assertIn("leaving untouched", uninst.stderr)
             self.assertTrue(foreign.is_file())
             self.assertIn("custom-user-script", foreign.read_text(encoding="utf-8"))
+
+
+class ConfigSecretsAndEndpointTests(unittest.TestCase):
+    def _setup_collie_config(
+        self,
+        root: Path,
+        *,
+        config: dict[str, object] | None = None,
+        secrets: dict[str, object] | None = None,
+    ) -> Path:
+        collie_dir = root / "collie-home"
+        if config is not None:
+            cfg_path = collie_dir / "freehand" / "config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps(config), encoding="utf-8")
+            cfg_path.chmod(0o600)
+        if secrets is not None:
+            sec_path = collie_dir / "secrets.json"
+            sec_path.parent.mkdir(parents=True, exist_ok=True)
+            sec_path.write_text(json.dumps(secrets), encoding="utf-8")
+            sec_path.chmod(0o600)
+        return collie_dir
+
+    def test_precedence_cli_over_env_over_config_and_secrets_zero_argv_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            (repo / ".git").mkdir(parents=True)
+            record = root / "invoked.json"
+            fake_bin = _write_fake_freehand(root / "freehand", record_file=record)
+            secret_token = "sk-test-vault-secret-99887766"
+            collie_dir = self._setup_collie_config(
+                root,
+                config={
+                    "api_base": "https://api.example.com/v1",
+                    "default_model": "claude-opus-5-5",
+                    "provider": "auto",
+                    "default_effort": "none",
+                    "discover_models": False,
+                    "workspace_guard": "warn",
+                },
+                secrets={"plugin:freehand": {"api_key": secret_token}},
+            )
+
+            base_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "user-home"),
+                "COLLIE_DIR": str(collie_dir),
+                "FREEHAND_BIN": str(fake_bin),
+                "FREEHAND_PLUGIN_STATE_DIR": str(root / "state"),
+                # Unrelated host key must NOT hijack plugin:freehand secret.
+                "ANTHROPIC_API_KEY": "sk-ant-host-other",
+            }
+
+            # 1) Pure config.json + secrets.json launch:
+            #    - Anthropic strips trailing /v1
+            #    - effort=none flows from config.json
+            #    - secret injected ONLY via FREEHAND_API_KEY child env, never argv/stdout/stderr
+            proc = subprocess.run(
+                [sys.executable, str(WRAPPER_BIN), "--cwd", str(repo)],
+                capture_output=True,
+                text=True,
+                env=base_env,
+                check=True,
+            )
+            self.assertNotIn(secret_token, proc.stdout)
+            self.assertNotIn(secret_token, proc.stderr)
+            captured = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual(
+                captured["argv"],
+                [
+                    "--provider",
+                    "anthropic",
+                    "--api-base",
+                    "https://api.example.com",
+                    "--api-key-env",
+                    "FREEHAND_API_KEY",
+                    "--model",
+                    "claude-opus-5-5",
+                    "--effort",
+                    "none",
+                    "acp",
+                ],
+            )
+            self.assertEqual(captured["freehand_api_key"], secret_token)
+            self.assertNotIn(secret_token, " ".join(captured["argv"]))
+
+            # 2) Explicit env vars override config.json + secrets.json.
+            env_override = {
+                **base_env,
+                "FREEHAND_API_BASE": "https://override.example.com",
+                "FREEHAND_MODEL": "gpt-6.1-sol",
+                "FREEHAND_EFFORT": "medium",
+                "FREEHAND_API_KEY": "sk-env-override-112233",
+            }
+            subprocess.run(
+                [sys.executable, str(WRAPPER_BIN), "--cwd", str(repo)],
+                capture_output=True,
+                text=True,
+                env=env_override,
+                check=True,
+            )
+            captured_env = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual(
+                captured_env["argv"],
+                [
+                    "--provider",
+                    "openai-responses",
+                    "--api-base",
+                    "https://override.example.com/v1",
+                    "--api-key-env",
+                    "FREEHAND_API_KEY",
+                    "--model",
+                    "gpt-6.1-sol",
+                    "--effort",
+                    "medium",
+                    "acp",
+                ],
+            )
+            self.assertEqual(captured_env["freehand_api_key"], "sk-env-override-112233")
+
+            # 3) CLI args override BOTH explicit env vars and config.json.
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(WRAPPER_BIN),
+                    "--cwd",
+                    str(repo),
+                    "--model",
+                    "provider/custom-chat-model",
+                    "--effort",
+                    "low",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_override,
+                check=True,
+            )
+            captured_cli = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual(
+                captured_cli["argv"],
+                [
+                    "--provider",
+                    "openai-chat",
+                    "--api-base",
+                    "https://override.example.com/v1",
+                    "--api-key-env",
+                    "FREEHAND_API_KEY",
+                    "--model",
+                    "provider/custom-chat-model",
+                    "--effort",
+                    "low",
+                    "acp",
+                ],
+            )
+
+    def test_api_key_env_fallback_and_validation_never_echoes_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            collie_dir = self._setup_collie_config(
+                root,
+                config={
+                    "api_base": "https://gateway.example.com",
+                    "default_model": "gpt-6.1-sol",
+                    "api_key_env": "GATEWAY_API_KEY",
+                    "discover_models": False,
+                },
+            )
+            env = {
+                "COLLIE_DIR": str(collie_dir),
+                "GATEWAY_API_KEY": "gw-fallback-secret-555",
+            }
+            route = freehand_acp.resolve_route(None, env)
+            self.assertEqual(route.provider, "openai-responses")
+            self.assertEqual(route.api_base, "https://gateway.example.com/v1")
+            self.assertEqual(route.api_key_env, "GATEWAY_API_KEY")
+
+            # Adding plugin:freehand secret overrides config.json api_key_env fallback.
+            self._setup_collie_config(root, secrets={"plugin:freehand": {"api_key": "sk-vault-wins"}})
+            route_secret = freehand_acp.resolve_route(None, env)
+            self.assertEqual(route_secret.api_key_env, "FREEHAND_API_KEY")
+
+            # Explicit FREEHAND_API_KEY_ENV overrides both secrets.json and config.json.
+            route_env = freehand_acp.resolve_route(
+                None,
+                {**env, "FREEHAND_API_KEY_ENV": "GATEWAY_API_KEY"},
+            )
+            self.assertEqual(route_env.api_key_env, "GATEWAY_API_KEY")
+
+            # Accidentally putting a raw secret in api_key_env raises ValueError without echoing the secret.
+            bad_secret = "sk-raw-key-pasted-into-env-name-987654"
+            bad_collie = self._setup_collie_config(
+                root / "bad",
+                config={"api_key_env": bad_secret},
+            )
+            with self.assertRaises(ValueError) as ctx:
+                freehand_acp.resolve_route("gpt-6.1-sol", {"COLLIE_DIR": str(bad_collie)})
+            self.assertNotIn(bad_secret, str(ctx.exception))
+
+    def test_url_normalization_for_anthropic_and_openai_protocols(self) -> None:
+        # Anthropic strips /v1 and endpoint suffixes.
+        for raw, expected in (
+            ("https://api.example.com/v1", "https://api.example.com"),
+            ("https://api.example.com/v1/", "https://api.example.com"),
+            ("https://api.example.com/v1/messages", "https://api.example.com"),
+            ("https://api.example.com/proxy/v1", "https://api.example.com/proxy"),
+            ("https://api.example.com", "https://api.example.com"),
+        ):
+            r = freehand_acp.resolve_route("claude-opus-5-5", {"FREEHAND_API_BASE": raw})
+            self.assertEqual(r.provider, "anthropic", msg=raw)
+            self.assertEqual(r.api_base, expected, msg=raw)
+
+        # OpenAI Responses & Chat normalize bare/prefix URLs with /v1 and preserve existing version paths.
+        for raw, expected in (
+            ("https://api.example.com", "https://api.example.com/v1"),
+            ("https://api.example.com/", "https://api.example.com/v1"),
+            ("https://api.example.com/proxy", "https://api.example.com/proxy/v1"),
+            ("https://api.example.com/v1", "https://api.example.com/v1"),
+            ("https://api.example.com/v1/responses", "https://api.example.com/v1"),
+            ("https://api.example.com/v1/chat/completions", "https://api.example.com/v1"),
+            ("https://api.example.com/v1/messages", "https://api.example.com/v1"),
+            ("https://api.example.com/api/v3", "https://api.example.com/api/v3"),
+            ("https://api.example.com/v1beta/openai", "https://api.example.com/v1beta/openai"),
+        ):
+            r_oai = freehand_acp.resolve_route("gpt-6.1-sol", {"FREEHAND_API_BASE": raw})
+            self.assertEqual(r_oai.provider, "openai-responses", msg=raw)
+            self.assertEqual(r_oai.api_base, expected, msg=raw)
+
+            r_chat = freehand_acp.resolve_route(
+                "gpt-6.1-sol",
+                {"FREEHAND_PROVIDER": "openai-chat", "FREEHAND_API_BASE": raw},
+            )
+            self.assertEqual(r_chat.provider, "openai-chat", msg=raw)
+            self.assertEqual(r_chat.api_base, expected, msg=raw)
+
+    def test_effort_none_exposed_for_anthropic_and_chat_models_from_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            collie_dir = self._setup_collie_config(
+                root,
+                config={
+                    "api_base": "https://api.example.com/v1",
+                    "default_model": "claude-opus-5-5",
+                    "provider": "auto",
+                    "default_effort": "none",
+                    "discover_models": False,
+                },
+                secrets={"plugin:freehand": {"api_key": "sk-test-key"}},
+            )
+            payload = freehand_acp.build_models_payload({"COLLIE_DIR": str(collie_dir)})
+            self.assertEqual(payload["default_model"], "claude-opus-5-5")
+            self.assertEqual(payload["default_effort"], "none")
+            self.assertIn("none", payload["efforts"])
+            by_id = {m["id"]: m for m in payload["models"]}
+            self.assertIn("none", by_id["claude-opus-5-5"]["efforts"])
+
+            # Even OpenAI-named models expose `none` when routed via openai-chat.
+            chat_payload = freehand_acp.build_models_payload({
+                "COLLIE_DIR": str(collie_dir),
+                "FREEHAND_PROVIDER": "openai-chat",
+                "FREEHAND_MODELS": "gpt-6.1-sol,provider/model-id",
+            })
+            self.assertEqual(chat_payload["default_effort"], "none")
+            for item in chat_payload["models"]:
+                self.assertEqual(item["note"], "OpenAI-Compatible Chat")
+                self.assertIn("none", item["efforts"])
+
+    def test_models_auto_discovery_retries_bearer_and_x_api_key_and_keeps_default_model(self) -> None:
+        # Case 1: Anthropic route where gateway /v1/models rejects x-api-key (401) and accepts Bearer.
+        seen_attempts: list[dict[str, str]] = []
+
+        class BearerOnlyHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                seen_attempts.append(hdrs)
+                if hdrs.get("authorization") != "Bearer sk-vault-token":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                body = json.dumps({"data": [{"id": "claude-sonnet-5-5"}, {"id": "gpt-6.1-sol"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server1 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BearerOnlyHandler)
+        port1 = server1.server_address[1]
+        threading.Thread(target=server1.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                collie_dir = self._setup_collie_config(
+                    Path(tmp),
+                    config={
+                        "api_base": f"http://127.0.0.1:{port1}/v1",
+                        "default_model": "claude-opus-5-5",
+                        "provider": "auto",
+                        "default_effort": "none",
+                        "discover_models": True,
+                    },
+                    secrets={"plugin:freehand": {"api_key": "sk-vault-token"}},
+                )
+                # Notice: no FREEHAND_DISCOVER_MODELS env needed; auto-enabled for custom api_base + key.
+                payload = freehand_acp.build_models_payload({"COLLIE_DIR": str(collie_dir)})
+        finally:
+            server1.shutdown()
+            server1.server_close()
+
+        self.assertEqual(len(seen_attempts), 2)
+        self.assertEqual(seen_attempts[0].get("x-api-key"), "sk-vault-token")
+        self.assertEqual(seen_attempts[1].get("authorization"), "Bearer sk-vault-token")
+        # Configured default_model is always inserted and selected as default even if absent from /models.
+        self.assertEqual(payload["default_model"], "claude-opus-5-5")
+        self.assertEqual(payload["default_effort"], "none")
+        self.assertEqual([m["id"] for m in payload["models"]], ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6.1-sol"])
+
+        # Case 2: OpenAI/Chat route where gateway /v1/models rejects Bearer (403) and accepts x-api-key.
+        seen_attempts_2: list[dict[str, str]] = []
+
+        class XApiKeyOnlyHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                seen_attempts_2.append(hdrs)
+                if hdrs.get("x-api-key") != "sk-xkey-token":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                body = json.dumps({"data": [{"id": "provider/model-alpha"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), XApiKeyOnlyHandler)
+        port2 = server2.server_address[1]
+        threading.Thread(target=server2.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                collie_dir = self._setup_collie_config(
+                    Path(tmp),
+                    config={
+                        "api_base": f"http://127.0.0.1:{port2}",
+                        "default_model": "provider/model-alpha",
+                        "provider": "openai-chat",
+                    },
+                    secrets={"plugin:freehand": {"api_key": "sk-xkey-token"}},
+                )
+                payload2 = freehand_acp.build_models_payload({"COLLIE_DIR": str(collie_dir)})
+        finally:
+            server2.shutdown()
+            server2.server_close()
+
+        self.assertEqual(len(seen_attempts_2), 2)
+        self.assertEqual(seen_attempts_2[0].get("authorization"), "Bearer sk-xkey-token")
+        self.assertEqual(seen_attempts_2[1].get("x-api-key"), "sk-xkey-token")
+        self.assertEqual(payload2["default_model"], "provider/model-alpha")
+        self.assertEqual([m["id"] for m in payload2["models"]], ["provider/model-alpha"])
+
+    def test_models_discovery_graceful_fallback_on_error_or_disabled(self) -> None:
+        hit_count = 0
+
+        class ErrorHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                nonlocal hit_count
+                hit_count += 1
+                self.send_response(500)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ErrorHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                collie_dir = self._setup_collie_config(
+                    Path(tmp),
+                    config={
+                        "api_base": f"http://127.0.0.1:{port}/v1",
+                        "default_model": "custom/fallback-model",
+                        "discover_models": True,
+                    },
+                    secrets={"plugin:freehand": {"api_key": "sk-test-token"}},
+                )
+                # HTTP 500 falls back cleanly and preserves default_model at index 0.
+                payload = freehand_acp.build_models_payload({"COLLIE_DIR": str(collie_dir)})
+                self.assertEqual(hit_count, 1)
+                self.assertEqual(payload["default_model"], "custom/fallback-model")
+                self.assertEqual(payload["models"][0]["id"], "custom/fallback-model")
+                self.assertGreater(len(payload["models"]), 1)
+
+                # Explicit FREEHAND_DISCOVER_MODELS=0 overrides config.json discover_models=True.
+                payload_off = freehand_acp.build_models_payload({
+                    "COLLIE_DIR": str(collie_dir),
+                    "FREEHAND_DISCOVER_MODELS": "0",
+                })
+                self.assertEqual(hit_count, 1)
+                self.assertEqual(payload_off["default_model"], "custom/fallback-model")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # Timeout gracefully degrades to empty list without raising.
+        release_event = threading.Event()
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                release_event.wait(timeout=2.0)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        slow_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        slow_port = slow_server.server_address[1]
+        threading.Thread(target=slow_server.serve_forever, daemon=True).start()
+        try:
+            route = freehand_acp.RouteSpec(
+                "openai-chat",
+                f"http://127.0.0.1:{slow_port}/v1",
+                "FREEHAND_API_KEY",
+                "custom-model",
+                "OpenAI-Compatible Chat",
+                "test",
+            )
+            models = freehand_acp._probe_remote_models(route, {"FREEHAND_API_KEY": "sk-slow"}, timeout_s=0.15)
+            self.assertEqual(models, [])
+        finally:
+            release_event.set()
+            slow_server.shutdown()
+            slow_server.server_close()
+
+    def test_models_reads_home_dot_collie_when_collie_env_vars_are_stripped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            collie_dir = fake_home / ".collie"
+            (collie_dir / "freehand").mkdir(parents=True)
+            (collie_dir / "freehand" / "config.json").write_text(
+                json.dumps({
+                    "api_base": "https://api.example.com/v1",
+                    "default_model": "claude-sonnet-5-5",
+                    "default_effort": "none",
+                    "discover_models": False,
+                }),
+                encoding="utf-8",
+            )
+            (collie_dir / "secrets.json").write_text(
+                json.dumps({"plugin:freehand": {"api_key": "sk-home-secret"}}),
+                encoding="utf-8",
+            )
+            # Simulates Collie `models_command`, which strips COLLIE_* env vars and keeps HOME.
+            proc = subprocess.run(
+                [sys.executable, str(WRAPPER_BIN), "--models", "--json"],
+                capture_output=True,
+                text=True,
+                env={"PATH": os.environ.get("PATH", ""), "HOME": str(fake_home)},
+                check=True,
+            )
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["default_model"], "claude-sonnet-5-5")
+            self.assertEqual(data["default_effort"], "none")
+            self.assertNotIn("sk-home-secret", proc.stdout)
+            self.assertNotIn("sk-home-secret", proc.stderr)
+
+    def test_workspace_guard_reads_config_json_and_env_overrides_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = _write_fake_freehand(root / "freehand")
+            agg = root / "multi"
+            agg.mkdir()
+            for i in range(4):
+                (agg / f"r{i}" / ".git").mkdir(parents=True)
+            collie_dir = self._setup_collie_config(root, config={"workspace_guard": "off"})
+
+            dec_off = freehand_acp.evaluate_workspace_guard(
+                agg, str(fake_bin), {"COLLIE_DIR": str(collie_dir)}, home_dir=root / "home"
+            )
+            self.assertTrue(dec_off.allow)
+            self.assertIsNone(dec_off.message)
+
+            dec_env_strict = freehand_acp.evaluate_workspace_guard(
+                agg,
+                str(fake_bin),
+                {"COLLIE_DIR": str(collie_dir), "FREEHAND_WORKSPACE_GUARD": "strict"},
+                home_dir=root / "home",
+            )
+            self.assertFalse(dec_env_strict.allow)
+
+    def test_doctor_reports_sources_and_never_leaks_secrets_or_url_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = _write_fake_freehand(root / "freehand")
+            vault_secret = "sk-ultra-secret-vault-12345678"
+            env_secret = "sk-ultra-secret-env-87654321"
+            gw_secret = "sk-ultra-secret-gw-55667788"
+            url_pass = "url-embedded-pass-999999"
+            collie_dir = self._setup_collie_config(
+                root,
+                config={
+                    "api_base": f"https://alice:{url_pass}@api.example.com/v1?token=queryleak123",
+                    "default_model": "claude-opus-5-5",
+                    "default_effort": "none",
+                },
+                secrets={"plugin:freehand": {"api_key": vault_secret}},
+            )
+            base_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": str(root / "home"),
+                "COLLIE_DIR": str(collie_dir),
+                "FREEHAND_BIN": str(fake_bin),
+                "FREEHAND_PLUGIN_STATE_DIR": str(root / "state"),
+            }
+
+            # 1) Direct run with secrets.json only.
+            doc1 = subprocess.run(
+                [sys.executable, str(WRAPPER_BIN), "--doctor"],
+                capture_output=True,
+                text=True,
+                env=base_env,
+                check=True,
+            )
+            self.assertIn("credential_source: secrets.json (plugin:freehand)", doc1.stdout)
+            self.assertIn("https://api.example.com (source: config.json)", doc1.stdout)
+            self.assertIn("default_effort:    none (source: config.json)", doc1.stdout)
+            for forbidden in (vault_secret, url_pass, "queryleak123"):
+                self.assertNotIn(forbidden, doc1.stdout)
+                self.assertNotIn(forbidden, doc1.stderr)
+
+            # 2) Collie doctor_cmd injects FREEHAND_API_KEY=<same vault secret> -> still reports secrets.json.
+            doc2 = subprocess.run(
+                [sys.executable, str(WRAPPER_BIN), "--doctor"],
+                capture_output=True,
+                text=True,
+                env={**base_env, "FREEHAND_API_KEY": vault_secret},
+                check=True,
+            )
+            self.assertIn("credential_source: secrets.json (plugin:freehand)", doc2.stdout)
+            self.assertNotIn(vault_secret, doc2.stdout)
+            self.assertNotIn(vault_secret, doc2.stderr)
+
+            # 3) Explicit env FREEHAND_API_KEY override (different value) -> reports env:FREEHAND_API_KEY.
+            doc3 = subprocess.run(
+                [sys.executable, str(WRAPPER_BIN), "--doctor"],
+                capture_output=True,
+                text=True,
+                env={**base_env, "FREEHAND_API_KEY": env_secret},
+                check=True,
+            )
+            self.assertIn("credential_source: env:FREEHAND_API_KEY", doc3.stdout)
+            for forbidden in (vault_secret, env_secret):
+                self.assertNotIn(forbidden, doc3.stdout)
+                self.assertNotIn(forbidden, doc3.stderr)
+
+            # 4) config.json api_key_env fallback without secrets.json -> reports env:GATEWAY_API_KEY.
+            collie_dir_env = self._setup_collie_config(
+                root / "env-fallback",
+                config={
+                    "api_base": "https://api.example.com/v1",
+                    "default_model": "gpt-6.1-sol",
+                    "api_key_env": "GATEWAY_API_KEY",
+                    # Plaintext api_key in config.json must be ignored and warned without leaking value.
+                    "api_key": "sk-plaintext-must-be-ignored-and-redacted",
+                },
+            )
+            doc4 = subprocess.run(
+                [sys.executable, str(WRAPPER_BIN), "--doctor"],
+                capture_output=True,
+                text=True,
+                env={
+                    **base_env,
+                    "COLLIE_DIR": str(collie_dir_env),
+                    "GATEWAY_API_KEY": gw_secret,
+                },
+                check=True,
+            )
+            self.assertIn("credential_source: env:GATEWAY_API_KEY (via config.json:api_key_env)", doc4.stdout)
+            self.assertIn("plaintext `api_key` found in config.json", doc4.stderr)
+            for forbidden in (gw_secret, "sk-plaintext-must-be-ignored-and-redacted"):
+                self.assertNotIn(forbidden, doc4.stdout)
+                self.assertNotIn(forbidden, doc4.stderr)
+
+            # 5) Completely unconfigured -> reports unset.
+            empty_dir = root / "empty-collie"
+            empty_dir.mkdir()
+            doc5 = subprocess.run(
+                [sys.executable, str(WRAPPER_BIN), "--doctor"],
+                capture_output=True,
+                text=True,
+                env={**base_env, "COLLIE_DIR": str(empty_dir)},
+                check=True,
+            )
+            self.assertIn("credential_source: unset", doc5.stdout)
 
 
 if __name__ == "__main__":

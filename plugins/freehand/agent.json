@@ -9,7 +9,6 @@
   "models_command": ["--models", "--json"],
   "model_flag": "--model",
   "effort_flag": "--effort",
-  "default_effort": "high",
   "supports_effort": true,
   "send_config_set_model": false,
   "models": [

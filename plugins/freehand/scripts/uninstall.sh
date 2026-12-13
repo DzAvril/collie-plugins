@@ -8,18 +8,20 @@ set -euo pipefail
 
 MANAGED_MARKER="# managed-by: collie-plugin-freehand"
 
+COLLIE_ROOT="${COLLIE_HOME:-${COLLIE_DIR:-${HOME}/.collie}}"
 STATE_DIR="${FREEHAND_PLUGIN_STATE_DIR:-}"
 if [[ -z "${STATE_DIR}" ]]; then
   if [[ -n "${COLLIE_PLUGIN_DIR:-}" ]]; then
     STATE_DIR="${COLLIE_PLUGIN_DIR}/.state"
   else
-    COLLIE_ROOT="${COLLIE_HOME:-${COLLIE_DIR:-${HOME}/.collie}}"
     STATE_DIR="${COLLIE_ROOT}/plugins/freehand/.state"
   fi
 fi
 
 BIN_DIR="${FREEHAND_PLUGIN_BIN_DIR:-${HOME}/.local/bin}"
+CONFIG_FILE="${FREEHAND_CONFIG_FILE:-${COLLIE_CONFIG_FILE:-${COLLIE_ROOT}/freehand/config.json}}"
 KEEP_STATE=0
+PURGE_CONFIG=0
 DRY_RUN=0
 
 usage() {
@@ -33,6 +35,7 @@ Options:
   --state-dir DIR   Isolated state/venv directory (default: ~/.collie/plugins/freehand/.state)
   --bin-dir DIR     Directory containing `collie-freehand-acp` shim (default: ~/.local/bin)
   --keep-state      Keep isolated FREEHAND_HOME sessions/config, removing only runtime and shim
+  --purge           Also remove ~/.collie/freehand/config.json (and empty parent dir)
   --dry-run         Print planned removals without deleting files
   -h, --help        Show this help message
 EOF
@@ -43,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --state-dir) STATE_DIR="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --keep-state) KEEP_STATE=1; shift ;;
+    --purge) PURGE_CONFIG=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -101,4 +105,17 @@ if [[ -d "${STATE_DIR}" ]]; then
   fi
 else
   echo "No isolated state directory found at ${STATE_DIR}."
+fi
+
+if [[ "${PURGE_CONFIG}" -eq 1 && -f "${CONFIG_FILE}" ]]; then
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "dry-run: remove ${CONFIG_FILE}"
+  else
+    rm -f "${CONFIG_FILE}"
+    echo "Removed plugin config file: ${CONFIG_FILE}"
+    CFG_PARENT="$(dirname "${CONFIG_FILE}")"
+    if [[ "$(basename "${CFG_PARENT}")" == "freehand" ]]; then
+      rmdir "${CFG_PARENT}" 2>/dev/null || true
+    fi
+  fi
 fi
