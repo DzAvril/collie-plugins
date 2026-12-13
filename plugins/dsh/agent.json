@@ -1,0 +1,24 @@
+{
+  "id": "dsh",
+  "name": "DeepSeek Harness",
+  "description": "DeepSeek Harness ACP worker.",
+  "protocol": "acp",
+  "command": "dsh",
+  "args": ["--profile", "acp"],
+  "env": {
+    "DSH_TELEMETRY_DISABLED": "1",
+    "DSH_PERMISSION_MODE": "workspace-write"
+  },
+  "bypass_env": {
+    "DSH_PERMISSION_MODE": "danger-full-access"
+  },
+  "models": [
+    { "id": "deepseek-official/deepseek-flash", "label": "DeepSeek-V4.1-Flash" },
+    { "id": "deepseek-official/deepseek-v4-pro", "label": "DeepSeek-V4-Pro" }
+  ],
+  "default_model": "deepseek-official/deepseek-flash",
+  "efforts": ["off", "low", "high", "max"],
+  "default_effort": "high",
+  "supports_effort": true,
+  "send_config_set_model": true
+}

@@ -29,11 +29,16 @@ collie plugin info acp-agent
 collie plugin validate --strict ./collie-plugins/templates/acp-agent
 ```
 
+## Community plugins
+
+- [DeepSeek Harness (`dsh`)](plugins/dsh/README.md) — native ACP worker (requires Collie v0.4.4+).
+
 ## Layout
 
 ```text
 collie-plugins.json          # pack index for git installs
 templates/acp-agent/         # minimal ACP engine bridge template
+plugins/dsh/                 # DeepSeek Harness ACP bridge
 ```
 
 ## Contribute

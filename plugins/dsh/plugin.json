@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "id": "dsh",
+  "name": "DeepSeek Harness",
+  "subtitle": "DeepSeek Harness ACP worker",
+  "description": "Run DeepSeek Harness as a Collie worker through its native ACP stdio profile.",
+  "version": "0.1.0",
+  "kind": "bridge",
+  "author": "左丰歌",
+  "license": "MIT",
+  "min_collie_version": "0.4.4",
+  "icon": "cpu",
+  "requires": {
+    "bins": ["dsh"]
+  },
+  "permissions": {
+    "access": "read_write"
+  },
+  "agent_file": "agent.json"
+}
