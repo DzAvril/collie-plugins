@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Thin on-demand MCP wrapper for `cua-driver mcp`.
+
+Reads ~/.collie/cua-driver/config.json, enforces safe permission defaults,
+assembles validated environment variables and CLI flags, and either:
+  - execs `cua-driver mcp` directly (default), or
+  - emits a single-session MCP config JSON (`--emit-mcp-config`) for
+    `claude --mcp-config <tmp.json>` without mutating global agent configs.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Mapping, Sequence
+
+sys.dont_write_bytecode = True
+
+_PLUGIN_DIR = Path(os.environ.get("CUA_DRIVER_PLUGIN_DIR") or Path(__file__).resolve().parent.parent)
+if str(_PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_DIR))
+
+from cua_driver_lib import (  # noqa: E402
+    ConfigError,
+    MANAGED_SHIM_MARKER,
+    PLUGIN_VERSION,
+    SHIM_NAME,
+    SecurityError,
+    build_mcp_config_payload,
+    build_mcp_launch_plan,
+    load_config,
+    reject_unauthorized_cli_args,
+    resolve_bin_dir,
+    resolve_config_path,
+    write_secure_file,
+)
+
+
+def _is_managed_shim(path: Path) -> bool:
+    try:
+        return MANAGED_SHIM_MARKER in path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
+def _resolve_launcher_command(env: Mapping[str, str]) -> str:
+    """Prefer the managed collie-cua-mcp shim when installed; else this entrypoint."""
+    shim = resolve_bin_dir(env) / SHIM_NAME
+    if shim.is_file() and os.access(shim, os.X_OK):
+        return str(shim)
+    path_env = env.get("PATH", "")
+    if path_env:
+        found = shutil.which(SHIM_NAME, path=path_env)
+        if found and _is_managed_shim(Path(found)):
+            return found
+    return str(Path(__file__).resolve())
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=SHIM_NAME,
+        description=(
+            "Thin on-demand MCP launcher for trycua/cua `cua-driver`. "
+            "Permission mode and grants are read strictly from ~/.collie/cua-driver/config.json."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to cua-driver plugin config.json (default: ~/.collie/cua-driver/config.json).",
+    )
+    parser.add_argument(
+        "--emit-mcp-config",
+        action="store_true",
+        help="Emit single-use MCP JSON config for `claude --mcp-config <tmp.json>` and exit.",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="With --emit-mcp-config, write JSON to this file with 0600 permissions instead of stdout.",
+    )
+    parser.add_argument(
+        "--server-name",
+        default="cua-driver",
+        help="MCP server key name in --emit-mcp-config output (default: cua-driver).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate config and print resolved launch argv/env diff as JSON without executing.",
+    )
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Print wrapper version and exit.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None) -> int:
+    source_env = dict(env) if env is not None else dict(os.environ)
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+
+    parser = _build_parser()
+    # Reject arbitrary passthrough (`-- ...`) or privilege-escalating flags explicitly.
+    if "--" in raw_argv:
+        idx = raw_argv.index("--")
+        extra = raw_argv[idx + 1 :]
+        try:
+            reject_unauthorized_cli_args(extra or ["--"])
+        except SecurityError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    ns, unknown = parser.parse_known_args(raw_argv)
+    if unknown:
+        try:
+            reject_unauthorized_cli_args(unknown)
+        except SecurityError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    if ns.version:
+        print(f"{SHIM_NAME} {PLUGIN_VERSION}")
+        return 0
+
+    if ns.output and not ns.emit_mcp_config:
+        print("error: --output can only be used together with --emit-mcp-config.", file=sys.stderr)
+        return 2
+
+    server_name = ns.server_name.strip()
+    if not server_name:
+        print("error: --server-name must not be empty.", file=sys.stderr)
+        return 2
+
+    try:
+        config_path = resolve_config_path(source_env, explicit=ns.config)
+        config = load_config(config_path)
+
+        if ns.emit_mcp_config:
+            # Validate launch constraints (e.g. bounded manifest existence) before emitting config.
+            build_mcp_launch_plan(config, source_env, require_binary=False)
+            launcher = _resolve_launcher_command(source_env)
+            payload = build_mcp_config_payload(
+                launcher,
+                config_path=config_path,
+                explicit_config=bool(ns.config),
+                server_name=server_name,
+            )
+            rendered = json.dumps(payload, indent=2) + "\n"
+            if ns.output:
+                out_path = Path(ns.output).expanduser()
+                write_secure_file(out_path, rendered, mode=0o600, dir_mode=0o700)
+                print(str(out_path))
+            else:
+                sys.stdout.write(rendered)
+            return 0
+
+        plan = build_mcp_launch_plan(config, source_env, require_binary=True)
+    except (ConfigError, SecurityError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if ns.dry_run:
+        output = {
+            "argv": list(plan.argv),
+            "env_set": plan.env_set,
+            "env_unset": list(plan.env_unset),
+            "warnings": list(plan.warnings),
+            "config_path": plan.config_path,
+            "permission_mode": config.permission_mode,
+        }
+        print(json.dumps(output, indent=2))
+        return 0
+
+    # MCP speaks JSON-RPC over stdout; emit any security notices strictly to stderr.
+    for warning in plan.warnings:
+        print(warning, file=sys.stderr)
+
+    child_env = dict(source_env)
+    for key in plan.env_unset:
+        child_env.pop(key, None)
+    child_env.update(plan.env_set)
+
+    os.execvpe(plan.argv[0], list(plan.argv), child_env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

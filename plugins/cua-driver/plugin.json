@@ -1,0 +1,93 @@
+{
+  "schema_version": 2,
+  "id": "cua-driver",
+  "name": "Cua Driver",
+  "subtitle": "On-demand desktop GUI control via MCP",
+  "description": "Thin on-demand desktop GUI control plugin wrapping trycua/cua (cua-driver) over MCP with safe permission defaults, per-session --emit-mcp-config mounting, headless-safe status diagnostics, and zero global agent config mutation.",
+  "version": "0.1.0",
+  "kind": "provider",
+  "author": "lihuanyu0w0",
+  "license": "MIT",
+  "repository": "https://github.com/lihuanyu0w0/collie-plugins",
+  "min_collie_version": "0.4.4",
+  "icon": "monitor",
+  "keywords": [
+    "cua",
+    "cua-driver",
+    "gui",
+    "desktop",
+    "mcp",
+    "computer-use",
+    "lume"
+  ],
+  "requires": {
+    "os": ["darwin", "linux"],
+    "bins": ["python3"],
+    "min_versions": {
+      "python3": "3.10.0"
+    }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "owner_only",
+    "network": [
+      "cua.ai",
+      "github.com"
+    ]
+  },
+  "config_file": "${COLLIE_DIR}/cua-driver/config.json",
+  "config_schema": [
+    {
+      "key": "permission_mode",
+      "label": "Permission Mode",
+      "type": "select",
+      "default": "standard",
+      "options": [
+        {
+          "value": "standard",
+          "label": "Standard (recommended — runtime guardrails)"
+        },
+        {
+          "value": "bounded",
+          "label": "Bounded (strict capability manifest YAML)"
+        },
+        {
+          "value": "unrestricted",
+          "label": "Unrestricted (HIGH RISK — full host desktop control)"
+        }
+      ],
+      "help": "Sets CUA_DRIVER_PERMISSION_MODE at launch. Use 'standard' by default. 'bounded' enforces an allowlist from capability_manifest_file. WARNING: 'unrestricted' disables runtime guardrails (also sets CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1 as required by cua-driver) and grants unrestricted GUI control over the host desktop — use only inside an isolated VM/sandbox or under direct owner supervision."
+    },
+    {
+      "key": "text_only",
+      "label": "Text-Only Mode (--text-only)",
+      "type": "boolean",
+      "default": false,
+      "help": "Pass --text-only to cua-driver mcp so screenshots are omitted and accessibility tree / text descriptions are returned instead. Recommended for non-vision models or lower token usage."
+    },
+    {
+      "key": "allow_existing_profile",
+      "label": "Allow Existing Browser Profile (--grant existing-profile)",
+      "type": "boolean",
+      "default": false,
+      "help": "Disabled by default for safety. Enable explicitly only when you want cua-driver mcp to attach to an existing logged-in browser profile (exposes active cookies and sessions)."
+    },
+    {
+      "key": "capability_manifest_file",
+      "label": "Capability Manifest File (Bounded Mode)",
+      "type": "string",
+      "help": "Optional path to a reviewed YAML capability manifest file. Required when permission_mode is 'bounded' (sets CUA_DRIVER_CAPABILITY_MANIFEST_FILE and CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED=1)."
+    },
+    {
+      "key": "binary_path",
+      "label": "cua-driver Binary Path (Optional)",
+      "type": "string",
+      "help": "Optional explicit path to the cua-driver binary. Leave blank to auto-detect from PATH and common user bin directories. Deprecated 'cuabot' binaries are rejected."
+    }
+  ],
+  "install_cmd": ["${PLUGIN_DIR}/install.py"],
+  "update_cmd": ["${PLUGIN_DIR}/update.py"],
+  "status_cmd": ["${PLUGIN_DIR}/status.py", "--summary"],
+  "doctor_cmd": ["${PLUGIN_DIR}/status.py", "--summary"],
+  "uninstall_cmd": ["${PLUGIN_DIR}/uninstall.py"]
+}
