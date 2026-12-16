@@ -1,0 +1,121 @@
+{
+  "schema_version": 2,
+  "id": "freefall",
+  "name": "Freefall",
+  "subtitle": "On-demand desktop screen & voice agent via MCP",
+  "description": "Thin on-demand desktop screen and voice agent plugin wrapping walidboulanouar/freefall (MIT) over MCP with isolated venv/uv Python brain installation, safe mode defaults, per-session --emit-mcp-config mounting, and zero global agent config mutation.",
+  "version": "0.1.0",
+  "kind": "provider",
+  "author": "lihuanyu0w0",
+  "license": "MIT",
+  "repository": "https://github.com/lihuanyu0w0/collie-plugins",
+  "min_collie_version": "0.4.4",
+  "icon": "monitor",
+  "keywords": [
+    "freefall",
+    "gui",
+    "desktop",
+    "voice",
+    "screen",
+    "mcp",
+    "computer-use"
+  ],
+  "requires": {
+    "os": ["darwin", "linux"],
+    "bins": ["python3"],
+    "min_versions": {
+      "python3": "3.10.0"
+    }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "owner_only",
+    "network": [
+      "github.com",
+      "pypi.org",
+      "walidboulanouar.github.io"
+    ]
+  },
+  "config_file": "${COLLIE_DIR}/freefall/config.json",
+  "config_schema": [
+    {
+      "key": "transport",
+      "label": "MCP Transport",
+      "type": "select",
+      "default": "stdio",
+      "options": [
+        {
+          "value": "stdio",
+          "label": "Stdio (recommended — per-session local MCP)"
+        },
+        {
+          "value": "http",
+          "label": "Streamable HTTP on 127.0.0.1 (requires FREEFALL_MCP_TOKEN env)"
+        }
+      ],
+      "help": "Selects how `freefall mcp` is exposed. Stdio is recommended for single-session `claude --mcp-config` mounting. HTTP binds strictly to 127.0.0.1:<http_port>/mcp and requires a 32+ char printable ASCII FREEFALL_MCP_TOKEN environment variable."
+    },
+    {
+      "key": "default_mode",
+      "label": "Preferred Freefall Mode",
+      "type": "select",
+      "default": "background",
+      "options": [
+        {
+          "value": "dry-run",
+          "label": "Dry-run (plan & preview only — never injects input)"
+        },
+        {
+          "value": "background",
+          "label": "Background (recommended with desktop app — pointer stays put)"
+        },
+        {
+          "value": "guide",
+          "label": "Guide (explain, point, and draw only — never clicks or types)"
+        },
+        {
+          "value": "drive",
+          "label": "Drive (HIGH RISK — real mouse/keyboard; still needs explicit app consent)"
+        }
+      ],
+      "help": "Advisory default mode surfaced to Collie skills and diagnostics. Without a connected Freefall desktop client on 127.0.0.1:<brain_port>, Freefall automatically stays in dry-run only. Drive mode always requires explicit opt-in inside Freefall.app."
+    },
+    {
+      "key": "brain_port",
+      "label": "Brain WebSocket Port",
+      "type": "string",
+      "default": "8765",
+      "help": "Loopback port where `freefall serve` / Freefall.app listens (`ws://127.0.0.1:<port>/v1/session`) and opens `~/.freefall/control-<port>.sock`. Passed to `freefall mcp` via FREEFALL_PORT."
+    },
+    {
+      "key": "http_port",
+      "label": "MCP HTTP Port (127.0.0.1)",
+      "type": "string",
+      "default": "8766",
+      "help": "Loopback port used when transport is 'http' (`freefall mcp --http 127.0.0.1:<port>`). Non-loopback bindings are rejected."
+    },
+    {
+      "key": "provider",
+      "label": "Planner Provider (Optional)",
+      "type": "string",
+      "help": "Optional `vendor:model` string passed via FREEFALL_PROVIDER (e.g. openrouter:google/gemini-3.1-flash-lite, anthropic:claude-haiku-5-5, ollama:<model>, chatgpt:, or fake:demo). Leave blank to use Freefall's own config. Never store API keys here; export provider keys in the environment."
+    },
+    {
+      "key": "decider",
+      "label": "Decision Model (Optional)",
+      "type": "string",
+      "help": "Optional decider spec passed via FREEFALL_DECIDER (e.g. local, openai:gpt-6-luna, structured:<provider>, jev, nemotron). Leave blank to use Freefall's default (falls back to offline 'local' when no key is set)."
+    },
+    {
+      "key": "binary_path",
+      "label": "freefall Binary Path (Optional)",
+      "type": "string",
+      "help": "Optional explicit path to the `freefall` CLI binary. Leave blank to auto-detect the plugin's isolated venv, PATH, ~/Library/Application Support/Freefall/brain.json, or Freefall.app bundled runtime."
+    }
+  ],
+  "install_cmd": ["${PLUGIN_DIR}/install.py"],
+  "update_cmd": ["${PLUGIN_DIR}/update.py"],
+  "status_cmd": ["${PLUGIN_DIR}/status.py", "--summary"],
+  "doctor_cmd": ["${PLUGIN_DIR}/status.py", "--summary"],
+  "uninstall_cmd": ["${PLUGIN_DIR}/uninstall.py"]
+}
