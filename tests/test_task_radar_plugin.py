@@ -940,7 +940,7 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
         manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], 2)
         self.assertEqual(manifest["version"], "0.9.4")
-        self.assertEqual(manifest["name"], "牧群总览")
+        self.assertEqual(manifest["name"], "Flock Overview (Task Radar)")
         self.assertNotIn("web_url", manifest)
         self.assertEqual(manifest["permissions"]["access"], "read_write")
         self.assertEqual(manifest["permissions"]["write_confirmation"], "none")
@@ -996,6 +996,11 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
         self.assertNotIn("createJellySpring", physics_js)
         self.assertNotIn("createSloshOscillator", physics_js)
         self.assertNotIn("createBubbleEngine", physics_js)
+        self.assertNotIn("topic-lanes", inject_js)
+        self.assertNotIn("topic-lanes", sidebar_js)
+        self.assertNotIn("readCollieThreadsDom", inject_js)
+        self.assertNotIn("pushDomSyncToIframe", inject_js)
+        self.assertNotIn("syncDomTopics", inject_js)
 
         # Node syntax check & behavioral smoke test when node is installed
         node_bin = shutil.which("node")
@@ -1022,6 +1027,7 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
                 "if (slots.rendered !== 10 || slots.overflow !== 2) process.exit(13);"
                 "if (!I.isNativeBypassUrl('?native=1')) process.exit(14);"
                 "if (I.PLUGIN_VERSION !== '0.9.4') process.exit(15);"
+                "if (typeof I.readCollieThreadsDom !== 'undefined') process.exit(16);"
                 "console.log('JS_OK');"
             )
             res = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, timeout=5.0)

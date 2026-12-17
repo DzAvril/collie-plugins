@@ -891,7 +891,6 @@ def collect_snapshot(
     recent_main_topics: Set[str] = set()
     recent_main_last_at: Dict[str, float] = {}
     has_thread_col = False
-    has_main_chat_entries = False
     traces: List[Dict[str, Any]] = []
 
     cutoff_ts = now - max(1, int(lookback_days)) * 86400
@@ -1193,7 +1192,6 @@ def collect_snapshot(
                             f"ORDER BY {order_col} DESC LIMIT ?",
                             (RECENT_MAIN_WINDOW_ENTRIES,),
                         ):
-                            has_main_chat_entries = True
                             tname = str(topic_val or "").strip()
                             if tname:
                                 recent_main_topics.add(tname)

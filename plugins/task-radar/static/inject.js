@@ -145,13 +145,6 @@
     return str.replace(/([!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~\s])/g, "\\$1");
   }
 
-  function _isHiddenEl(el) {
-    if (!el) return true;
-    if (el.hidden === true) return true;
-    if (typeof el.hasAttribute === "function" && el.hasAttribute("hidden")) return true;
-    return false;
-  }
-
   function _hasClass(el, cls) {
     if (!el) return false;
     if (el.classList && typeof el.classList.contains === "function") {
@@ -177,90 +170,6 @@
     } catch (_err) {
       return null;
     }
-  }
-
-  /**
-   * Native Collie `#collie-threads-list` DOM reader (optional same-page thread sync).
-   * Returns `null` if `#collie-threads-list` does not exist or has no rendered thread items.
-   */
-  function readCollieThreadsDom(doc) {
-    if (!doc || typeof doc.getElementById !== "function") return null;
-    const listEl = doc.getElementById("collie-threads-list");
-    if (!listEl) return null;
-
-    let rows = _queryAll(listEl, "[data-thread-root], [data-root-id], .th-pop-item");
-    if (rows.length === 0) {
-      const dots = _queryAll(listEl, ".th-pop-dot");
-      rows = dots.map((d) => d.parentElement).filter(Boolean);
-    }
-    if (rows.length === 0) return null;
-
-    const buckets = {
-      pending: [],
-      running: [],
-      done: [],
-    };
-    const seenIds = new Set();
-
-    for (const row of rows) {
-      if (_isHiddenEl(row)) continue;
-      const dot = _queryOne(row, ".th-pop-dot");
-      const titleEl =
-        _queryOne(row, ".th-pop-title") ||
-        _queryOne(row, ".name") ||
-        _queryOne(row, "button");
-      const cueEl = _queryOne(row, ".th-pop-cue");
-
-      const rawId =
-        (row.dataset && (row.dataset.threadRoot || row.dataset.rootId || row.dataset.id)) ||
-        (typeof row.getAttribute === "function" &&
-          (row.getAttribute("data-thread-root") ||
-            row.getAttribute("data-root-id") ||
-            row.getAttribute("data-id"))) ||
-        "";
-      const title = _cleanText((titleEl && titleEl.textContent) || row.textContent || "");
-      const id = _cleanText(rawId) || (title ? `th:${title}` : "");
-      if (!id || seenIds.has(id)) continue;
-      seenIds.add(id);
-
-      let key = "done";
-      if (dot && (_hasClass(dot, "is-attn") || _hasClass(dot, "is-stuck"))) {
-        key = "pending";
-      } else if (dot && (_hasClass(dot, "is-worker") || _hasClass(dot, "is-collie-busy"))) {
-        key = "running";
-      }
-
-      buckets[key].push({
-        id,
-        root_id: _cleanText(rawId),
-        title: title || id,
-        cue: cueEl ? _cleanText(cueEl.textContent) : "",
-        tooltip: "",
-        bucket: key === "done" ? "done_unarchived" : key,
-      });
-    }
-
-    const total = buckets.pending.length + buckets.running.length + buckets.done.length;
-    if (total === 0) return null;
-
-    return {
-      source: "collie-threads",
-      counts: {
-        pending: buckets.pending.length,
-        running: buckets.running.length,
-        done: buckets.done.length,
-        done_unarchived: buckets.done.length,
-        requires_action: buckets.pending.length,
-        action: buckets.pending.length,
-        archived: 0,
-      },
-      buckets,
-      signature: [
-        buckets.pending.map((x) => `${x.id}:${x.title}`).join("|"),
-        buckets.running.map((x) => `${x.id}:${x.title}`).join("|"),
-        buckets.done.map((x) => `${x.id}:${x.title}`).join("|"),
-      ].join("##"),
-    };
   }
 
   function extractThreeCounts(raw) {
@@ -562,8 +471,6 @@
     const state = {
       expanded: false,
       counts: { pending: 0, running: 0, done: 0, archived: 0 },
-      domSync: null,
-      lastDomSig: "",
       theme: detectCollieTheme(doc, win),
       iframeMounted: false,
       eventSource: null,
@@ -675,34 +582,6 @@
       postToIframe({ type: "task-radar-set-theme", theme: state.theme });
     }
 
-    function pushDomSyncToIframe() {
-      if (!state.domSync) return;
-      postToIframe({
-        type: "task-radar-dom-sync",
-        source: state.domSync.source,
-        counts: Object.assign({}, state.domSync.counts),
-        buckets: {
-          pending: state.domSync.buckets.pending.slice(),
-          running: state.domSync.buckets.running.slice(),
-          done: state.domSync.buckets.done.slice(),
-        },
-        ts: Date.now(),
-      });
-    }
-
-    function syncDomTopics(_forcePost) {
-      // Let collector.py (herd.db aligned to Collie's 60-entry /api/super window) be the
-      // single authoritative source of truth; do not let #collie-threads-list (all 11+
-      // historical sidebar topics) clobber the 60-entry counts.
-      if (state.domSync) {
-        state.domSync = null;
-        state.lastDomSig = "";
-        postToIframe({ type: "task-radar-dom-sync-clear" });
-        renderToggle();
-      }
-      return null;
-    }
-
     function buildIframeSrc() {
       const qs = new URLSearchParams();
       qs.set("v", PLUGIN_VERSION);
@@ -729,7 +608,6 @@
       iframeEl.setAttribute("src", buildIframeSrc());
       iframeEl.addEventListener("load", () => {
         syncThemeToIframe();
-        syncDomTopics(true);
         if (state.expanded) {
           postToIframe({ type: "task-radar-expanded", expanded: true, version: PLUGIN_VERSION });
         }
@@ -750,7 +628,6 @@
         drawerEl.setAttribute("data-tr-open", "1");
         drawerEl.setAttribute("aria-hidden", "false");
         syncThemeToIframe();
-        syncDomTopics(true);
         postToIframe({ type: "task-radar-expanded", expanded: true, version: PLUGIN_VERSION });
       } else {
         drawerEl.setAttribute("data-tr-open", "0");
@@ -788,17 +665,13 @@
         if (!msg || typeof msg !== "object") return;
         if (msg.type === "tr_iframe_ready") {
           syncThemeToIframe();
-          const synced = syncDomTopics(true);
-          if (!synced && state.domSync) {
-            pushDomSyncToIframe();
-          }
           if (state.expanded) {
             postToIframe({ type: "task-radar-expanded", expanded: true, version: PLUGIN_VERSION });
           }
         } else if (msg.type === "task-radar-counts" && msg.counts) {
           applyCounts(msg.counts);
         } else if (msg.type === "task-radar-request-dom-sync") {
-          syncDomTopics(true);
+          // Collector snapshot (/api/super 60-entry window) is the single source of truth.
           syncThemeToIframe();
         } else if (msg.type === "task-radar-locate-topic") {
           const res = locateTopicInMainChat(doc, win, msg);
@@ -838,7 +711,6 @@
             foldSiblings(liveAnchors, drawerEl);
           }
         }
-        syncDomTopics(false);
       };
       const scheduleSidebarSync = () => {
         if (typeof win.setTimeout !== "function") {
@@ -858,9 +730,6 @@
       });
       state.sidebarObserver = sidebarObs;
     }
-
-    // Initial native threads read
-    syncDomTopics(false);
 
     // Live counts hydration from same-origin backend snapshot + SSE
     if (opts.disableNetwork !== true && win && typeof win.fetch === "function") {
@@ -926,9 +795,7 @@
       setExpanded,
       toggle: () => setExpanded(!state.expanded),
       applyCounts,
-      syncDomTopics,
       getCounts: () => Object.assign({}, state.counts),
-      getDomSync: () => state.domSync,
       getTheme: () => state.theme,
       toggleBtn,
       drawerEl,
@@ -994,7 +861,6 @@
     extractViewQuery,
     resolveProxyPrefix,
     detectCollieTheme,
-    readCollieThreadsDom,
     locateTopicInMainChat,
     extractThreeCounts,
     formatStripLabels,
