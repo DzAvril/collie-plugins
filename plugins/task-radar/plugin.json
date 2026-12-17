@@ -1,0 +1,88 @@
+{
+  "schema_version": 2,
+  "id": "task-radar",
+  "name": "牧群总览",
+  "subtitle": "Loopback reverse proxy and collapsible left-sidebar meadow overview, runtime pulse strip, and topic notebooks",
+  "description": "Loopback-only (127.0.0.1:17799) transparent reverse proxy and collapsible left-sidebar situation radar for Collie Hub. Forwards HTTP/SSE/WebSocket traffic with pre-connect failover and ?native=1 bypass, while reading herd.db strictly read-only (mode=ro + PRAGMA query_only=ON) to render an ink-line herding meadow, runtime pulse strip, and topic notebooks.",
+  "kind": "service",
+  "version": "0.9.4",
+  "min_collie_version": "0.4.4",
+  "author": "LuckyCM",
+  "license": "MIT",
+  "icon": "cpu",
+  "requires": {
+    "os": ["linux", "darwin"],
+    "bins": ["python3"],
+    "min_versions": {
+      "python3": "3.9"
+    }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "none",
+    "network": ["127.0.0.1"]
+  },
+  "config_file": "${COLLIE_DIR}/task-radar/config.json",
+  "status_timeout_sec": 10,
+  "status_cmd": ["python3", "-I", "${PLUGIN_DIR}/status.py"],
+  "start_cmd": ["python3", "-I", "${PLUGIN_DIR}/server.py", "--start-service"],
+  "stop_cmd": ["python3", "-I", "${PLUGIN_DIR}/server.py", "--stop-service"],
+  "restart_cmd": ["python3", "-I", "${PLUGIN_DIR}/server.py", "--restart-service"],
+  "logs": {
+    "type": "file",
+    "path": "${COLLIE_DIR}/task-radar/task-radar.log",
+    "tail_lines": 120
+  },
+  "config_schema": [
+    {
+      "key": "listen_port",
+      "label": "Proxy listen port (127.0.0.1 only)",
+      "type": "number",
+      "default": 17799,
+      "min": 1024,
+      "max": 65535,
+      "help": "Loopback port bound strictly to 127.0.0.1 (default 17799); restart service after changing."
+    },
+    {
+      "key": "upstream_url",
+      "label": "Primary upstream URL",
+      "type": "string",
+      "default": "http://127.0.0.1:7788",
+      "help": "Loopback-only HTTP upstream URL (default local Collie Hub http://127.0.0.1:7788); restart service after changing."
+    },
+    {
+      "key": "fallback_upstream_url",
+      "label": "Fallback upstream URL",
+      "type": "string",
+      "default": "http://127.0.0.1:7788",
+      "help": "Loopback fallback upstream used only if TCP connect to the primary upstream fails before request bytes are sent."
+    },
+    {
+      "key": "lookback_days",
+      "label": "Topic lookback window (days)",
+      "type": "number",
+      "default": 7,
+      "min": 1,
+      "max": 90,
+      "help": "Read-only scan window in days for recent herd.db topics; pending approvals, active workers, active timers, and tasks/*.md are always included."
+    },
+    {
+      "key": "sse_active_interval_sec",
+      "label": "Active SSE poll interval (seconds)",
+      "type": "number",
+      "default": 1.5,
+      "min": 0.5,
+      "max": 15,
+      "help": "Shared snapshot cache poll interval while changes are active (default 1.5s)."
+    },
+    {
+      "key": "sse_idle_interval_sec",
+      "label": "Idle SSE backoff interval (seconds)",
+      "type": "number",
+      "default": 5,
+      "min": 1,
+      "max": 30,
+      "help": "Backoff poll interval when no state changes occur (default 5s) to reduce CPU and disk I/O."
+    }
+  ]
+}
