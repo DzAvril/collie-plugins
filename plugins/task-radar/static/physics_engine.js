@@ -1,5 +1,5 @@
 /**
- * task-radar v0.9.4 · Meadow Hill Geometry, Sheep Layout & Border Collie Herding Physics Engine
+ * task-radar v0.9.5 · Meadow Hill Geometry, Sheep Layout & Border Collie Herding Physics Engine
  *
  * Pure deterministic local frontend physics (zero network, zero LLM tokens):
  * 1. Rolling meadow hill splines (`meadowHillY`, `meadowBackHillY`, `meadowTrackY`).

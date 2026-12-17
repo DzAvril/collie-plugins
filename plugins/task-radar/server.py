@@ -50,7 +50,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 import collector  # noqa: E402
 import runtime_probe  # noqa: E402
 
-__version__ = "0.9.4"
+__version__ = "0.9.5"
 PLUGIN_VERSION = __version__
 PLUGIN_ID = "task-radar"
 DEFAULT_HOST = "127.0.0.1"

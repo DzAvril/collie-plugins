@@ -1,5 +1,5 @@
 /**
- * task-radar v0.9.4 · Collie Live Left-Sidebar Zero-Destruction Mutual-Fold Injector
+ * task-radar v0.9.5 · Collie Live Left-Sidebar Zero-Destruction Mutual-Fold Injector
  *
  * Verified against live Collie Hub DOM (`http://127.0.0.1:7788/`):
  *   aside.side > #side-full
@@ -32,8 +32,10 @@
 })(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, () => {
   "use strict";
 
-  const PLUGIN_VERSION = "0.9.4";
+  const PLUGIN_VERSION = "0.9.5";
   const VERSION = PLUGIN_VERSION;
+  const LOCAL_ARCHIVE_STORAGE_KEY = "taskRadar.archivedTopics.v1";
+  const LOCAL_ARCHIVE_TTL_MS = 30 * 86400 * 1000;
   const STYLE_ID = "tr-inject-style";
   const TOGGLE_ROW_ID = "tr-radar-toggle-row";
   const DRAWER_ID = "tr-radar-drawer";
@@ -172,6 +174,113 @@
     }
   }
 
+  function _normalizeEpochSec(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n > 1e12 ? n / 1000 : n;
+  }
+
+  function _getTopicLatestEntryId(item) {
+    if (!item || typeof item !== "object") return "";
+    const nb = item.notebook && typeof item.notebook === "object" ? item.notebook : null;
+    return _cleanText(item.latest_entry_id || (nb && nb.latest_entry_id) || "");
+  }
+
+  function _isNewerEntryId(curId, recId) {
+    const cur = _cleanText(curId || "");
+    const rec = _cleanText(recId || "");
+    if (!cur || !rec || cur === rec) return false;
+    const mCur = cur.match(/^([a-z]+)(\d+)$/i);
+    const mRec = rec.match(/^([a-z]+)(\d+)$/i);
+    if (mCur && mRec && mCur[1].toLowerCase() === mRec[1].toLowerCase()) {
+      return Number(mCur[2]) > Number(mRec[2]);
+    }
+    return true;
+  }
+
+  function _isLocalArchiveEntryExpired(rec, nowMs) {
+    if (!rec || typeof rec !== "object") return true;
+    const rawArchivedAt = Number(rec.archivedAt);
+    if (!Number.isFinite(rawArchivedAt) || rawArchivedAt <= 0) return false;
+    const archivedAtMs = rawArchivedAt > 1e12 ? rawArchivedAt : rawArchivedAt * 1000;
+    const refNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    return refNowMs - archivedAtMs > LOCAL_ARCHIVE_TTL_MS;
+  }
+
+  function _readLocalArchivedMap(win) {
+    try {
+      const storage = win && win.localStorage;
+      if (!storage || typeof storage.getItem !== "function") return {};
+      const raw = storage.getItem(LOCAL_ARCHIVE_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (_err) {
+      return {};
+    }
+  }
+
+  function _applyLocalArchiveToCounts(rawCounts, items, win, opts) {
+    const c = extractThreeCounts(rawCounts);
+    const src =
+      rawCounts && rawCounts.counts && typeof rawCounts.counts === "object"
+        ? rawCounts.counts
+        : rawCounts || {};
+    const baseArchived = Number.isFinite(Number(src.archived))
+      ? Math.max(0, Math.round(Number(src.archived)))
+      : 0;
+    const list = Array.isArray(items) ? items : [];
+    if (list.length === 0) {
+      return { pending: c.pending, running: c.running, done: c.done, archived: baseArchived };
+    }
+    const store = _readLocalArchivedMap(win);
+    if (Object.keys(store).length === 0) {
+      return { pending: c.pending, running: c.running, done: c.done, archived: baseArchived };
+    }
+    const nowMs =
+      opts && Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+    let hiddenDone = 0;
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const bkt = String(item.bucket || "").toLowerCase();
+      if (bkt !== "done" && bkt !== "done_unarchived") continue;
+      const k = _normMatchKey(item.title || item.topic || "") || _cleanText(item.id || "");
+      const rec =
+        k &&
+        Object.prototype.hasOwnProperty.call(store, k) &&
+        store[k] &&
+        typeof store[k] === "object"
+          ? store[k]
+          : null;
+      if (!rec || _isLocalArchiveEntryExpired(rec, nowMs)) continue;
+      const curLastAt = _normalizeEpochSec(
+        item.last_at_ts !== undefined && item.last_at_ts !== null ? item.last_at_ts : item._last_at
+      );
+      const curEntryId = _getTopicLatestEntryId(item);
+      const recLastAt = _normalizeEpochSec(rec.lastAt);
+      const recArchivedAt = _normalizeEpochSec(rec.archivedAt);
+      const recEntryId = _cleanText(rec.latestEntryId || "");
+      const hasNewerTs =
+        recLastAt > 0
+          ? curLastAt > recLastAt
+          : curLastAt > 0 && recArchivedAt > 0 && curLastAt > recArchivedAt;
+      const olderThanArchiveWithoutPrevTs =
+        recLastAt === 0 && curLastAt > 0 && recArchivedAt > 0 && curLastAt <= recArchivedAt;
+      const hasNewerEntry =
+        !olderThanArchiveWithoutPrevTs && _isNewerEntryId(curEntryId, recEntryId);
+      if (hasNewerTs || hasNewerEntry) {
+        continue;
+      }
+      hiddenDone += 1;
+    }
+    return {
+      pending: c.pending,
+      running: c.running,
+      done: Math.max(0, c.done - hiddenDone),
+      archived: baseArchived + hiddenDone,
+    };
+  }
+
   function extractThreeCounts(raw) {
     const src = raw && raw.counts && typeof raw.counts === "object" ? raw.counts : raw || {};
     const pendingRaw =
@@ -262,12 +371,14 @@
     const threadsList =
       typeof doc.getElementById === "function" ? doc.getElementById("collie-threads-list") : null;
     if (threadsList) {
-      const rows = _queryAll(threadsList, "[data-thread-root], [data-root-id], .th-pop-item");
+      const rows = _queryAll(threadsList, ".th-pop-item[data-th-pick], [data-thread-root], [data-root-id], .th-pop-item");
       const matchedRow = rows.find((r) => {
         const rid =
-          (r.dataset && (r.dataset.threadRoot || r.dataset.rootId || r.dataset.id)) ||
+          (r.dataset && (r.dataset.thPick || r.dataset.threadRoot || r.dataset.rootId || r.dataset.id)) ||
           (typeof r.getAttribute === "function" &&
-            (r.getAttribute("data-thread-root") || r.getAttribute("data-root-id"))) ||
+            (r.getAttribute("data-th-pick") ||
+              r.getAttribute("data-thread-root") ||
+              r.getAttribute("data-root-id"))) ||
           "";
         if (rootId && _cleanText(rid) === rootId) return true;
         if (normTitle && _normMatchKey(_cleanText(r.textContent || "")) === normTitle) return true;
@@ -473,6 +584,7 @@
       counts: { pending: 0, running: 0, done: 0, archived: 0 },
       theme: detectCollieTheme(doc, win),
       iframeMounted: false,
+      iframeCountsReady: false,
       eventSource: null,
       pollTimer: null,
       sidebarDebounce: null,
@@ -669,10 +781,8 @@
             postToIframe({ type: "task-radar-expanded", expanded: true, version: PLUGIN_VERSION });
           }
         } else if (msg.type === "task-radar-counts" && msg.counts) {
+          state.iframeCountsReady = true;
           applyCounts(msg.counts);
-        } else if (msg.type === "task-radar-request-dom-sync") {
-          // Collector snapshot (/api/super 60-entry window) is the single source of truth.
-          syncThemeToIframe();
         } else if (msg.type === "task-radar-locate-topic") {
           const res = locateTopicInMainChat(doc, win, msg);
           postToIframe(Object.assign({ type: "task-radar-locate-result" }, res));
@@ -713,6 +823,7 @@
         }
       };
       const scheduleSidebarSync = () => {
+        if (!state.expanded) return;
         if (typeof win.setTimeout !== "function") {
           runSidebarSync();
           return;
@@ -741,7 +852,9 @@
           .fetch(snapUrl, { cache: "no-store", credentials: "same-origin" })
           .then((r) => (r && r.ok ? r.json() : null))
           .then((data) => {
-            if (data) applyCounts(data);
+            if (data && !state.iframeCountsReady) {
+              applyCounts(_applyLocalArchiveToCounts(data, data.topics, win));
+            }
           })
           .catch(() => {
             // stay silent if telemetry endpoint is temporarily unreachable
@@ -769,7 +882,9 @@
             try {
               const snap = JSON.parse(ev.data);
               stopPoll();
-              applyCounts(snap);
+              if (!state.iframeCountsReady) {
+                applyCounts(_applyLocalArchiveToCounts(snap, snap && snap.topics, win));
+              }
             } catch (_err) {
               // ignore malformed SSE frame
             }
@@ -851,6 +966,8 @@
   return {
     PLUGIN_VERSION,
     VERSION,
+    LOCAL_ARCHIVE_STORAGE_KEY,
+    LOCAL_ARCHIVE_TTL_MS,
     STYLE_ID,
     TOGGLE_ROW_ID,
     DRAWER_ID,
@@ -861,6 +978,7 @@
     extractViewQuery,
     resolveProxyPrefix,
     detectCollieTheme,
+    applyLocalArchiveToCounts: _applyLocalArchiveToCounts,
     locateTopicInMainChat,
     extractThreeCounts,
     formatStripLabels,

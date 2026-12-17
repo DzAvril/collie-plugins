@@ -23,11 +23,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote
 
-__version__ = "0.9.4"
+__version__ = "0.9.5"
 
 DEFAULT_LOOKBACK_DAYS = 7
 DEFAULT_UNARCHIVED_WINDOW_SEC = 24 * 3600
-RECENT_MAIN_WINDOW_ENTRIES = 60
 MAX_TRACES = 30
 MAX_RECENT_WORKERS = 32
 DEFAULT_STALL_SEC = 1800
@@ -1186,18 +1185,25 @@ def collect_snapshot(
 
                     if "thread" in cols:
                         has_thread_col = True
-                        for topic_val, at_sec in conn.execute(
-                            f"SELECT {topic_col}, at FROM entries "
-                            f"WHERE thread = 'chat:main' "
-                            f"ORDER BY {order_col} DESC LIMIT ?",
-                            (RECENT_MAIN_WINDOW_ENTRIES,),
-                        ):
-                            tname = str(topic_val or "").strip()
-                            if tname:
-                                recent_main_topics.add(tname)
-                                ts_val = float(at_sec or 0.0)
-                                if ts_val > recent_main_last_at.get(tname, 0.0):
-                                    recent_main_last_at[tname] = ts_val
+                        if "topic" in cols:
+                            for topic_val, max_at in conn.execute(
+                                "SELECT topic, MAX(at) FROM entries "
+                                "WHERE thread = 'chat:main' AND at >= ? "
+                                "AND topic IS NOT NULL AND TRIM(topic) != '' "
+                                "GROUP BY topic",
+                                (unarchived_cutoff,),
+                            ):
+                                tname = str(topic_val or "").strip()
+                                if tname:
+                                    recent_main_topics.add(tname)
+                                    ts_val = float(max_at or 0.0)
+                                    if ts_val > recent_main_last_at.get(tname, 0.0):
+                                        recent_main_last_at[tname] = ts_val
+                                    meta = recent_topics_meta.setdefault(
+                                        tname, {"entry_count": 0, "last_at": ts_val}
+                                    )
+                                    if ts_val > meta["last_at"]:
+                                        meta["last_at"] = ts_val
 
                     # 6b) Scan option entries & kv.pending_ids (including check:true ack cards) for open待拍板 items
                     card_cutoff = int(now - 30 * 86400)
@@ -1348,6 +1354,80 @@ def collect_snapshot(
                                     "summary": summary,
                                 }
                             )
+
+                    # 6d) Guarantee full latest_entry_id & recent_events coverage for ALL 24h active topics
+                    # (never truncated by the LIMIT 320 global feed scan above)
+                    if "topic" in cols:
+                        active_24h_topics: Set[str] = set(recent_main_topics)
+                        for eid, topic_val in conn.execute(
+                            f"SELECT e.id, e.topic FROM entries e "
+                            f"INNER JOIN ("
+                            f"  SELECT topic, MAX({order_col}) AS max_ord FROM entries "
+                            f"  WHERE at >= ? AND topic IS NOT NULL AND TRIM(topic) != '' "
+                            f"  GROUP BY topic"
+                            f") latest ON e.topic = latest.topic AND e.{order_col} = latest.max_ord "
+                            f"WHERE e.at >= ? "
+                            f"ORDER BY e.{order_col} DESC",
+                            (unarchived_cutoff, unarchived_cutoff),
+                        ):
+                            tname = str(topic_val or "").strip()
+                            if tname:
+                                active_24h_topics.add(tname)
+                                if tname not in latest_entry_id_by_topic:
+                                    latest_entry_id_by_topic[tname] = str(eid)
+
+                        missing_24h_ev_topics = sorted(
+                            t for t in active_24h_topics if t not in recent_events_by_topic
+                        )
+                        if missing_24h_ev_topics:
+                            chunk_size = 500
+                            for start in range(0, len(missing_24h_ev_topics), chunk_size):
+                                chunk = missing_24h_ev_topics[start : start + chunk_size]
+                                placeholders = ",".join("?" for _ in chunk)
+                                for eid, at_sec, topic_val, data_s in conn.execute(
+                                    f"SELECT id, at, topic, data FROM entries "
+                                    f"WHERE at >= ? AND TRIM(topic) IN ({placeholders}) "
+                                    f"ORDER BY {order_col} DESC",
+                                    [unarchived_cutoff, *chunk],
+                                ):
+                                    tname = str(topic_val or "").strip()
+                                    if not tname:
+                                        continue
+                                    ev_list = recent_events_by_topic.setdefault(tname, [])
+                                    if len(ev_list) >= 3:
+                                        continue
+                                    d = _safe_json_loads(data_s, {})
+                                    if not isinstance(d, dict):
+                                        continue
+                                    role = str(d.get("role") or "").strip().lower()
+                                    if role not in ("event", "collie", "user"):
+                                        continue
+                                    ets = _parse_iso_ts(d.get("at")) or float(at_sec or now)
+                                    eid_s = str(eid)
+                                    if tname not in latest_entry_id_by_topic:
+                                        latest_entry_id_by_topic[tname] = eid_s
+                                    raw_entry_txt = str(d.get("text") or "")
+                                    if raw_entry_txt and _ENTRY_DEP_CUE_RE.search(raw_entry_txt):
+                                        dep_bucket_lines = entry_dep_lines_by_topic.setdefault(tname, [])
+                                        if len(dep_bucket_lines) < 24:
+                                            for raw_ln in raw_entry_txt.splitlines():
+                                                if len(dep_bucket_lines) >= 24:
+                                                    break
+                                                if _ENTRY_DEP_CUE_RE.search(raw_ln):
+                                                    cleaned_ln = redact_text(raw_ln, max_len=140)
+                                                    if cleaned_ln and cleaned_ln not in dep_bucket_lines:
+                                                        dep_bucket_lines.append(cleaned_ln)
+                                    summary = _first_meaningful_line(raw_entry_txt, max_len=120)
+                                    if summary:
+                                        ev_list.append(
+                                            {
+                                                "entry_id": eid_s,
+                                                "role": role,
+                                                "at": _format_iso_local(ets),
+                                                "age_sec": max(0, int(now - ets)),
+                                                "summary": redact_text(summary, max_len=110),
+                                            }
+                                        )
         except (sqlite3.Error, OSError):
             db_degraded = True
         finally:

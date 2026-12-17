@@ -9,6 +9,10 @@ When collapsed, it inserts a single lightweight status toggle row inside Collie'
 - **Warm Paper Topic Notebooks**: structured cards with pending approvals, goals, checklists, active workers/timers, cross-topic dependency jumps, and quick return to the main chat.
 - **Automatic Theme Sync**: automatically follows Collie Hub's native light/dark theme and coat palette.
 
+### Active 24h Window & Independent Local Archive (v0.9.5)
+
+Completed `chat:main` topics stay in the unarchived **Done** bucket for a rolling 24-hour window with `collector.py` as the single authoritative source of truth. Any non-depended completed card can be dismissed locally via its `×` button (`localStorage['taskRadar.archivedTopics.v1']`, zero server writes); dismissed cards can be restored manually from the bottom archive drawer, auto-restore on new activity or reactivation, and prune automatically after 30 days or backend archival.
+
 ## Requirements
 
 - Collie `>= 0.4.4`

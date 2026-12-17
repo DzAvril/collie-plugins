@@ -5,7 +5,7 @@
   "subtitle": "Loopback reverse proxy and collapsible left-sidebar meadow overview, runtime pulse strip, and topic notebooks",
   "description": "Loopback-only (127.0.0.1:17799) transparent reverse proxy and collapsible left-sidebar situation radar for Collie Hub. Forwards HTTP/SSE/WebSocket traffic with pre-connect failover and ?native=1 bypass, while reading herd.db strictly read-only (mode=ro + PRAGMA query_only=ON) to render an ink-line herding meadow, runtime pulse strip, and topic notebooks.",
   "kind": "service",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "min_collie_version": "0.4.4",
   "author": "LuckyCM",
   "license": "MIT",

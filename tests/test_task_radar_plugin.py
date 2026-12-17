@@ -371,6 +371,92 @@ class TestCollectorSecurityAndSqlite(unittest.TestCase):
             self.assertEqual(by_topic["RecentWaitingTopic"]["bucket"], "done_unarchived")
             self.assertEqual(snap["counts"]["done_unarchived"], 2)
 
+    def test_direct_24h_sql_retains_deep_active_topics_with_full_latest_entry_id_and_events(self) -> None:
+        self.assertFalse(hasattr(collector, "RECENT_MAIN_WINDOW_ENTRIES"))
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            now = 1_800_000_000.0
+            conn = _init_minimal_herd_db(cdir / "herd.db")
+            try:
+                # An active 24h topic posted 20 hours ago, followed by 700 newer chat:main entries
+                # (exceeds both the legacy 600-entry window and the 320-entry global feed scan).
+                conn.execute(
+                    "INSERT INTO entries (id, at, thread, topic, data) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        "e_deep_1",
+                        int(now - 21 * 3600),
+                        "chat:main",
+                        "DeepActive24hTopic",
+                        json.dumps({"id": "e_deep_1", "role": "collie", "topic": "DeepActive24hTopic", "text": "Initial deep milestone."}),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO entries (id, at, thread, topic, data) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        "e_deep_2",
+                        int(now - 20 * 3600),
+                        "chat:main",
+                        "DeepActive24hTopic",
+                        json.dumps({"id": "e_deep_2", "role": "collie", "topic": "DeepActive24hTopic", "text": "Wrapped up cleanly at depth 700."}),
+                    ),
+                )
+                # An older topic outside the 24h unarchived cutoff
+                conn.execute(
+                    "INSERT INTO entries (id, at, thread, topic, data) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        "e_expired_30h",
+                        int(now - 30 * 3600),
+                        "chat:main",
+                        "Expired30hTopic",
+                        json.dumps({"id": "e_expired_30h", "role": "collie", "topic": "Expired30hTopic", "text": "Older than 24h."}),
+                    ),
+                )
+                conn.executemany(
+                    "INSERT INTO entries (id, at, thread, topic, data) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (
+                            f"e_busy_{i}",
+                            int(now - 3600 + i),
+                            "chat:main",
+                            "BusyRecentTopic",
+                            json.dumps({"id": f"e_busy_{i}", "role": "collie", "topic": "BusyRecentTopic", "text": f"Turn {i}"}),
+                        )
+                        for i in range(700)
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            tasks_dir = cdir / "router" / "memory" / "tasks"
+            tasks_dir.mkdir(parents=True, exist_ok=True)
+            (tasks_dir / "dormant-backlog.md").write_text(
+                "# DormantBacklogTopic\n"
+                "- Goal: Long-term parked item\n"
+                "- Status:\n"
+                "  - `[ ]` Waiting on future milestone\n"
+                "- Next: 暂缓观察\n",
+                encoding="utf-8",
+            )
+
+            snap = collector.collect_snapshot(cdir, now_ts=now)
+            by_topic = {t["topic"]: t for t in snap["topics"]}
+
+            # 24h active topic at depth >700 MUST stay in done_unarchived with full latest_entry_id & recent_events
+            self.assertEqual(by_topic["DeepActive24hTopic"]["bucket"], "done_unarchived")
+            self.assertEqual(by_topic["DeepActive24hTopic"]["latest_entry_id"], "e_deep_2")
+            deep_events = by_topic["DeepActive24hTopic"]["notebook"]["recent_events"]
+            self.assertGreaterEqual(len(deep_events), 1)
+            self.assertEqual(deep_events[0]["entry_id"], "e_deep_2")
+            self.assertIn("Wrapped up cleanly at depth 700", deep_events[0]["summary"])
+
+            self.assertEqual(by_topic["BusyRecentTopic"]["bucket"], "done_unarchived")
+            self.assertEqual(by_topic["BusyRecentTopic"]["latest_entry_id"], "e_busy_699")
+            # Outside 24h cutoff and dormant tasks/*.md MUST stay in archived
+            self.assertEqual(by_topic["Expired30hTopic"]["bucket"], "archived")
+            self.assertEqual(by_topic["DormantBacklogTopic"]["bucket"], "archived")
+            self.assertEqual(snap["counts"]["done_unarchived"], 2)
+
     def test_generic_words_do_not_create_false_dependency_edges(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cdir = Path(td)
@@ -556,7 +642,7 @@ class TestServerSecurityAndProxy(unittest.TestCase):
                         self.assertIn(directive, csp)
                     self.assertNotIn("127.0.0.1:*", csp)
                     self.assertNotIn("localhost:*", csp)
-                    self.assertIn(b"?v=0.9.4", body)
+                    self.assertIn(b"?v=0.9.5", body)
                 finally:
                     conn.close()
             finally:
@@ -571,7 +657,7 @@ class TestServerSecurityAndProxy(unittest.TestCase):
         # `if(window.__colliePluginProxyPrefix===P)return;` guard short-circuits and
         # native `/api/*` requests keep Collie session auth instead of hitting 401.
         self.assertLess(prefix_idx, head_open)
-        self.assertIn(b'/_task_radar/static/inject.js?v=0.9.4', injected)
+        self.assertIn(b'/_task_radar/static/inject.js?v=0.9.5', injected)
         self.assertLess(injected.index(b"inject.js"), injected.index(b"</body>"))
 
     def test_no_post_replay_after_connect_and_failover_only_on_connect_error(self) -> None:
@@ -799,7 +885,7 @@ class TestServerSecurityAndProxy(unittest.TestCase):
                         r_norm = conn.getresponse()
                         b_norm = r_norm.read()
                         self.assertEqual(r_norm.status, 200)
-                        self.assertIn(b"/_task_radar/static/inject.js?v=0.9.4", b_norm)
+                        self.assertIn(b"/_task_radar/static/inject.js?v=0.9.5", b_norm)
                     finally:
                         conn.close()
                 finally:
@@ -932,14 +1018,14 @@ class TestRuntimeProbeAndStatus(unittest.TestCase):
             data = json.loads(res.stdout.strip())
             self.assertEqual(data["state"], "stopped")
             self.assertNotIn("web_url", data)
-            self.assertEqual(data["version"], "0.9.4")
+            self.assertEqual(data["version"], "0.9.5")
 
 
 class TestFrontendAndManifestHygiene(unittest.TestCase):
     def test_manifest_config_and_layout_conventions(self) -> None:
         manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], 2)
-        self.assertEqual(manifest["version"], "0.9.4")
+        self.assertEqual(manifest["version"], "0.9.5")
         self.assertEqual(manifest["name"], "Flock Overview (Task Radar)")
         self.assertNotIn("web_url", manifest)
         self.assertEqual(manifest["permissions"]["access"], "read_write")
@@ -954,10 +1040,10 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
         self.assertFalse((PLUGIN_DIR / "LICENSE").exists())
         self.assertEqual(list(PLUGIN_DIR.rglob("*.gif")), [])
 
-        # All versioned modules aligned at 0.9.4
-        self.assertEqual(collector.__version__, "0.9.4")
-        self.assertEqual(server.__version__, "0.9.4")
-        self.assertEqual(status.DEFAULT_VERSION, "0.9.4")
+        # All versioned modules aligned at 0.9.5
+        self.assertEqual(collector.__version__, "0.9.5")
+        self.assertEqual(server.__version__, "0.9.5")
+        self.assertEqual(status.DEFAULT_VERSION, "0.9.5")
 
     def test_js_syntax_and_security_hygiene(self) -> None:
         sidebar_js = (STATIC_DIR / "sidebar.js").read_text(encoding="utf-8")
@@ -989,7 +1075,7 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
         self.assertNotIn("obs.observe(document.body", inject_js)
         self.assertNotIn("bodyObs.observe(doc.body", inject_js)
 
-        # Dead/demo/coupled code pruned
+        # Dead/demo/coupled/DOM-sync code completely pruned (collector.py is sole source of truth)
         self.assertNotIn("buildDemoSnapshot", sidebar_js)
         self.assertNotIn("DEMO_FLOW_SEQUENCE", sidebar_js)
         self.assertNotIn("DEMO_FLOW_SEQUENCE", physics_js)
@@ -999,8 +1085,18 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
         self.assertNotIn("topic-lanes", inject_js)
         self.assertNotIn("topic-lanes", sidebar_js)
         self.assertNotIn("readCollieThreadsDom", inject_js)
+        self.assertNotIn("readNativeThreadsDom", inject_js)
+        self.assertNotIn("syncNativeThreads", inject_js)
+        self.assertNotIn("task-radar-dom-sync", inject_js)
+        self.assertNotIn("task-radar-dom-sync", sidebar_js)
+        self.assertNotIn("applyDomSyncMessage", sidebar_js)
+        self.assertNotIn("state.domSync", inject_js)
+        self.assertNotIn("state.domSync", sidebar_js)
         self.assertNotIn("pushDomSyncToIframe", inject_js)
         self.assertNotIn("syncDomTopics", inject_js)
+
+        # Zero nested <button> inside <div role="button">
+        self.assertNotIn('setAttribute("role", "button")', sidebar_js)
 
         # Node syntax check & behavioral smoke test when node is installed
         node_bin = shutil.which("node")
@@ -1026,13 +1122,931 @@ class TestFrontendAndManifestHygiene(unittest.TestCase):
                 "const slots = P.computeMeadowSheepSlots('running', 12);"
                 "if (slots.rendered !== 10 || slots.overflow !== 2) process.exit(13);"
                 "if (!I.isNativeBypassUrl('?native=1')) process.exit(14);"
-                "if (I.PLUGIN_VERSION !== '0.9.4') process.exit(15);"
+                "if (I.PLUGIN_VERSION !== '0.9.5') process.exit(15);"
                 "if (typeof I.readCollieThreadsDom !== 'undefined') process.exit(16);"
+                "if (typeof I.readNativeThreadsDom !== 'undefined') process.exit(17);"
+                "if (I.LOCAL_ARCHIVE_STORAGE_KEY !== 'taskRadar.archivedTopics.v1') process.exit(18);"
+                "if (typeof I.applyLocalArchiveToCounts !== 'function') process.exit(19);"
                 "console.log('JS_OK');"
             )
             res = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, timeout=5.0)
             self.assertEqual(res.returncode, 0, f"JS runtime check failed: {res.stderr}")
             self.assertIn("JS_OK", res.stdout)
+
+    def test_inject_strict_postmessage_and_local_archive_parity_via_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+
+        harness = r"""
+const assert = require("assert");
+const inject = require(process.argv[1]);
+
+function makeEl(tag, opts = {}) {
+  const attrs = Object.assign({}, opts.attrs || {});
+  const children = [];
+  const listeners = {};
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: opts.id || "",
+    className: opts.className || "",
+    hidden: Boolean(opts.hidden),
+    textContent: opts.textContent || "",
+    children,
+    parentElement: null,
+    nextSibling: null,
+    dataset: Object.assign({}, opts.dataset || {}),
+    contentWindow: opts.contentWindow || null,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+      if (k === "id") el.id = String(v);
+    },
+    removeAttribute(k) { delete attrs[k]; },
+    appendChild(c) {
+      if (children.length > 0) children[children.length - 1].nextSibling = c;
+      c.parentElement = el;
+      c.nextSibling = null;
+      children.push(c);
+      return c;
+    },
+    insertBefore(c, ref) {
+      const idx = ref ? children.indexOf(ref) : -1;
+      if (idx < 0) return el.appendChild(c);
+      c.parentElement = el;
+      children.splice(idx, 0, c);
+      for (let i = 0; i < children.length; i++) {
+        children[i].nextSibling = children[i + 1] || null;
+      }
+      return c;
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch(ev, arg) { (listeners[ev] || []).forEach((fn) => fn(arg)); },
+    querySelector(sel) {
+      const found = el.querySelectorAll(sel);
+      return found.length > 0 ? found[0] : null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const matches = (node) => {
+        if (sel === ".tr-summary") return node.className.split(/\s+/).includes("tr-summary");
+        if (sel === ".tr-action") return node.className.split(/\s+/).includes("tr-action");
+        if (sel === "header.side-head") return node.tagName === "HEADER" && node.className.includes("side-head");
+        if (sel === "nav.side-nav") return node.tagName === "NAV" && node.className.includes("side-nav");
+        if (sel === "[data-tr-folded]") return node.hasAttribute("data-tr-folded");
+        return false;
+      };
+      const walk = (n) => {
+        for (const ch of n.children || []) {
+          if (matches(ch)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(el);
+      return out;
+    },
+  };
+  return el;
+}
+
+// Build mock Collie sidebar DOM (preserving #nav-collie, #nav-auto, #side-plugins, footer.side-foot)
+const head = makeEl("head");
+const sideFull = makeEl("div", { id: "side-full" });
+const sideHead = makeEl("header", { className: "side-head" });
+const sideNav = makeEl("nav", { className: "side-nav" });
+const navCollie = makeEl("a", { id: "nav-collie" });
+const navAuto = makeEl("a", { id: "nav-auto" });
+sideNav.appendChild(navCollie);
+sideNav.appendChild(navAuto);
+const sideScroll = makeEl("div", { className: "side-scroll" });
+const sidePlugins = makeEl("div", { id: "side-plugins" });
+const sideFoot = makeEl("footer", { className: "side-foot" });
+sideFull.appendChild(sideHead);
+sideFull.appendChild(sideNav);
+sideFull.appendChild(sideScroll);
+sideFull.appendChild(sidePlugins);
+sideFull.appendChild(sideFoot);
+
+const postedMessages = [];
+const fakeIframeWin = {
+  postMessage(payload, targetOrigin) {
+    postedMessages.push({ payload, targetOrigin });
+  },
+};
+
+const winListeners = {};
+const doc = {
+  head,
+  documentElement: makeEl("html", { attrs: { "data-theme": "light", "data-coat": "warm" } }),
+  getElementById(id) {
+    const walk = (n) => {
+      if (n.id === id) return n;
+      for (const ch of n.children || []) {
+        const hit = walk(ch);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(sideFull) || walk(head);
+  },
+  createElement(tag) {
+    const el = makeEl(tag);
+    if (String(tag).toLowerCase() === "iframe") {
+      el.contentWindow = fakeIframeWin;
+    }
+    return el;
+  },
+  querySelector(sel) { return sideFull.querySelector(sel); },
+  querySelectorAll(sel) { return sideFull.querySelectorAll(sel); },
+};
+
+// 1. Mount controller: verify zero DOM sync, strict same-origin postMessage, chrome preservation
+assert.strictEqual(typeof inject.readNativeThreadsDom, "undefined");
+const origin = "http://127.0.0.1:17799";
+const nowSec = 1800000000;
+const nowMs = nowSec * 1000;
+const archiveStore = {
+  donealpha: { title: "DoneAlpha", archivedAt: nowSec - 600, lastAt: nowSec - 1000, latestEntryId: "e100" },
+  donebeta: { title: "DoneBeta", archivedAt: nowSec - 600, lastAt: nowSec - 1000, latestEntryId: "e200" },
+  doneexpired: { title: "DoneExpired", archivedAt: nowSec - 31 * 86400, lastAt: nowSec - 31 * 86400, latestEntryId: "e50" },
+};
+const win = {
+  location: { origin, pathname: "/", search: "", href: origin + "/" },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+  localStorage: {
+    getItem(k) { return k === inject.LOCAL_ARCHIVE_STORAGE_KEY ? JSON.stringify(archiveStore) : null; },
+  },
+};
+const ctrl = inject.mountController({ document: doc, window: win, disableNetwork: true });
+assert(ctrl);
+assert.strictEqual(typeof ctrl.syncNativeThreads, "undefined");
+assert.strictEqual(typeof ctrl.getDomSync, "undefined");
+
+ctrl.setExpanded(true);
+assert.strictEqual(sideScroll.getAttribute("data-tr-folded"), "1");
+assert.strictEqual(navCollie.getAttribute("data-tr-folded"), null);
+assert.strictEqual(navAuto.getAttribute("data-tr-folded"), null);
+assert.strictEqual(sidePlugins.getAttribute("data-tr-folded"), null);
+assert.strictEqual(sideFoot.getAttribute("data-tr-folded"), null);
+
+// Zero task-radar-dom-sync messages & strict same-origin targetOrigin on every postMessage
+assert.strictEqual(
+  postedMessages.filter((m) => m.payload && String(m.payload.type || "").includes("dom-sync")).length,
+  0
+);
+for (const m of postedMessages) {
+  assert.strictEqual(m.targetOrigin, origin, "must never post with wildcard '*'");
+  assert.notStrictEqual(m.targetOrigin, "*");
+}
+
+// Foreign origin or wrong source MUST be rejected
+for (const fn of winListeners.message || []) {
+  fn({ origin: "http://evil.example:9999", source: fakeIframeWin, data: { type: "task-radar-counts", counts: { pending: 99, running: 99, done: 99 } } });
+  fn({ origin, source: {}, data: { type: "task-radar-counts", counts: { pending: 88, running: 88, done: 88 } } });
+}
+assert.deepStrictEqual(ctrl.getCounts(), { pending: 0, running: 0, done: 0, archived: 0 });
+
+// Valid same-origin + exact iframe source updates toggle counts
+for (const fn of winListeners.message || []) {
+  fn({ origin, source: fakeIframeWin, data: { type: "task-radar-counts", counts: { pending: 2, running: 1, done: 3, archived: 4 } } });
+}
+assert.deepStrictEqual(ctrl.getCounts(), { pending: 2, running: 1, done: 3, archived: 4 });
+
+// 2. Parity test for applyLocalArchiveToCounts: latestEntryId auto-restore + hasOwnProperty guard + 30d TTL
+const adjusted = inject.applyLocalArchiveToCounts(
+  { counts: { pending: 1, running: 1, done_unarchived: 4, archived: 1 } },
+  [
+    // Still archived: same lastAt and same latestEntryId
+    { id: "topic:DoneAlpha", title: "DoneAlpha", bucket: "done_unarchived", last_at_ts: nowSec - 1000, latest_entry_id: "e100" },
+    // Auto-restored by newer latestEntryId EVEN THOUGH last_at_ts is identical!
+    { id: "topic:DoneBeta", title: "DoneBeta", bucket: "done_unarchived", last_at_ts: nowSec - 1000, notebook: { latest_entry_id: "e205" } },
+    // Expired (>30 days archivedAt) -> must NOT hide
+    { id: "topic:DoneExpired", title: "DoneExpired", bucket: "done_unarchived", last_at_ts: nowSec - 31 * 86400, latest_entry_id: "e50" },
+    // Prototype property name ('toString' / 'constructor') -> hasOwnProperty guard prevents false hit
+    { id: "topic:toString", title: "toString", bucket: "done_unarchived", last_at_ts: nowSec - 500, latest_entry_id: "e9" },
+  ],
+  win,
+  { nowMs }
+);
+// Only DoneAlpha is hidden -> done: 4 - 1 = 3, archived: 1 + 1 = 2
+assert.deepStrictEqual(adjusted, { pending: 1, running: 1, done: 3, archived: 2 });
+console.log("INJECT_PARITY_OK");
+"""
+        res = subprocess.run(
+            [node_bin, "-e", harness, str(STATIC_DIR / "inject.js")],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        self.assertEqual(res.returncode, 0, f"inject.js parity test failed: {res.stderr}\n{res.stdout}")
+        self.assertIn("INJECT_PARITY_OK", res.stdout)
+
+    def test_local_archive_auto_restore_and_manual_restore_via_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+
+        harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const physicsSrc = fs.readFileSync(process.argv[1], "utf8");
+const sidebarSrc = fs.readFileSync(process.argv[2], "utf8");
+
+function makeNode(tag, id) {
+  const attrs = {};
+  const listeners = {};
+  const classes = new Set();
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: id || "",
+    hidden: false,
+    title: "",
+    textContent: "",
+    dataset: {},
+    style: { setProperty() {} },
+    children: [],
+    childNodes: [],
+    classList: {
+      add(...cs) { cs.forEach((c) => classes.add(c)); },
+      remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    get className() { return Array.from(classes).join(" "); },
+    set className(v) {
+      classes.clear();
+      String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    appendChild(c) {
+      if (c && c._isFrag) {
+        for (const sub of c.children) node.appendChild(sub);
+        return c;
+      }
+      c.parentElement = node;
+      node.children.push(c);
+      node.childNodes = node.children;
+      return c;
+    },
+    append(...items) { items.forEach((i) => node.appendChild(i)); },
+    replaceChildren(...items) {
+      node.children = [];
+      node.childNodes = node.children;
+      items.forEach((i) => node.appendChild(i));
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    hasListener(ev) { return Boolean(listeners[ev] && listeners[ev].length > 0); },
+    click(evObj) {
+      const ev = Object.assign({ stopPropagation() { ev._stopped = true; }, preventDefault() { ev._prevented = true; } }, evObj || {});
+      (listeners.click || []).forEach((fn) => fn(ev));
+      return ev;
+    },
+    dispatchKeydown(key) {
+      const ev = { key, stopPropagation() { ev._stopped = true; }, preventDefault() { ev._prevented = true; } };
+      // Simulate browser event bubbling from target up to ancestors
+      let cur = node;
+      while (cur) {
+        if (cur._listeners && cur._listeners.keydown) {
+          cur._listeners.keydown.forEach((fn) => fn(ev));
+        }
+        if (ev._stopped) break;
+        cur = cur.parentElement;
+      }
+      // Native <button type="button"> activates ONLY itself on Enter/Space (not sibling buttons)
+      if (node.tagName === "BUTTON" && (key === "Enter" || key === " ")) {
+        node.click();
+      }
+      return ev;
+    },
+    _listeners: listeners,
+    parentElement: null,
+    getBoundingClientRect() { return { left: 0, top: 0, bottom: 20, width: 260, height: 126 }; },
+    querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const clsMatch = sel.startsWith(".") ? sel.slice(1) : null;
+      const walk = (n) => {
+        for (const ch of n.children || []) {
+          if (clsMatch && ch.classList && ch.classList.contains(clsMatch)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(node);
+      return out;
+    },
+  };
+  return node;
+}
+
+const byId = new Map();
+for (const id of [
+  "radar-rail", "live-pill", "live-dot", "live-label", "btn-tab-all", "count-all",
+  "tanks-bay", "tanks-stage", "tanks-canvas", "btn-capillary-dep", "burette-readouts",
+  "burette-col-pending", "burette-col-running", "burette-col-done",
+  "burette-num-pending", "burette-num-running", "burette-num-done",
+  "flow-toast", "flow-toast-from-dot", "flow-toast-from", "flow-toast-to", "flow-toast-title",
+  "pulse-strip", "pulse-running", "pulse-running-text", "pulse-schedule", "pulse-schedule-text",
+  "pulse-done-today", "pulse-today-text", "dep-filter-bar", "dep-filter-text", "btn-dep-filter-clear",
+  "pipe-scroll", "pipe-stage", "pipe-svg", "pipe-nodes", "pipe-empty",
+  "archive-footer", "btn-archive-toggle", "count-archived", "archive-caret", "archive-list",
+]) {
+  byId.set(id, makeNode("div", id));
+}
+// Minimal 2D canvas stub
+byId.get("tanks-canvas").getContext = () => null;
+
+const storageBacking = new Map();
+const storageMock = {
+  getItem(k) { return storageBacking.has(k) ? storageBacking.get(k) : null; },
+  setItem(k, v) { storageBacking.set(k, String(v)); },
+  removeItem(k) { storageBacking.delete(k); },
+};
+
+const parentPosts = [];
+const ORIGIN = "http://127.0.0.1:17799";
+
+const mockDoc = {
+  readyState: "complete",
+  visibilityState: "visible",
+  documentElement: makeNode("html"),
+  getElementById(id) { return byId.get(id) || null; },
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(_ns, tag) { return makeNode(tag); },
+  createDocumentFragment() {
+    const f = makeNode("frag");
+    f._isFrag = true;
+    return f;
+  },
+  addEventListener() {},
+};
+
+const sandbox = {
+  console,
+  Math,
+  Date,
+  Number,
+  String,
+  Boolean,
+  Array,
+  Object,
+  Map,
+  Set,
+  JSON,
+  URLSearchParams,
+  document: mockDoc,
+  localStorage: storageMock,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame: () => {},
+  fetch: () => new Promise(() => {}),
+  addEventListener() {},
+  location: { origin: ORIGIN, pathname: "/_task_radar/sidebar.html", search: "", href: ORIGIN + "/_task_radar/sidebar.html" },
+  parent: {
+    postMessage(payload, targetOrigin) {
+      parentPosts.push({ payload, targetOrigin });
+    },
+  },
+  matchMedia: () => ({ matches: true, addEventListener() {} }),
+  devicePixelRatio: 1,
+  __TASK_RADAR_BOOTSTRAP__: {
+    counts: { pending: 1, running: 1, done_unarchived: 2, archived: 1 },
+    topics: [
+      { id: "topic:PendingOne", title: "PendingOne", topic: "PendingOne", bucket: "pending", state: "requires_action", last_at_ts: 1800000010, latest_entry_id: "e10" },
+      { id: "topic:RunningOne", title: "RunningOne", topic: "RunningOne", bucket: "running", state: "running", last_at_ts: 1800000020, latest_entry_id: "e20" },
+      { id: "topic:DoneAlpha", title: "DoneAlpha", topic: "DoneAlpha", bucket: "done_unarchived", state: "done", last_at_ts: 1800000100, latest_entry_id: "e100" },
+      { id: "topic:DoneBeta", title: "DoneBeta", topic: "DoneBeta", bucket: "done_unarchived", state: "done", last_at_ts: 1800000110, latest_entry_id: "e110" },
+      { id: "topic:BackendOld", title: "BackendOld", topic: "BackendOld", bucket: "archived", state: "done", last_at_ts: 1799800000, latest_entry_id: "e05" },
+    ],
+  },
+};
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox;
+
+vm.createContext(sandbox);
+vm.runInContext(physicsSrc, sandbox);
+vm.runInContext(sidebarSrc, sandbox);
+
+const S = sandbox.TaskRadarSidebar;
+const eqCounts = (expected) => assert.deepStrictEqual(JSON.parse(JSON.stringify(S.getLiveCounts())), expected);
+assert.strictEqual(S.PLUGIN_VERSION, "0.9.5");
+assert.strictEqual(S.LOCAL_ARCHIVE_STORAGE_KEY, "taskRadar.archivedTopics.v1");
+assert.strictEqual(S.LOCAL_ARCHIVE_TTL_MS, 30 * 86400 * 1000);
+assert.strictEqual(typeof S.applyDomSyncMessage, "undefined");
+eqCounts({ pending: 1, running: 1, done: 2, archived: 1 });
+assert.strictEqual(byId.get("count-all").textContent, "4");
+assert.strictEqual(byId.get("count-archived").textContent, "1");
+
+// 1. Verify `×` archive buttons exist ONLY on done_unarchived cards (both collapsed row and expanded notebook)
+const pipeNodes = byId.get("pipe-nodes");
+const doneRows = pipeNodes.children.filter((n) => n.dataset.bucket === "done");
+const activeRows = pipeNodes.children.filter((n) => n.dataset.bucket !== "done");
+assert.strictEqual(doneRows.length, 2);
+for (const n of activeRows) {
+  assert.strictEqual(n.querySelectorAll(".topic-archive-btn").length, 0, "pending/running must not have archive X");
+}
+const alphaRow = doneRows.find((n) => n.dataset.topic === "topic:DoneAlpha");
+assert(alphaRow);
+assert.strictEqual(alphaRow.querySelectorAll(".topic-archive-btn").length, 2, "both collapsed row and expanded notebook have archive X");
+const archBtn = alphaRow.querySelector(".topic-archive-btn");
+assert(archBtn, "done_unarchived card must render .topic-archive-btn");
+assert.strictEqual(archBtn.title, "归档话题");
+assert.strictEqual(archBtn.getAttribute("aria-label"), "归档此话题");
+
+// 2. Click `×` on DoneAlpha -> archives locally, updates counts, posts to parent with exact origin
+parentPosts.length = 0;
+const clickEv = archBtn.click();
+assert.strictEqual(clickEv._stopped, true, "archive click must stopPropagation");
+
+const stored1 = JSON.parse(storageMock.getItem("taskRadar.archivedTopics.v1"));
+assert(stored1.donealpha && stored1.donealpha.title === "DoneAlpha" && stored1.donealpha.latestEntryId === "e100");
+eqCounts({ pending: 1, running: 1, done: 1, archived: 2 });
+assert.strictEqual(byId.get("count-all").textContent, "3");
+assert.strictEqual(byId.get("burette-num-done").textContent, "01");
+assert.strictEqual(byId.get("count-archived").textContent, "2");
+
+const countPosts = parentPosts.filter((m) => m.payload && m.payload.type === "task-radar-counts");
+assert(countPosts.length >= 1, "must post updated counts to inject.js");
+const latestCountPost = countPosts[countPosts.length - 1];
+assert.strictEqual(latestCountPost.targetOrigin, ORIGIN);
+assert.strictEqual(latestCountPost.payload.counts.done, 1);
+assert.strictEqual(latestCountPost.payload.counts.archived, 2);
+
+// Archived drawer has BackendOld (no restore btn) and DoneAlpha (has subtle `恢复` btn)
+const archList = byId.get("archive-list");
+assert.strictEqual(archList.children.length, 2);
+const backendEntry = archList.children.find((n) => n.dataset.topic === "topic:BackendOld");
+const localEntry = archList.children.find((n) => n.dataset.topic === "topic:DoneAlpha");
+assert(backendEntry && backendEntry.querySelectorAll(".topic-restore-btn").length === 0);
+assert(localEntry && localEntry.querySelectorAll(".topic-restore-btn").length >= 1);
+
+// 3. Auto-restore Case A: DoneAlpha moves to `running` in fresh snapshot -> auto-deleted from storage & reappears
+S.applyBackendSnapshot({
+  counts: { pending: 1, running: 2, done_unarchived: 1, archived: 1 },
+  topics: [
+    { id: "topic:PendingOne", title: "PendingOne", topic: "PendingOne", bucket: "pending", state: "requires_action", last_at_ts: 1800000010, latest_entry_id: "e10" },
+    { id: "topic:RunningOne", title: "RunningOne", topic: "RunningOne", bucket: "running", state: "running", last_at_ts: 1800000020, latest_entry_id: "e20" },
+    { id: "topic:DoneAlpha", title: "DoneAlpha", topic: "DoneAlpha", bucket: "running", state: "running", last_at_ts: 1800000100, latest_entry_id: "e100" },
+    { id: "topic:DoneBeta", title: "DoneBeta", topic: "DoneBeta", bucket: "done_unarchived", state: "done", last_at_ts: 1800000110, latest_entry_id: "e110" },
+    { id: "topic:BackendOld", title: "BackendOld", topic: "BackendOld", bucket: "archived", state: "done", last_at_ts: 1799800000, latest_entry_id: "e05" },
+  ],
+});
+const storedAfterRun = JSON.parse(storageMock.getItem("taskRadar.archivedTopics.v1"));
+assert.strictEqual(storedAfterRun.donealpha, undefined, "moving to running must auto-restore");
+eqCounts({ pending: 1, running: 2, done: 1, archived: 1 });
+
+// 4. Auto-restore Case B: Archive DoneBeta, then newer activity (`latest_entry_id` / `last_at_ts`) arrives -> auto-restores
+const betaRow = byId.get("pipe-nodes").children.find((n) => n.dataset.topic === "topic:DoneBeta");
+betaRow.querySelector(".topic-archive-btn").click();
+eqCounts({ pending: 1, running: 2, done: 0, archived: 2 });
+
+S.applyBackendSnapshot({
+  counts: { pending: 1, running: 2, done_unarchived: 1, archived: 1 },
+  topics: [
+    { id: "topic:PendingOne", title: "PendingOne", topic: "PendingOne", bucket: "pending", state: "requires_action", last_at_ts: 1800000010, latest_entry_id: "e10" },
+    { id: "topic:RunningOne", title: "RunningOne", topic: "RunningOne", bucket: "running", state: "running", last_at_ts: 1800000020, latest_entry_id: "e20" },
+    { id: "topic:DoneAlpha", title: "DoneAlpha", topic: "DoneAlpha", bucket: "running", state: "running", last_at_ts: 1800000100, latest_entry_id: "e100" },
+    { id: "topic:DoneBeta", title: "DoneBeta", topic: "DoneBeta", bucket: "done_unarchived", state: "done", last_at_ts: 1800000999, latest_entry_id: "e115" },
+    { id: "topic:BackendOld", title: "BackendOld", topic: "BackendOld", bucket: "archived", state: "done", last_at_ts: 1799800000, latest_entry_id: "e05" },
+  ],
+});
+const storedAfterActivity = JSON.parse(storageMock.getItem("taskRadar.archivedTopics.v1"));
+assert.strictEqual(storedAfterActivity.donebeta, undefined, "newer activity must auto-restore");
+eqCounts({ pending: 1, running: 2, done: 1, archived: 1 });
+
+// 5. Manual restore via `恢复` button inside archived drawer
+const betaRow2 = byId.get("pipe-nodes").children.find((n) => n.dataset.topic === "topic:DoneBeta");
+betaRow2.querySelector(".topic-archive-btn").click();
+eqCounts({ pending: 1, running: 2, done: 0, archived: 2 });
+const archivedBetaEntry = byId.get("archive-list").children.find((n) => n.dataset.topic === "topic:DoneBeta");
+assert(archivedBetaEntry);
+const restoreBtn = archivedBetaEntry.querySelector(".topic-restore-btn");
+assert(restoreBtn && restoreBtn.textContent === "恢复");
+const restoreEv = restoreBtn.click();
+assert.strictEqual(restoreEv._stopped, true, "restore click must stopPropagation");
+eqCounts({ pending: 1, running: 2, done: 1, archived: 1 });
+assert.strictEqual(JSON.parse(storageMock.getItem("taskRadar.archivedTopics.v1")).donebeta, undefined);
+
+// 6. Sibling <button> ARIA & keyboard regression: zero <div role="button"> nesting; Enter/Space on action button does NOT trigger parent/sibling expand
+function assertNoRoleButtonDivs(root) {
+  const walk = (n) => {
+    if (n.tagName === "DIV") {
+      assert.notStrictEqual(n.getAttribute("role"), "button", `DIV.${n.className} must never have role="button"`);
+      assert.strictEqual(n.getAttribute("tabindex"), null, `DIV.${n.className} must not have tabindex`);
+    }
+    for (const ch of n.children || []) walk(ch);
+  };
+  walk(root);
+}
+assertNoRoleButtonDivs(byId.get("pipe-nodes"));
+assertNoRoleButtonDivs(byId.get("archive-list"));
+
+const pipeBetaNode = byId.get("pipe-nodes").children.find((n) => n.dataset.topic === "topic:DoneBeta");
+const pipeBetaRow = pipeBetaNode.querySelector(".pipe-row");
+assert.strictEqual(pipeBetaRow.tagName, "DIV");
+assert.strictEqual(pipeBetaRow.hasListener("keydown"), false, ".pipe-row container must not have manual keydown simulation");
+const pipeBetaTrigger = pipeBetaRow.querySelector(".pipe-row-trigger");
+const pipeBetaArchBtn = pipeBetaRow.querySelector(".topic-archive-btn");
+assert.strictEqual(pipeBetaTrigger.tagName, "BUTTON");
+assert.strictEqual(pipeBetaArchBtn.tagName, "BUTTON");
+assert.strictEqual(pipeBetaTrigger.parentElement, pipeBetaRow);
+assert.strictEqual(pipeBetaArchBtn.parentElement, pipeBetaRow);
+assert.strictEqual(pipeBetaTrigger.querySelector(".topic-archive-btn"), null, "archive button must be sibling, not nested inside trigger");
+
+// Expanded notebook header: plain flex DIV + sibling trigger <button> + sibling archive <button>
+const nbHeader = pipeBetaNode.querySelector(".nb-header-btn");
+assert.strictEqual(nbHeader.tagName, "DIV");
+assert.strictEqual(nbHeader.hasListener("keydown"), false, ".nb-header-btn must not have manual keydown simulation");
+const nbTrigger = nbHeader.querySelector(".nb-header-trigger");
+const nbArchBtn = nbHeader.querySelector(".topic-archive-btn");
+assert.strictEqual(nbTrigger.tagName, "BUTTON");
+assert.strictEqual(nbArchBtn.tagName, "BUTTON");
+assert.strictEqual(nbTrigger.parentElement, nbHeader);
+assert.strictEqual(nbArchBtn.parentElement, nbHeader);
+
+// Pressing Enter on sibling archive button archives DoneBeta WITHOUT expanding it!
+pipeBetaArchBtn.dispatchKeydown("Enter");
+assert.strictEqual(pipeBetaNode.classList.contains("is-selected"), false, "Enter on archive button must not trigger parent expand");
+eqCounts({ pending: 1, running: 2, done: 0, archived: 2 });
+
+// Archived row: plain flex DIV + sibling trigger <button> + sibling restore <button>; Space restores WITHOUT expanding!
+assertNoRoleButtonDivs(byId.get("archive-list"));
+const archBetaWrap = byId.get("archive-list").children.find((n) => n.dataset.topic === "topic:DoneBeta");
+const archBetaRow = archBetaWrap.querySelector(".archive-row");
+assert.strictEqual(archBetaRow.tagName, "DIV");
+assert.strictEqual(archBetaRow.hasListener("keydown"), false, ".archive-row must not have manual keydown simulation");
+const archBetaTrigger = archBetaRow.querySelector(".archive-row-trigger");
+const archBetaRestore = archBetaRow.querySelector(".topic-restore-btn");
+assert.strictEqual(archBetaTrigger.tagName, "BUTTON");
+assert.strictEqual(archBetaRestore.tagName, "BUTTON");
+assert.strictEqual(archBetaTrigger.parentElement, archBetaRow);
+assert.strictEqual(archBetaRestore.parentElement, archBetaRow);
+archBetaRestore.dispatchKeydown(" ");
+assert.strictEqual(archBetaWrap.classList.contains("is-expanded"), false, "Space on restore button must not trigger row expand");
+eqCounts({ pending: 1, running: 2, done: 1, archived: 1 });
+
+// 7. Protect `depended_by_active` Done topics: hide `×` in collapsed row AND expanded notebook, and reject programmatic archive
+S.applyBackendSnapshot({
+  counts: { pending: 0, running: 1, done_unarchived: 2, archived: 0 },
+  topics: [
+    {
+      id: "topic:ActiveConsumer",
+      title: "ActiveConsumer",
+      topic: "ActiveConsumer",
+      bucket: "running",
+      state: "running",
+      depends_on: [{ topic: "PinnedDepDone", bucket: "done_unarchived" }],
+      last_at_ts: 1800001200,
+      latest_entry_id: "e300",
+    },
+    {
+      id: "topic:PinnedDepDone",
+      title: "PinnedDepDone",
+      topic: "PinnedDepDone",
+      bucket: "done_unarchived",
+      state: "done",
+      depended_by: [{ topic: "ActiveConsumer", bucket: "running" }],
+      last_at_ts: 1800001100,
+      latest_entry_id: "e290",
+    },
+    {
+      id: "topic:IndependentDone",
+      title: "IndependentDone",
+      topic: "IndependentDone",
+      bucket: "done_unarchived",
+      state: "done",
+      last_at_ts: 1800001050,
+      latest_entry_id: "e280",
+    },
+  ],
+});
+const pinnedDoneEl = byId.get("pipe-nodes").children.find((n) => n.dataset.topic === "topic:PinnedDepDone");
+const indepDoneEl = byId.get("pipe-nodes").children.find((n) => n.dataset.topic === "topic:IndependentDone");
+assert(pinnedDoneEl && indepDoneEl);
+assert.strictEqual(pinnedDoneEl.querySelectorAll(".topic-archive-btn").length, 0, "depended_by_active Done topic MUST hide X archive button");
+assert.strictEqual(indepDoneEl.querySelectorAll(".topic-archive-btn").length, 2, "non-depended Done topic MUST keep X archive buttons");
+const pinnedTopicObj = S.getEffectiveSnapshot().topics.find((t) => t.id === "topic:PinnedDepDone");
+assert.strictEqual(S.archiveTopicLocally(pinnedTopicObj), false, "programmatic archive of depended_by_active topic must be rejected");
+
+// 8. Automatic localStorage pruning: (a) 30-day expired entries (both sec & ms), (b) topic moving to backend `archived`
+const nowMs = Date.now();
+const nowSec = Math.floor(nowMs / 1000);
+storageMock.setItem(
+  S.LOCAL_ARCHIVE_STORAGE_KEY,
+  JSON.stringify({
+    expiredsec: { title: "ExpiredSec", archivedAt: nowSec - 31 * 86400, lastAt: nowSec - 32 * 86400, latestEntryId: "e1" },
+    expiredms: { title: "ExpiredMs", archivedAt: nowMs - 31 * 86400 * 1000, lastAt: nowSec - 32 * 86400, latestEntryId: "e2" },
+    naturallyarchived: { title: "NaturallyArchived", archivedAt: nowSec - 3600, lastAt: nowSec - 7200, latestEntryId: "e3" },
+    freshkept: { title: "FreshKept", archivedAt: nowSec - 3600, lastAt: nowSec - 3600, latestEntryId: "e4" },
+  })
+);
+S.applyBackendSnapshot({
+  counts: { pending: 0, running: 0, done_unarchived: 1, archived: 1 },
+  topics: [
+    { id: "topic:NaturallyArchived", title: "NaturallyArchived", topic: "NaturallyArchived", bucket: "archived", state: "done", last_at_ts: nowSec - 7200, latest_entry_id: "e3" },
+    { id: "topic:FreshKept", title: "FreshKept", topic: "FreshKept", bucket: "done_unarchived", state: "done", last_at_ts: nowSec - 3600, latest_entry_id: "e4" },
+  ],
+});
+const prunedStore = JSON.parse(storageMock.getItem(S.LOCAL_ARCHIVE_STORAGE_KEY));
+assert.strictEqual(prunedStore.expiredsec, undefined, ">30d entry (sec) must be pruned");
+assert.strictEqual(prunedStore.expiredms, undefined, ">30d entry (ms) must be pruned");
+assert.strictEqual(prunedStore.naturallyarchived, undefined, "backend-archived topic must be pruned from localStorage");
+assert(prunedStore.freshkept && prunedStore.freshkept.title === "FreshKept", "fresh local archive entry must be retained");
+eqCounts({ pending: 0, running: 0, done: 0, archived: 2 });
+const natArchEntry = byId.get("archive-list").children.find((n) => n.dataset.topic === "topic:NaturallyArchived");
+assert(natArchEntry && natArchEntry.querySelectorAll(".topic-restore-btn").length === 0, "naturally backend-archived topic must not show local restore button");
+
+// 9. Restricted storage context (localStorage throws) must fail-safe without crashing
+sandbox.localStorage = {
+  getItem() { throw new Error("SecurityError"); },
+  setItem() { throw new Error("SecurityError"); },
+};
+S.applyBackendSnapshot({
+  counts: { pending: 0, running: 1, done_unarchived: 1, archived: 0 },
+  topics: [
+    { id: "topic:RunningOne", title: "RunningOne", topic: "RunningOne", bucket: "running", state: "running", last_at_ts: 1800000020, latest_entry_id: "e20" },
+    { id: "topic:DoneBeta", title: "DoneBeta", topic: "DoneBeta", bucket: "done_unarchived", state: "done", last_at_ts: 1800000999, latest_entry_id: "e115" },
+  ],
+});
+assert.strictEqual(S.archiveTopicLocally({ id: "topic:DoneBeta", title: "DoneBeta", last_at_ts: 1800000999, latest_entry_id: "e115" }), true);
+assert.strictEqual(S.getLiveCounts().done, 0);
+assert.strictEqual(S.restoreTopicLocally({ id: "topic:DoneBeta", title: "DoneBeta" }), true);
+assert.strictEqual(S.getLiveCounts().done, 1);
+
+for (const m of parentPosts) {
+  assert.strictEqual(m.targetOrigin, ORIGIN);
+  assert.notStrictEqual(m.targetOrigin, "*");
+}
+console.log("LOCAL_ARCHIVE_RESTORE_OK");
+"""
+        res = subprocess.run(
+            [
+                node_bin,
+                "-e",
+                harness,
+                str(STATIC_DIR / "physics_engine.js"),
+                str(STATIC_DIR / "sidebar.js"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        self.assertEqual(res.returncode, 0, f"sidebar.js local archive test failed: {res.stderr}\n{res.stdout}")
+        self.assertIn("LOCAL_ARCHIVE_RESTORE_OK", res.stdout)
+
+    def test_sibling_button_aria_and_keyboard_regression_via_node(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+
+        harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const physicsSrc = fs.readFileSync(process.argv[1], "utf8");
+const sidebarSrc = fs.readFileSync(process.argv[2], "utf8");
+
+function makeNode(tag, id) {
+  const attrs = {};
+  const listeners = {};
+  const classes = new Set();
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: id || "",
+    type: "",
+    hidden: false,
+    title: "",
+    textContent: "",
+    dataset: {},
+    style: { setProperty() {} },
+    children: [],
+    childNodes: [],
+    parentElement: null,
+    _listeners: listeners,
+    classList: {
+      add(...cs) { cs.forEach((c) => classes.add(c)); },
+      remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    get className() { return Array.from(classes).join(" "); },
+    set className(v) {
+      classes.clear();
+      String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; },
+    appendChild(c) {
+      if (c && c._isFrag) {
+        for (const sub of c.children) node.appendChild(sub);
+        return c;
+      }
+      c.parentElement = node;
+      node.children.push(c);
+      node.childNodes = node.children;
+      return c;
+    },
+    append(...items) { items.forEach((i) => node.appendChild(i)); },
+    replaceChildren(...items) {
+      node.children = [];
+      node.childNodes = node.children;
+      items.forEach((i) => node.appendChild(i));
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    click(evObj) {
+      const ev = Object.assign({ stopPropagation() { ev._stopped = true; }, preventDefault() { ev._prevented = true; } }, evObj || {});
+      (listeners.click || []).forEach((fn) => fn(ev));
+      return ev;
+    },
+    pressKey(key) {
+      const ev = { key, stopPropagation() { ev._stopped = true; }, preventDefault() { ev._prevented = true; } };
+      let cur = node;
+      while (cur) {
+        if (cur._listeners && cur._listeners.keydown) {
+          cur._listeners.keydown.forEach((fn) => fn(ev));
+        }
+        if (ev._stopped) break;
+        cur = cur.parentElement;
+      }
+      if (node.tagName === "BUTTON" && (key === "Enter" || key === " ")) {
+        node.click();
+      }
+      return ev;
+    },
+    getBoundingClientRect() { return { left: 0, top: 0, bottom: 20, width: 260, height: 126 }; },
+    querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const clsMatch = sel.startsWith(".") ? sel.slice(1) : null;
+      const walk = (n) => {
+        for (const ch of n.children || []) {
+          if (clsMatch && ch.classList && ch.classList.contains(clsMatch)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(node);
+      return out;
+    },
+  };
+  return node;
+}
+
+const byId = new Map();
+for (const id of [
+  "radar-rail", "live-pill", "live-dot", "live-label", "btn-tab-all", "count-all",
+  "tanks-bay", "tanks-stage", "tanks-canvas", "btn-capillary-dep", "burette-readouts",
+  "burette-col-pending", "burette-col-running", "burette-col-done",
+  "burette-num-pending", "burette-num-running", "burette-num-done",
+  "flow-toast", "flow-toast-from-dot", "flow-toast-from", "flow-toast-to", "flow-toast-title",
+  "pulse-strip", "pulse-running", "pulse-running-text", "pulse-schedule", "pulse-schedule-text",
+  "pulse-done-today", "pulse-today-text", "dep-filter-bar", "dep-filter-text", "btn-dep-filter-clear",
+  "pipe-scroll", "pipe-stage", "pipe-svg", "pipe-nodes", "pipe-empty",
+  "archive-footer", "btn-archive-toggle", "count-archived", "archive-caret", "archive-list",
+]) {
+  byId.set(id, makeNode("div", id));
+}
+byId.get("tanks-canvas").getContext = () => null;
+
+const store = new Map();
+const sandbox = {
+  console, Math, Date, Number, String, Boolean, Array, Object, Map, Set, JSON, URLSearchParams,
+  document: {
+    readyState: "complete",
+    visibilityState: "visible",
+    documentElement: makeNode("html"),
+    getElementById(id) { return byId.get(id) || null; },
+    createElement(tag) { return makeNode(tag); },
+    createElementNS(_ns, tag) { return makeNode(tag); },
+    createDocumentFragment() { const f = makeNode("frag"); f._isFrag = true; return f; },
+    addEventListener() {},
+  },
+  localStorage: {
+    getItem(k) { return store.has(k) ? store.get(k) : null; },
+    setItem(k, v) { store.set(k, String(v)); },
+    removeItem(k) { store.delete(k); },
+  },
+  setTimeout: () => 1, clearTimeout: () => {},
+  setInterval: () => 1, clearInterval: () => {},
+  requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+  fetch: () => new Promise(() => {}),
+  addEventListener() {},
+  location: { origin: "http://127.0.0.1:17799", pathname: "/_task_radar/sidebar.html", search: "", href: "http://127.0.0.1:17799/_task_radar/sidebar.html" },
+  parent: { postMessage() {} },
+  matchMedia: () => ({ matches: true, addEventListener() {} }),
+  devicePixelRatio: 1,
+  __TASK_RADAR_BOOTSTRAP__: {
+    counts: { pending: 0, running: 0, done_unarchived: 1, archived: 0 },
+    topics: [
+      { id: "topic:KeyboardDone", title: "KeyboardDone", topic: "KeyboardDone", bucket: "done_unarchived", state: "done", last_at_ts: 1800000100, latest_entry_id: "e55" },
+    ],
+  },
+};
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+sandbox.self = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(physicsSrc, sandbox);
+vm.runInContext(sidebarSrc, sandbox);
+
+function assertZeroNestedButtonsOrRoleButtons(root) {
+  const walk = (n, insideButton) => {
+    if (n.tagName === "DIV") {
+      assert.notStrictEqual(n.getAttribute("role"), "button", `DIV.${n.className} must not have role="button"`);
+      assert.strictEqual(n.getAttribute("tabindex"), null, `DIV.${n.className} must not have tabindex`);
+    }
+    if (n.tagName === "BUTTON") {
+      assert.strictEqual(insideButton, false, `Nested <button> detected inside another <button>: .${n.className}`);
+    }
+    const nextInside = insideButton || n.tagName === "BUTTON";
+    for (const ch of n.children || []) walk(ch, nextInside);
+  };
+  walk(root, false);
+}
+
+const pipeNodes = byId.get("pipe-nodes");
+const archiveList = byId.get("archive-list");
+assertZeroNestedButtonsOrRoleButtons(pipeNodes);
+
+// 1. Collapsed .pipe-row: plain DIV with 2 sibling <button type="button"> children
+const nodeEl = pipeNodes.children[0];
+const pipeRow = nodeEl.querySelector(".pipe-row");
+assert.strictEqual(pipeRow.tagName, "DIV");
+assert.strictEqual(pipeRow.children.length, 2);
+assert.strictEqual(pipeRow.children[0].tagName, "BUTTON");
+assert.strictEqual(pipeRow.children[0].type, "button");
+assert.strictEqual(pipeRow.children[1].tagName, "BUTTON");
+assert.strictEqual(pipeRow.children[1].type, "button");
+assert(pipeRow.children[0].classList.contains("pipe-row-trigger"));
+assert(pipeRow.children[1].classList.contains("topic-archive-btn"));
+
+// 2. Expanded .nb-header-btn: plain DIV with 2 sibling <button type="button"> children
+const nbHeader = nodeEl.querySelector(".nb-header-btn");
+assert.strictEqual(nbHeader.tagName, "DIV");
+assert.strictEqual(nbHeader.children.length, 2);
+assert.strictEqual(nbHeader.children[0].tagName, "BUTTON");
+assert.strictEqual(nbHeader.children[0].type, "button");
+assert.strictEqual(nbHeader.children[1].tagName, "BUTTON");
+assert.strictEqual(nbHeader.children[1].type, "button");
+assert(nbHeader.children[0].classList.contains("nb-header-trigger"));
+assert(nbHeader.children[1].classList.contains("topic-archive-btn"));
+
+// 3. Space on sibling .topic-archive-btn archives WITHOUT triggering expand on .pipe-row-trigger
+pipeRow.children[1].pressKey(" ");
+assert.strictEqual(nodeEl.classList.contains("is-selected"), false, "Space on .topic-archive-btn must not expand row");
+assert.strictEqual(sandbox.TaskRadarSidebar.getLiveCounts().done, 0);
+assert.strictEqual(sandbox.TaskRadarSidebar.getLiveCounts().archived, 1);
+
+// 4. Archived .archive-row: plain DIV with 2 sibling <button type="button"> children; Enter on .topic-restore-btn restores WITHOUT expanding
+assertZeroNestedButtonsOrRoleButtons(archiveList);
+const archWrap = archiveList.children[0];
+const archRow = archWrap.querySelector(".archive-row");
+assert.strictEqual(archRow.tagName, "DIV");
+assert.strictEqual(archRow.children.length, 2);
+assert.strictEqual(archRow.children[0].tagName, "BUTTON");
+assert.strictEqual(archRow.children[0].type, "button");
+assert.strictEqual(archRow.children[1].tagName, "BUTTON");
+assert.strictEqual(archRow.children[1].type, "button");
+assert(archRow.children[0].classList.contains("archive-row-trigger"));
+assert(archRow.children[1].classList.contains("topic-restore-btn"));
+
+archRow.children[1].pressKey("Enter");
+assert.strictEqual(archWrap.classList.contains("is-expanded"), false, "Enter on .topic-restore-btn must not expand archive row");
+assert.strictEqual(sandbox.TaskRadarSidebar.getLiveCounts().done, 1);
+assert.strictEqual(sandbox.TaskRadarSidebar.getLiveCounts().archived, 0);
+console.log("SIBLING_BUTTON_KEYBOARD_OK");
+"""
+        res = subprocess.run(
+            [
+                node_bin,
+                "-e",
+                harness,
+                str(STATIC_DIR / "physics_engine.js"),
+                str(STATIC_DIR / "sidebar.js"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        self.assertEqual(res.returncode, 0, f"sibling button keyboard test failed: {res.stderr}\n{res.stdout}")
+        self.assertIn("SIBLING_BUTTON_KEYBOARD_OK", res.stdout)
 
 
 if __name__ == "__main__":

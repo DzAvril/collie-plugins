@@ -1,5 +1,5 @@
 /**
- * task-radar v0.9.4 · Scheme B Editorial Ink-Line Meadow (极简墨线牧场小丘)
+ * task-radar v0.9.5 · Scheme B Editorial Ink-Line Meadow (极简墨线牧场小丘)
  * + 3-Zone Monoline Weather Sky (Sun / Rain / Overcast) & Calm Grazing Sheep
  * + Real-Time Border Collie Herding Sheep & Dashed Parabolic Fence Leap
  * + 3-Layer Lightweight Cross-State Dependency Linkage (Pinned Done Badge + Topic Book Jump + Fence Gate Badge)
@@ -22,8 +22,10 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
   const THEME_STORAGE_KEY = "task-radar-sidebar-theme";
+  const LOCAL_ARCHIVE_STORAGE_KEY = "taskRadar.archivedTopics.v1";
+  const LOCAL_ARCHIVE_TTL_MS = 30 * 86400 * 1000;
   const VALID_THEMES = new Set(["warm-light", "cool-dark", "cool-light", "warm-dark"]);
-  const PLUGIN_VERSION = "0.9.4";
+  const PLUGIN_VERSION = "0.9.5";
   const VERSION = PLUGIN_VERSION;
 
   const Physics = window.TaskRadarPhysics || null;
@@ -255,7 +257,6 @@
   const state = {
     theme: "warm-light",
     backendSnapshot: null,
-    domSync: null,
     effectiveSnapshot: null,
     connMode: "connecting", // live | poll | offline
     eventSource: null,
@@ -274,7 +275,7 @@
     focusPulseTimer: null,
     hoveredTopic: null,
     pinnedTopic: null, // expanded active topic book ID
-    pinnedTopicTitle: null, // stable title fallback across live DOM sync
+    pinnedTopicTitle: null, // stable title fallback across live refreshes
     autoExpandFirstPending: false,
     hoveredChamber: null, // "pending" | "running" | "done" | null
     recentFlowMeta: null, // { from, to, title }
@@ -300,6 +301,7 @@
     // Toast & reduced-motion state
     toastTimer: null,
     reducedMotion: false,
+    localArchiveFallback: {},
     // Scheme B Meadow & Border Collie Herding Physics Engine State
     vessels: {
       scaleMax: 10,
@@ -377,6 +379,308 @@
     return String(raw || "")
       .toLowerCase()
       .replace(/[\s\[\]【】()（）「」『』:：\-_·—/|.,，。!！?？]+/g, "");
+  }
+
+  /* ---------- Independent Local Archive & Auto-Restore Store ---------- */
+
+  function normalizeEpochSec(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n > 1e12 ? n / 1000 : n;
+  }
+
+  function getLocalArchiveKey(topicObj) {
+    if (!topicObj) return "";
+    if (typeof topicObj === "string") {
+      return normKey(topicObj) || cleanText(topicObj);
+    }
+    const label = cleanText(topicObj.title || topicObj.topic || "");
+    const nk = normKey(label);
+    if (nk) return nk;
+    return cleanText(topicObj.id || topicObj.root_id || "");
+  }
+
+  function getTopicLastAtSec(topicObj) {
+    if (!topicObj || typeof topicObj !== "object") return 0;
+    const raw =
+      topicObj.last_at_ts !== undefined && topicObj.last_at_ts !== null
+        ? topicObj.last_at_ts
+        : topicObj._last_at;
+    return normalizeEpochSec(raw);
+  }
+
+  function getTopicLatestEntryId(topicObj) {
+    if (!topicObj || typeof topicObj !== "object") return "";
+    const nb = topicObj.notebook && typeof topicObj.notebook === "object" ? topicObj.notebook : null;
+    return cleanText(topicObj.latest_entry_id || (nb && nb.latest_entry_id) || "");
+  }
+
+  function isNewerEntryId(curId, recId) {
+    const cur = cleanText(curId || "");
+    const rec = cleanText(recId || "");
+    if (!cur || !rec || cur === rec) return false;
+    const mCur = cur.match(/^([a-z]+)(\d+)$/i);
+    const mRec = rec.match(/^([a-z]+)(\d+)$/i);
+    if (mCur && mRec && mCur[1].toLowerCase() === mRec[1].toLowerCase()) {
+      return Number(mCur[2]) > Number(mRec[2]);
+    }
+    return true;
+  }
+
+  function readLocalArchivedMap() {
+    try {
+      if (window.localStorage && typeof window.localStorage.getItem === "function") {
+        const raw = window.localStorage.getItem(LOCAL_ARCHIVE_STORAGE_KEY);
+        if (!raw) {
+          state.localArchiveFallback = {};
+          return {};
+        }
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          state.localArchiveFallback = Object.assign({}, parsed);
+          return parsed;
+        }
+        return {};
+      }
+    } catch (_err) {
+      // Restricted storage context: fall back to in-memory copy
+    }
+    return Object.assign({}, state.localArchiveFallback);
+  }
+
+  function writeLocalArchivedMap(mapObj) {
+    const cleanMap = mapObj && typeof mapObj === "object" && !Array.isArray(mapObj) ? mapObj : {};
+    state.localArchiveFallback = Object.assign({}, cleanMap);
+    try {
+      if (window.localStorage && typeof window.localStorage.setItem === "function") {
+        window.localStorage.setItem(LOCAL_ARCHIVE_STORAGE_KEY, JSON.stringify(cleanMap));
+      }
+    } catch (_err) {
+      // Restricted storage context: keep in-memory fallback
+    }
+    return cleanMap;
+  }
+
+  function hasActiveDependents(topicObj) {
+    if (!topicObj || typeof topicObj !== "object") return false;
+    const dep = topicObj.depended_by_active;
+    if (Array.isArray(dep)) return dep.length > 0;
+    return Boolean(dep);
+  }
+
+  function isLocalArchiveEntryExpired(rec, nowMs) {
+    if (!rec || typeof rec !== "object") return true;
+    const rawArchivedAt = Number(rec.archivedAt);
+    if (!Number.isFinite(rawArchivedAt) || rawArchivedAt <= 0) return false;
+    const archivedAtMs = rawArchivedAt > 1e12 ? rawArchivedAt : rawArchivedAt * 1000;
+    const refNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    return refNowMs - archivedAtMs > LOCAL_ARCHIVE_TTL_MS;
+  }
+
+  function archiveTopicLocally(topicObj, opts) {
+    if (hasActiveDependents(topicObj)) return false;
+    const key = getLocalArchiveKey(topicObj);
+    if (!key) return false;
+    const nowSec =
+      opts && Number.isFinite(Number(opts.nowSec))
+        ? normalizeEpochSec(opts.nowSec)
+        : Math.floor(Date.now() / 1000);
+    const store = readLocalArchivedMap();
+    store[key] = {
+      title: cleanText(
+        (topicObj && (topicObj.title || topicObj.topic || topicObj.id)) || key
+      ),
+      archivedAt: nowSec,
+      lastAt: getTopicLastAtSec(topicObj),
+      latestEntryId: getTopicLatestEntryId(topicObj),
+    };
+    writeLocalArchivedMap(store);
+
+    const tid = topicObj && String(topicObj.id || topicObj.topic || topicObj.title || "");
+    if (state.pinnedTopic && (state.pinnedTopic === tid || normKey(state.pinnedTopicTitle || "") === key)) {
+      state.pinnedTopic = null;
+      state.pinnedTopicTitle = null;
+    }
+    if (state.hoveredTopic && state.hoveredTopic === tid) {
+      state.hoveredTopic = null;
+    }
+
+    applyEffectiveState({ suppressFlow: true });
+    return true;
+  }
+
+  function restoreTopicLocally(topicObj) {
+    const key =
+      (topicObj && typeof topicObj === "object" && topicObj._local_archive_key) ||
+      getLocalArchiveKey(topicObj);
+    if (!key) return false;
+    const store = readLocalArchivedMap();
+    if (!Object.prototype.hasOwnProperty.call(store, key)) {
+      return false;
+    }
+    delete store[key];
+    writeLocalArchivedMap(store);
+
+    const tid = topicObj && String(topicObj.id || topicObj.topic || topicObj.title || "");
+    if (state.expandedArchivedTopic && state.expandedArchivedTopic === tid) {
+      state.expandedArchivedTopic = null;
+    }
+
+    applyEffectiveState({ suppressFlow: true });
+    if (!state.reducedMotion) {
+      spawnLandingRipple("done");
+    }
+    return true;
+  }
+
+  function applyLocalArchiveOverlay(rawSnap, opts) {
+    const store = readLocalArchivedMap();
+    let storeDirty = false;
+    const nowMs =
+      opts && Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+
+    for (const k of Object.keys(store)) {
+      if (!Object.prototype.hasOwnProperty.call(store, k)) continue;
+      if (isLocalArchiveEntryExpired(store[k], nowMs)) {
+        delete store[k];
+        storeDirty = true;
+      }
+    }
+
+    if (!rawSnap || !Array.isArray(rawSnap.topics) || rawSnap.topics.length === 0) {
+      if (storeDirty) {
+        writeLocalArchivedMap(store);
+      }
+      return { snap: rawSnap, autoRestored: [] };
+    }
+    const autoRestored = [];
+    let localArchivedCount = 0;
+
+    let pendingCount = 0;
+    let runningCount = 0;
+    let doneCount = 0;
+    let backendArchivedCount = 0;
+
+    const nextTopics = [];
+    for (const rawTopic of rawSnap.topics) {
+      if (!rawTopic || typeof rawTopic !== "object") continue;
+      const rawBucket = Physics.normalizeItemBucket(rawTopic);
+      const key = getLocalArchiveKey(rawTopic);
+      const rec =
+        key &&
+        Object.prototype.hasOwnProperty.call(store, key) &&
+        store[key] &&
+        typeof store[key] === "object"
+          ? store[key]
+          : null;
+
+      if (rec) {
+        if (rawBucket === "archived") {
+          // Prune stale localStorage entry once topic naturally enters backend `archived`
+          delete store[key];
+          storeDirty = true;
+          nextTopics.push(rawTopic);
+          backendArchivedCount += 1;
+          continue;
+        }
+
+        if (rawBucket === "pending" || rawBucket === "running") {
+          delete store[key];
+          storeDirty = true;
+          autoRestored.push({
+            id: String(rawTopic.id || `topic:${rawTopic.title || rawTopic.topic}`),
+            title: cleanText(rawTopic.title || rawTopic.topic || rawTopic.id || ""),
+            from: "done",
+            to: rawBucket,
+          });
+          nextTopics.push(rawTopic);
+          if (rawBucket === "pending") pendingCount += 1;
+          else runningCount += 1;
+          continue;
+        }
+
+        if (rawBucket === "done") {
+          const curLastAt = getTopicLastAtSec(rawTopic);
+          const curEntryId = getTopicLatestEntryId(rawTopic);
+          const recLastAt = normalizeEpochSec(rec.lastAt);
+          const recArchivedAt = normalizeEpochSec(rec.archivedAt);
+          const recEntryId = cleanText(rec.latestEntryId || "");
+
+          const hasNewerTs =
+            recLastAt > 0
+              ? curLastAt > recLastAt
+              : curLastAt > 0 && recArchivedAt > 0 && curLastAt > recArchivedAt;
+          const olderThanArchiveWithoutPrevTs =
+            recLastAt === 0 && curLastAt > 0 && recArchivedAt > 0 && curLastAt <= recArchivedAt;
+          const hasNewerEntry =
+            !olderThanArchiveWithoutPrevTs && isNewerEntryId(curEntryId, recEntryId);
+
+          if (hasNewerTs || hasNewerEntry) {
+            delete store[key];
+            storeDirty = true;
+            autoRestored.push({
+              id: String(rawTopic.id || `topic:${rawTopic.title || rawTopic.topic}`),
+              title: cleanText(rawTopic.title || rawTopic.topic || rawTopic.id || ""),
+              from: "done",
+              to: "done",
+            });
+            nextTopics.push(rawTopic);
+            doneCount += 1;
+            continue;
+          }
+
+          if ((!recLastAt && curLastAt > 0) || (!recEntryId && curEntryId)) {
+            store[key] = Object.assign({}, rec, {
+              lastAt: recLastAt || curLastAt,
+              latestEntryId: recEntryId || curEntryId,
+            });
+            storeDirty = true;
+          }
+
+          localArchivedCount += 1;
+          nextTopics.push(
+            Object.assign({}, rawTopic, {
+              bucket: "archived",
+              _locally_archived: true,
+              _local_archive_key: key,
+              _raw_bucket: rawTopic.bucket || "done_unarchived",
+            })
+          );
+          continue;
+        }
+      }
+
+      nextTopics.push(rawTopic);
+      if (rawBucket === "pending") pendingCount += 1;
+      else if (rawBucket === "running") runningCount += 1;
+      else if (rawBucket === "done") doneCount += 1;
+      else backendArchivedCount += 1;
+    }
+
+    if (storeDirty) {
+      writeLocalArchivedMap(store);
+    }
+
+    const reportedBackendArchived =
+      rawSnap.counts && Number.isFinite(Number(rawSnap.counts.archived))
+        ? Math.max(0, Math.round(Number(rawSnap.counts.archived)))
+        : backendArchivedCount;
+    const totalArchived = Math.max(backendArchivedCount, reportedBackendArchived) + localArchivedCount;
+
+    return {
+      snap: Object.assign({}, rawSnap, {
+        counts: {
+          pending: pendingCount,
+          running: runningCount,
+          done: doneCount,
+          done_unarchived: doneCount,
+          archived: totalArchived,
+          locally_archived: localArchivedCount,
+        },
+        topics: nextTopics,
+      }),
+      autoRestored,
+    };
   }
 
   function formatCompactDuration(sec) {
@@ -2580,19 +2884,22 @@
       rowCount = 1;
     }
 
-    // Option B Card Header (Clickable to collapse)
-    const headerBtn = document.createElement("button");
-    headerBtn.type = "button";
-    headerBtn.className = "nb-header-btn";
-    headerBtn.title = "点击收起话题本";
+    // Option B Card Header: plain non-interactive flex container with sibling <button> controls
+    const headerRow = document.createElement("div");
+    headerRow.className = "nb-header-btn";
+
+    const headerTrigger = document.createElement("button");
+    headerTrigger.type = "button";
+    headerTrigger.className = "nb-header-trigger";
+    headerTrigger.title = "点击收起话题本";
     if (typeof onCollapse === "function") {
-      headerBtn.addEventListener("click", (ev) => {
+      headerTrigger.addEventListener("click", (ev) => {
         ev.stopPropagation();
         onCollapse();
       });
     }
 
-    const headRow = document.createElement("div");
+    const headRow = document.createElement("span");
     headRow.className = "nb-head";
 
     const idLabel = document.createElement("span");
@@ -2620,18 +2927,34 @@
 
     headRow.append(idLabel, badge);
 
-    const titleEl = document.createElement("div");
+    const titleEl = document.createElement("span");
     titleEl.className = "nb-title";
     titleEl.textContent = titleText;
 
-    const subEl = document.createElement("div");
+    const subEl = document.createElement("span");
     subEl.className = "nb-subtitle";
     subEl.textContent = isJustReflowed
       ? `已展开 · 自「已完成」转回 · ${rowCount} 条核心脉络`
       : `已展开 · ${rowCount} 条核心脉络`;
 
-    headerBtn.append(headRow, titleEl, subEl);
-    card.appendChild(headerBtn);
+    headerTrigger.append(headRow, titleEl, subEl);
+    headerRow.appendChild(headerTrigger);
+
+    if (!isArchived && bkt === "done" && !hasActiveDependents(topicObj)) {
+      const archBtn = document.createElement("button");
+      archBtn.type = "button";
+      archBtn.className = "topic-archive-btn topic-archive-btn--nb";
+      archBtn.title = "归档话题";
+      archBtn.setAttribute("aria-label", "归档此话题");
+      archBtn.textContent = "×";
+      archBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        archiveTopicLocally(topicObj);
+      });
+      headerRow.appendChild(archBtn);
+    }
+
+    card.appendChild(headerRow);
 
     const divider = document.createElement("hr");
     divider.className = "nb-divider";
@@ -2647,6 +2970,23 @@
     updatedEl.className = "nb-updated";
     updatedEl.textContent = formatUpdatedFooter(topicObj.last_at_ts);
 
+    const footerActions = document.createElement("span");
+    footerActions.className = "nb-footer-actions";
+
+    if (isArchived && topicObj && topicObj._locally_archived) {
+      const restoreBtn = document.createElement("button");
+      restoreBtn.type = "button";
+      restoreBtn.className = "topic-restore-btn topic-restore-btn--nb";
+      restoreBtn.textContent = "恢复";
+      restoreBtn.title = "恢复到已完成";
+      restoreBtn.setAttribute("aria-label", "恢复此话题");
+      restoreBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        restoreTopicLocally(topicObj);
+      });
+      footerActions.appendChild(restoreBtn);
+    }
+
     const locateBtn = document.createElement("button");
     locateBtn.type = "button";
     locateBtn.className = "nb-locate-btn";
@@ -2656,8 +2996,9 @@
       ev.stopPropagation();
       locateTopicInParent(topicObj, isArchived, locateBtn);
     });
+    footerActions.appendChild(locateBtn);
 
-    footer.append(updatedEl, locateBtn);
+    footer.append(updatedEl, footerActions);
     card.appendChild(footer);
 
     return card;
@@ -3324,17 +3665,20 @@
         nodeEl.setAttribute("role", "treeitem");
         nodeEl.setAttribute("aria-expanded", String(isExpanded));
 
-        // Option B Collapsed Warm White Card
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "pipe-row";
-        btn.title = depTooltip ? `${row.title} · ${depTooltip}` : `${row.title} · 点击展开话题本`;
-        btn.setAttribute("aria-expanded", String(isExpanded));
+        // Option B Collapsed Warm White Card: plain flex container + sibling <button> controls
+        const rowWrap = document.createElement("div");
+        rowWrap.className = "pipe-row";
 
-        const rowMain = document.createElement("div");
+        const triggerBtn = document.createElement("button");
+        triggerBtn.type = "button";
+        triggerBtn.className = "pipe-row-trigger";
+        triggerBtn.title = depTooltip ? `${row.title} · ${depTooltip}` : `${row.title} · 点击展开话题本`;
+        triggerBtn.setAttribute("aria-expanded", String(isExpanded));
+
+        const rowMain = document.createElement("span");
         rowMain.className = "pipe-row-main";
 
-        const rowTop = document.createElement("div");
+        const rowTop = document.createElement("span");
         rowTop.className = "pipe-row-top";
 
         const dot = document.createElement("span");
@@ -3347,7 +3691,7 @@
 
         rowTop.append(dot, title);
 
-        const metaEl = document.createElement("div");
+        const metaEl = document.createElement("span");
         metaEl.className = "pipe-row-meta mono";
         metaEl.textContent = metaText;
 
@@ -3358,15 +3702,30 @@
         chevron.setAttribute("aria-hidden", "true");
         chevron.textContent = "›";
 
+        triggerBtn.appendChild(rowMain);
         if (activeDeps.length > 0) {
           const depBadge = document.createElement("span");
           depBadge.className = "dep-active-badge";
           depBadge.dataset.depTone = activeDeps.some((d) => d.bucket === "pending") ? "pending" : "running";
           depBadge.textContent = `被 ${activeDeps.length} 活跃依赖`;
           depBadge.title = depTooltip;
-          btn.append(rowMain, depBadge, chevron);
-        } else {
-          btn.append(rowMain, chevron);
+          triggerBtn.appendChild(depBadge);
+        }
+        triggerBtn.appendChild(chevron);
+        rowWrap.appendChild(triggerBtn);
+
+        if (row.bucket === "done" && !hasActiveDependents(row.topic)) {
+          const archBtn = document.createElement("button");
+          archBtn.type = "button";
+          archBtn.className = "topic-archive-btn";
+          archBtn.title = "归档话题";
+          archBtn.setAttribute("aria-label", "归档此话题");
+          archBtn.textContent = "×";
+          archBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            archiveTopicLocally(row.topic);
+          });
+          rowWrap.appendChild(archBtn);
         }
 
         const collapseSelf = () => {
@@ -3398,13 +3757,14 @@
             updatePipeHighlightAndGeometry();
           }
         });
-        btn.addEventListener("click", () => {
+        const expandSelf = () => {
           state.pinnedTopic = row.id;
           state.pinnedTopicTitle = row.title;
           updatePipeHighlightAndGeometry();
-        });
+        };
+        triggerBtn.addEventListener("click", expandSelf);
 
-        nodeEl.append(btn, notebookEl);
+        nodeEl.append(rowWrap, notebookEl);
         frag.appendChild(nodeEl);
       }
 
@@ -3432,7 +3792,7 @@
       el.classList.toggle("is-dimmed", Boolean(state.pinnedTopic) && !inChain);
       el.setAttribute("aria-expanded", String(isSelected));
 
-      const rowBtn = el.querySelector(".pipe-row");
+      const rowBtn = el.querySelector(".pipe-row-trigger");
       if (rowBtn) {
         rowBtn.setAttribute("aria-expanded", String(isSelected));
       }
@@ -3521,14 +3881,20 @@
       const wrap = document.createElement("div");
       wrap.className = "archive-entry";
       wrap.dataset.topic = tid;
+      if (t._locally_archived) {
+        wrap.dataset.localArchived = "true";
+      }
       wrap.classList.toggle("is-expanded", isExp);
       wrap.setAttribute("role", "listitem");
 
-      const rowBtn = document.createElement("button");
-      rowBtn.type = "button";
-      rowBtn.className = "archive-row";
-      rowBtn.title = `${titleText} · 点击展开归档话题本`;
-      rowBtn.setAttribute("aria-expanded", String(isExp));
+      const rowWrap = document.createElement("div");
+      rowWrap.className = "archive-row";
+
+      const triggerBtn = document.createElement("button");
+      triggerBtn.type = "button";
+      triggerBtn.className = "archive-row-trigger";
+      triggerBtn.title = `${titleText} · 点击展开归档话题本`;
+      triggerBtn.setAttribute("aria-expanded", String(isExp));
 
       const left = document.createElement("span");
       left.className = "archive-row-left";
@@ -3548,7 +3914,22 @@
       chev.setAttribute("aria-hidden", "true");
       chev.textContent = "›";
 
-      rowBtn.append(left, chev);
+      triggerBtn.append(left, chev);
+      rowWrap.appendChild(triggerBtn);
+
+      if (t._locally_archived) {
+        const restoreBtn = document.createElement("button");
+        restoreBtn.type = "button";
+        restoreBtn.className = "topic-restore-btn";
+        restoreBtn.textContent = "恢复";
+        restoreBtn.title = "恢复到已完成";
+        restoreBtn.setAttribute("aria-label", "恢复此话题");
+        restoreBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          restoreTopicLocally(t);
+        });
+        rowWrap.appendChild(restoreBtn);
+      }
 
       const collapseArch = () => {
         if (state.expandedArchivedTopic === tid) {
@@ -3560,12 +3941,13 @@
       const nbEl = buildTopicNotebookElement(t, [], [], true, collapseArch);
       nbEl.hidden = !isExp;
 
-      rowBtn.addEventListener("click", () => {
+      const expandArch = () => {
         state.expandedArchivedTopic = tid;
         renderArchiveList(allTopics, reportedArchivedCount);
-      });
+      };
+      triggerBtn.addEventListener("click", expandArch);
 
-      wrap.append(rowBtn, nbEl);
+      wrap.append(rowWrap, nbEl);
       frag.appendChild(wrap);
     }
     if (dom.archiveList) {
@@ -3577,7 +3959,7 @@
     }
   }
 
-  /* ---------- Authoritative Same-Source DOM + Backend Merge ---------- */
+  /* ---------- Authoritative Backend Snapshot Pipeline ---------- */
 
   function setConnStatus(mode, detail) {
     state.connMode = mode;
@@ -3638,122 +4020,35 @@
   }
 
   /**
-   * Build authoritative snapshot combining native Collie threads DOM sync (when present)
-   * with backend telemetry & 「话题本」 notebook metadata.
+   * Build authoritative snapshot solely from `collector.py` backend telemetry.
    */
   function buildEffectiveSnapshot() {
     const backend = state.backendSnapshot;
-    const domSync = state.domSync;
-
-    if (!domSync) {
-      if (!backend) return null;
-      const topics = Array.isArray(backend.topics) ? backend.topics : [];
-      const counts = Physics.extractThreeCounts(backend.counts);
-      const archived =
-        backend.counts && Number.isFinite(Number(backend.counts.archived))
-          ? Math.max(0, Math.round(Number(backend.counts.archived)))
-          : topics.filter((t) => Physics.normalizeItemBucket(t) === "archived").length;
-      return {
-        source: "backend",
-        counts: {
-          pending: counts.pending,
-          running: counts.running,
-          done: counts.done,
-          done_unarchived: counts.done,
-          archived,
-        },
-        pulse: backend.pulse && typeof backend.pulse === "object" ? backend.pulse : null,
-        topics,
-      };
-    }
-
-    const backendTopics = backend && Array.isArray(backend.topics) ? backend.topics : [];
-    const metaByNorm = new Map();
-    for (const bt of backendTopics) {
-      if (!bt) continue;
-      const k1 = normKey(bt.title || bt.topic);
-      if (k1 && !metaByNorm.has(k1)) metaByNorm.set(k1, bt);
-      if (bt.id) metaByNorm.set(String(bt.id), bt);
-      if (bt.latest_entry_id) metaByNorm.set(String(bt.latest_entry_id), bt);
-    }
-
-    const mergedTopics = [];
-    const activeNorms = new Set();
-    const bucketPairs = [
-      ["pending", "pending", "requires_action"],
-      ["running", "running", "running"],
-      ["done", "done_unarchived", "done"],
-    ];
-
-    for (const [domKey, bucketVal, stateVal] of bucketPairs) {
-      const items =
-        domSync.buckets && Array.isArray(domSync.buckets[domKey]) ? domSync.buckets[domKey] : [];
-      for (const item of items) {
-        const title = String(item.title || item.id || "").trim();
-        const nk = normKey(title);
-        if (nk) activeNorms.add(nk);
-        const meta =
-          metaByNorm.get(String(item.id || "")) ||
-          (item.root_id ? metaByNorm.get(String(item.root_id)) : null) ||
-          (nk ? metaByNorm.get(nk) : null);
-
-        mergedTopics.push({
-          id: String(item.id || `th:${title}`),
-          root_id: String(item.root_id || ""),
-          title: title || String(item.id),
-          topic: title || String(item.id),
-          bucket: bucketVal,
-          state: stateVal,
-          cue: String(item.cue || ""),
-          tooltip: String(item.tooltip || ""),
-          last_at_ts: meta ? Number(meta.last_at_ts) || 0 : 0,
-          latest_entry_id: String((meta && meta.latest_entry_id) || item.root_id || ""),
-          waiting_reason: meta ? String(meta.waiting_reason || "") : "",
-          depends_on: meta && Array.isArray(meta.depends_on) ? meta.depends_on : [],
-          depended_by: meta && Array.isArray(meta.depended_by) ? meta.depended_by : [],
-          blocks: meta && Array.isArray(meta.blocks) ? meta.blocks : [],
-          pending_cards: meta && Array.isArray(meta.pending_cards) ? meta.pending_cards : [],
-          workers: meta && Array.isArray(meta.workers) ? meta.workers : [],
-          timers: meta && Array.isArray(meta.timers) ? meta.timers : [],
-          task_progress: meta ? meta.task_progress || null : null,
-          notebook: meta && meta.notebook ? meta.notebook : null,
-        });
-      }
-    }
-
-    let archivedCount = Number(domSync.counts && domSync.counts.archived) || 0;
-    let backendArchivedAdded = 0;
-    for (const bt of backendTopics) {
-      if (!bt || Physics.normalizeItemBucket(bt) !== "archived") continue;
-      const nk = normKey(bt.title || bt.topic);
-      if (nk && activeNorms.has(nk)) continue;
-      mergedTopics.push(bt);
-      backendArchivedAdded += 1;
-    }
-    archivedCount = Math.max(archivedCount, backendArchivedAdded);
-
-    const pendingCount =
-      domSync.buckets && domSync.buckets.pending ? domSync.buckets.pending.length : 0;
-    const runningCount =
-      domSync.buckets && domSync.buckets.running ? domSync.buckets.running.length : 0;
-    const doneCount = domSync.buckets && domSync.buckets.done ? domSync.buckets.done.length : 0;
-
+    if (!backend) return null;
+    const topics = Array.isArray(backend.topics) ? backend.topics : [];
+    const counts = Physics.extractThreeCounts(backend.counts);
+    const archived =
+      backend.counts && Number.isFinite(Number(backend.counts.archived))
+        ? Math.max(0, Math.round(Number(backend.counts.archived)))
+        : topics.filter((t) => Physics.normalizeItemBucket(t) === "archived").length;
     return {
-      source: domSync.source || "collie-threads",
+      source: "backend",
       counts: {
-        pending: pendingCount,
-        running: runningCount,
-        done: doneCount,
-        done_unarchived: doneCount,
-        archived: archivedCount,
+        pending: counts.pending,
+        running: counts.running,
+        done: counts.done,
+        done_unarchived: counts.done,
+        archived,
       },
-      pulse: backend && backend.pulse && typeof backend.pulse === "object" ? backend.pulse : null,
-      topics: mergedTopics,
+      pulse: backend.pulse && typeof backend.pulse === "object" ? backend.pulse : null,
+      topics,
     };
   }
 
   function applyEffectiveState(opts) {
-    const snap = buildEffectiveSnapshot();
+    const rawSnap = buildEffectiveSnapshot();
+    if (!rawSnap) return;
+    const { snap, autoRestored } = applyLocalArchiveOverlay(rawSnap);
     if (!snap) return;
     state.activeDepDone = enrichSnapshotDependencies(snap.topics);
     state.effectiveSnapshot = snap;
@@ -3779,8 +4074,21 @@
       state.liveCounts.done
     );
 
-    if (!suppressFlow && !state.reducedMotion && diff.transitions.length > 0) {
-      diff.transitions.slice(0, 3).forEach((tr, idx) => {
+    const transitions = diff.transitions.slice();
+    const seenTrIds = new Set(transitions.map((tr) => tr.id));
+    for (const ar of autoRestored) {
+      if (ar.to === "pending" || ar.to === "running") {
+        if (!seenTrIds.has(ar.id)) {
+          seenTrIds.add(ar.id);
+          transitions.push({ id: ar.id, title: ar.title, from: "done", to: ar.to });
+        }
+      } else if (ar.to === "done" && !suppressFlow && !state.reducedMotion) {
+        spawnLandingRipple("done");
+      }
+    }
+
+    if (!suppressFlow && !state.reducedMotion && transitions.length > 0) {
+      transitions.slice(0, 3).forEach((tr, idx) => {
         if (idx === 0) {
           triggerLiquidFlow(tr.from, tr.to, tr.title);
         } else {
@@ -3791,9 +4099,7 @@
       });
     }
 
-    if (!state.domSync) {
-      notifyParentCounts();
-    }
+    notifyParentCounts();
     renderPulseStrip(snap.pulse || computeFallbackPulse(snap));
     updateFilterBar();
     renderPipeTree(snap);
@@ -3803,27 +4109,6 @@
     if (!snap || typeof snap !== "object") return;
     state.backendSnapshot = snap;
     applyEffectiveState({ suppressFlow: !state.hasBaseline });
-  }
-
-  function applyDomSyncMessage(msg) {
-    if (!msg || typeof msg !== "object" || !msg.buckets) return;
-    const prevSource = state.domSync ? state.domSync.source : null;
-    state.domSync = {
-      source: String(msg.source || "collie-threads"),
-      counts: msg.counts || {},
-      buckets: {
-        pending: Array.isArray(msg.buckets.pending) ? msg.buckets.pending : [],
-        running: Array.isArray(msg.buckets.running) ? msg.buckets.running : [],
-        done: Array.isArray(msg.buckets.done) ? msg.buckets.done : [],
-      },
-    };
-    setConnStatus("live");
-    const switchedSource = prevSource !== state.domSync.source;
-    if (switchedSource) {
-      state.prevBucketMap = null;
-      state.hasBaseline = false;
-    }
-    applyEffectiveState({ suppressFlow: switchedSource });
   }
 
   /* ---------- Data Transport (Same-Origin Snapshot + SSE + Fallback) ---------- */
@@ -3869,7 +4154,7 @@
 
   function startPollFallback() {
     if (state.pollTimer) return;
-    if (!state.domSync && state.connMode !== "error") setConnStatus("poll");
+    if (state.connMode !== "error") setConnStatus("poll");
     state.pollTimer = window.setInterval(async () => {
       try {
         const snap = await fetchJsonSnapshot(API_BASE + "/api/snapshot");
@@ -3879,9 +4164,7 @@
           connectLiveStream();
         }
       } catch (err) {
-        if (!state.domSync) {
-          setConnStatus("error", err && err.message ? err.message : "网络异常");
-        }
+        setConnStatus("error", err && err.message ? err.message : "网络异常");
       }
     }, 4500);
   }
@@ -3928,10 +4211,6 @@
     postToParent({ type: "tr_iframe_ready", version: PLUGIN_VERSION });
   }
 
-  function requestParentDomSync() {
-    postToParent({ type: "task-radar-request-dom-sync", version: PLUGIN_VERSION });
-  }
-
   async function bootstrapData() {
     const params = new URLSearchParams((window.location && window.location.search) || "");
     if (params.get("embed") === "1" && document.documentElement) {
@@ -3948,8 +4227,6 @@
       }
     }
 
-    requestParentDomSync();
-
     if (window.__TASK_RADAR_BOOTSTRAP__ && typeof window.__TASK_RADAR_BOOTSTRAP__ === "object") {
       setConnStatus("live");
       applyBackendSnapshot(window.__TASK_RADAR_BOOTSTRAP__);
@@ -3960,9 +4237,7 @@
         applyBackendSnapshot(snap);
         connectLiveStream();
       } catch (err) {
-        if (!state.domSync) {
-          setConnStatus("error", err && err.message ? err.message : "连接失败");
-        }
+        setConnStatus("error", err && err.message ? err.message : "连接失败");
         startPollFallback();
       }
     }
@@ -4179,18 +4454,6 @@
             forceCanvasRepaint();
           });
         }
-      } else if (msg.type === "task-radar-dom-sync" && msg.buckets) {
-        applyDomSyncMessage(msg);
-        if (state.vessels.wasZeroSized) {
-          forceCanvasRepaint();
-        }
-      } else if (msg.type === "task-radar-dom-sync-clear") {
-        if (state.domSync) {
-          state.domSync = null;
-          state.prevBucketMap = null;
-          state.hasBaseline = false;
-          applyEffectiveState({ suppressFlow: true });
-        }
       } else if (msg.type === "task-radar-snapshot" && msg.snapshot) {
         setConnStatus("live");
         applyBackendSnapshot(msg.snapshot);
@@ -4209,12 +4472,22 @@
   window.TaskRadarSidebar = {
     PLUGIN_VERSION,
     VERSION,
+    LOCAL_ARCHIVE_STORAGE_KEY,
+    LOCAL_ARCHIVE_TTL_MS,
     resolveApiBase,
     forceCanvasRepaint,
     notifyParentReady,
     enrichSnapshotDependencies,
     toggleDepDoneFilter,
     jumpToTopicByName,
+    getLocalArchiveKey,
+    readLocalArchivedMap,
+    archiveTopicLocally,
+    restoreTopicLocally,
+    applyLocalArchiveOverlay,
+    applyBackendSnapshot,
+    getEffectiveSnapshot: () => state.effectiveSnapshot,
+    getLiveCounts: () => Object.assign({}, state.liveCounts),
   };
 
   function init() {
