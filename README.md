@@ -35,6 +35,7 @@ collie plugin validate --strict ./collie-plugins/templates/acp-agent
 - [Microsoft FreeHand (`freehand`)](plugins/freehand/README.md) — minimalist ACP worker with model-aware protocol routing, dynamic `--models` discovery, workspace snapshot guardrails, and isolated install/uninstall (requires Collie v0.4.4+).
 - [Cua Driver (`cua-driver`)](plugins/cua-driver/README.md) — thin on-demand desktop GUI control provider wrapping `trycua/cua` (`cua-driver`) over MCP with safe permission modes, per-session `--emit-mcp-config` mounting, and headless-safe diagnostics (requires Collie v0.4.4+).
 - [Freefall (`freefall`)](plugins/freefall/README.md) — thin on-demand desktop screen and voice agent provider wrapping `walidboulanouar/freefall` (MIT) over MCP with isolated venv/uv Python brain management, enforced safety gate defaults, per-session `--emit-mcp-config` mounting, and dry-run/desktop-client diagnostics (requires Collie v0.4.4+).
+- [Flock Overview (`task-radar`)](plugins/task-radar/README.md) — zero-dependency, loopback-only transparent reverse proxy and collapsible left-sidebar situation radar with a Border Collie herding meadow canvas, real-time runtime pulse strip, and warm-paper topic notebooks (requires Collie v0.4.4+).
 
 ## Layout
 
@@ -45,6 +46,7 @@ plugins/dsh/                 # DeepSeek Harness ACP bridge
 plugins/freehand/            # Microsoft FreeHand ACP bridge
 plugins/cua-driver/          # Cua Driver on-demand desktop GUI MCP provider
 plugins/freefall/            # Freefall on-demand desktop screen & voice MCP provider
+plugins/task-radar/          # Flock Overview loopback reverse proxy & situation radar sidebar
 ```
 
 ## Contribute

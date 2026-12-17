@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="warm-light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>牧群总览 v0.9.4 · 极简墨线牧场小丘与实时运行脉搏侧栏</title>
+  <link rel="stylesheet" href="./sidebar.css?v=0.9.4">
+  <script src="./physics_engine.js?v=0.9.4" defer></script>
+  <script src="./sidebar.js?v=0.9.4" defer></script>
+</head>
+<body class="sidebar-body">
+  <main class="radar-rail" id="radar-rail" aria-label="task-radar v0.9.4 极简墨线牧场小丘、实时运行脉搏与暖纸话题本侧栏">
+    <!-- Upper Zone: Scheme B Editorial Ink-Line Meadow (Border Collie Herding Sheep) -->
+    <section class="tank-deck" id="tank-deck" aria-label="极简墨线牧场小丘边牧赶羊态势舞台">
+      <header class="deck-topbar">
+        <div class="live-pill" id="live-pill" title="实时只读数据源状态（0 Token 纯本地物理引擎）">
+          <span class="brand-dot" id="live-dot" aria-hidden="true"></span>
+          <span class="brand-title">牧群总览</span>
+          <span class="conn-badge" id="live-label" hidden></span>
+        </div>
+
+        <div class="topbar-actions">
+          <button
+            type="button"
+            class="total-pill"
+            id="btn-tab-all"
+            role="tab"
+            aria-selected="true"
+            title="查看全部未归档话题"
+          >
+            <span>共 </span><span class="mono" id="count-all">0</span><span> 话题</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Scheme B Editorial Ink-Line Meadow Stage (Warm Paper Surface #F6F3EC) -->
+      <div class="burette-bay" id="tanks-bay">
+        <div class="burette-meta-row">
+          <div class="flow-toast" id="flow-toast" data-visible="false" role="status" aria-live="polite">
+            <span class="flow-toast-dot" id="flow-toast-from-dot" aria-hidden="true"></span>
+            <span class="flow-toast-from" id="flow-toast-from"></span>
+            <span class="flow-toast-arrow mono" aria-hidden="true">↝</span>
+            <span class="flow-toast-to" id="flow-toast-to"></span>
+            <span class="flow-toast-sep" aria-hidden="true">·</span>
+            <span class="flow-toast-title" id="flow-toast-title"></span>
+          </div>
+        </div>
+
+        <div class="tanks-stage" id="tanks-stage">
+          <canvas
+            class="tanks-canvas"
+            id="tanks-canvas"
+            width="264"
+            height="126"
+            aria-label="极简墨线牧场小丘：左区待拍板、中区工作中、右区已完成，边牧实时赶羊跨木栅栏跃迁"
+          ></canvas>
+          <button
+            type="button"
+            class="capillary-dep-btn"
+            id="btn-capillary-dep"
+            hidden
+            data-active="false"
+            data-tone="running"
+            aria-pressed="false"
+            aria-label="筛选被活跃任务依赖的已完成话题"
+            title="有 0 项已完成话题正被活跃任务依赖，点击筛选"
+          ></button>
+        </div>
+
+        <!-- Aligned Monospace 2-Digit Readouts Directly Under Each Meadow Zone (Primary 3-State Filter) -->
+        <div class="burette-readouts" id="burette-readouts" role="tablist" aria-label="牧场三态筛选">
+          <button
+            type="button"
+            class="burette-col burette-col--pending"
+            id="burette-col-pending"
+            role="tab"
+            data-bucket="pending"
+            data-active="false"
+            data-nonzero="false"
+            data-hovered="false"
+            aria-selected="false"
+            aria-pressed="false"
+            title="点击仅看「待拍板」话题，再次点击恢复全部"
+          >
+            <span class="burette-num mono" id="burette-num-pending">00</span>
+            <span class="burette-lbl">待拍板</span>
+          </button>
+          <button
+            type="button"
+            class="burette-col burette-col--running"
+            id="burette-col-running"
+            role="tab"
+            data-bucket="running"
+            data-active="false"
+            data-nonzero="false"
+            data-hovered="false"
+            aria-selected="false"
+            aria-pressed="false"
+            title="点击仅看「工作中」话题，再次点击恢复全部"
+          >
+            <span class="burette-num mono" id="burette-num-running">00</span>
+            <span class="burette-lbl">工作中</span>
+          </button>
+          <button
+            type="button"
+            class="burette-col burette-col--done"
+            id="burette-col-done"
+            role="tab"
+            data-bucket="done"
+            data-active="false"
+            data-nonzero="false"
+            data-hovered="false"
+            aria-selected="false"
+            aria-pressed="false"
+            title="点击仅看「已完成」话题，再次点击恢复全部"
+          >
+            <span class="burette-num mono" id="burette-num-done">00</span>
+            <span class="burette-lbl">已完成</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- v0.9.4 Warm Paper Real-Time Runtime Pulse Strip (Read-Only · Zero Duplication · 3 Compact Cells) -->
+      <div class="pulse-strip" id="pulse-strip" role="region" aria-label="实时运行脉搏">
+        <div
+          class="pulse-cell pulse-cell--running"
+          id="pulse-running"
+          data-busy="false"
+          title="当前有 0 个后台任务正在运行"
+        >
+          <span class="pulse-dot pulse-dot--running" aria-hidden="true"></span>
+          <span class="pulse-val mono" id="pulse-running-text">0 在跑</span>
+        </div>
+
+        <div
+          class="pulse-cell pulse-cell--schedule"
+          id="pulse-schedule"
+          data-state="idle"
+          title="当前无阻塞任务，暂无待触发的定时任务"
+        >
+          <span class="pulse-dot pulse-dot--alert" aria-hidden="true"></span>
+          <span class="pulse-val mono" id="pulse-schedule-text">临近定时 无</span>
+        </div>
+
+        <div
+          class="pulse-cell pulse-cell--today"
+          id="pulse-done-today"
+          data-nonzero="false"
+          title="今日 00:00 至今累计已完成 0 个后台任务"
+        >
+          <span class="pulse-val mono" id="pulse-today-text">今日任务 0</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Lower Zone (Core): Warm Paper Topic Book Cards & Collapsed List -->
+    <section class="pipe-section" id="pipe-section" aria-label="暖纸陶瓷话题本列表">
+      <div class="dep-filter-bar" id="dep-filter-bar" hidden role="status" aria-live="polite">
+        <span class="dep-filter-text" id="dep-filter-text">筛选：被活跃任务依赖的已完成 (0)</span>
+        <span class="dep-filter-sep" aria-hidden="true">|</span>
+        <button
+          type="button"
+          class="dep-filter-clear"
+          id="btn-dep-filter-clear"
+          title="清除依赖筛选，恢复全部话题"
+        >全部 ×</button>
+      </div>
+      <div class="pipe-scroll" id="pipe-scroll">
+        <div class="pipe-stage" id="pipe-stage">
+          <svg class="pipe-svg" id="pipe-svg" aria-hidden="true"></svg>
+          <div class="pipe-nodes" id="pipe-nodes" role="tree" aria-label="话题列表与可展开话题本"></div>
+        </div>
+        <div class="pipe-empty" id="pipe-empty" hidden>当前标签下暂无话题</div>
+      </div>
+
+      <!-- Silent Single-Line Archive Fold (Collapsed by Default; Items Expandable to Topic Book) -->
+      <footer class="archive-footer" id="archive-footer">
+        <button
+          type="button"
+          class="archive-toggle"
+          id="btn-archive-toggle"
+          aria-expanded="false"
+          aria-controls="archive-list"
+        >
+          <span class="archive-label">已归档 <span class="mono" id="count-archived">0</span></span>
+          <span class="archive-caret" id="archive-caret" aria-hidden="true">▸</span>
+        </button>
+        <div class="archive-list" id="archive-list" hidden role="list"></div>
+      </footer>
+    </section>
+  </main>
+</body>
+</html>
