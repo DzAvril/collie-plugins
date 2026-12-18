@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""青青草原（collie-pasture）Linux 生命周期管理：锁防重入，pidfd 防 PID 复用，仅绑定 127.0.0.1。"""
+"""青青草原（collie-pasture）本机生命周期管理（Linux / macOS）：锁防重入，pidfd/kqueue 防 PID 复用，仅绑定 127.0.0.1。"""
 
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -15,14 +17,17 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
+import threading
 import time
 
 PLUGIN = "collie-pasture"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 ENTRY = Path(__file__).resolve()
 DEFAULTS = {
     "host": "127.0.0.1",
@@ -30,6 +35,225 @@ DEFAULTS = {
     "default_view": "topic",
 }
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+
+# macOS (darwin) XNU libproc / sysctl ABI constants (identical on arm64 and x86_64)
+_DARWIN_PROC_PIDTBSDINFO = 3
+_DARWIN_PROC_BSDINFO_SIZE = 136
+_DARWIN_PBI_STATUS_OFF = 4
+_DARWIN_PBI_UID_OFF = 20
+_DARWIN_PBI_START_SEC_OFF = 120
+_DARWIN_PBI_START_USEC_OFF = 128
+_DARWIN_SZOMB = 5
+_DARWIN_PROC_PIDPATHINFO_MAXSIZE = 4096
+_DARWIN_CTL_KERN = 1
+_DARWIN_KERN_PROCARGS2 = 49
+_DARWIN_APPLE_PYTHON_FRAMEWORKS = (
+    Path("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/Current/Resources/Python.app/Contents/MacOS/Python"),
+    Path("/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/Current/Resources/Python.app/Contents/MacOS/Python"),
+)
+
+_DARWIN_LIB_LOCK = threading.Lock()
+_DARWIN_LIBPROC = None
+_DARWIN_LIBC = None
+
+
+def darwin_libproc():
+    """Lazily load /usr/lib/libproc.dylib with explicit ctypes signatures (darwin only)."""
+    global _DARWIN_LIBPROC
+    if _DARWIN_LIBPROC is not None:
+        return _DARWIN_LIBPROC
+    with _DARWIN_LIB_LOCK:
+        if _DARWIN_LIBPROC is None:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidinfo.restype = ctypes.c_int
+            lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            lib.proc_pidpath.restype = ctypes.c_int
+            lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+            lib.proc_listpids.restype = ctypes.c_int
+            lib.proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidfdinfo.restype = ctypes.c_int
+            _DARWIN_LIBPROC = lib
+    return _DARWIN_LIBPROC
+
+
+def _darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is not None:
+        return _DARWIN_LIBC
+    with _DARWIN_LIB_LOCK:
+        if _DARWIN_LIBC is None:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            libc.sysctl.argtypes = [
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
+            libc.sysctl.restype = ctypes.c_int
+            _DARWIN_LIBC = libc
+    return _DARWIN_LIBC
+
+
+def darwin_bsdinfo(pid: int) -> tuple[int, int, int] | None:
+    """Return (pbi_status, pbi_uid, start_time_usec) for pid on macOS, or None."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        lib = darwin_libproc()
+        buf = ctypes.create_string_buffer(_DARWIN_PROC_BSDINFO_SIZE)
+        got = lib.proc_pidinfo(pid, _DARWIN_PROC_PIDTBSDINFO, 0, buf, _DARWIN_PROC_BSDINFO_SIZE)
+        if got < _DARWIN_PROC_BSDINFO_SIZE:
+            return None
+        raw = buf.raw
+        pbi_status, = struct.unpack_from("<I", raw, _DARWIN_PBI_STATUS_OFF)
+        pbi_uid, = struct.unpack_from("<I", raw, _DARWIN_PBI_UID_OFF)
+        start_sec, start_usec = struct.unpack_from("<QQ", raw, _DARWIN_PBI_START_SEC_OFF)
+        start_ticks = start_sec * 1_000_000 + start_usec
+        if start_ticks <= 0:
+            return None
+        return int(pbi_status), int(pbi_uid), int(start_ticks)
+    except OSError:
+        return None
+
+
+def darwin_proc_pidpath(pid: int) -> Path | None:
+    """Return the kernel-verified executable path for pid on macOS, or None."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        lib = darwin_libproc()
+        buf = ctypes.create_string_buffer(_DARWIN_PROC_PIDPATHINFO_MAXSIZE)
+        got = lib.proc_pidpath(pid, buf, _DARWIN_PROC_PIDPATHINFO_MAXSIZE)
+        if got <= 0:
+            return None
+        raw = buf.raw[:got].split(b"\x00", 1)[0]
+        if not raw:
+            return None
+        return Path(os.fsdecode(raw))
+    except OSError:
+        return None
+
+
+def _parse_darwin_procargs2(raw: bytes) -> list[bytes] | None:
+    """Parse XNU KERN_PROCARGS2 buffer into argv bytes list."""
+    if len(raw) < 6:
+        return None
+    argc, = struct.unpack_from("<i", raw, 0)
+    if argc <= 0 or argc > 4096:
+        return None
+    try:
+        end_exec = raw.index(b"\x00", 4)
+    except ValueError:
+        return None
+    pos = end_exec
+    while pos < len(raw) and raw[pos] == 0:
+        pos += 1
+    argv: list[bytes] = []
+    for _ in range(argc):
+        if pos >= len(raw):
+            return None
+        try:
+            nxt = raw.index(b"\x00", pos)
+        except ValueError:
+            return None
+        argv.append(raw[pos:nxt])
+        pos = nxt + 1
+    return argv
+
+
+def _darwin_proc_argv(pid: int) -> list[bytes] | None:
+    """Read process argv via macOS sysctl(CTL_KERN, KERN_PROCARGS2, pid)."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        libc = _darwin_libc()
+        mib = (ctypes.c_int * 3)(_DARWIN_CTL_KERN, _DARWIN_KERN_PROCARGS2, pid)
+        for _ in range(3):
+            size = ctypes.c_size_t(0)
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 6:
+                return None
+            # Cap allocation against malformed kernel sizes
+            alloc = min(size.value + 64, 4 * 1024 * 1024)
+            buf = ctypes.create_string_buffer(alloc)
+            out_size = ctypes.c_size_t(alloc)
+            ctypes.set_errno(0)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(out_size), None, 0) == 0:
+                return _parse_darwin_procargs2(buf.raw[: out_size.value])
+            if ctypes.get_errno() != errno.ENOMEM:
+                return None
+    except OSError:
+        return None
+    return None
+
+
+def _trusted_exe_stat(path: Path) -> os.stat_result | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022:
+        return info
+    return None
+
+
+def _darwin_trusted_python_stats() -> list[os.stat_result]:
+    """Collect trusted Python Mach-O executables, normalizing /usr/bin/python3 shims and Homebrew framework symlinks."""
+    raw_candidates: list[Path] = []
+    self_path = darwin_proc_pidpath(os.getpid())
+    if self_path is not None:
+        raw_candidates.append(self_path)
+    if sys.executable:
+        raw_candidates.append(Path(sys.executable))
+    which_py = shutil.which("python3")
+    if which_py:
+        p = Path(which_py)
+        if p.is_absolute():
+            raw_candidates.append(p)
+    raw_candidates.extend(
+        [
+            Path("/opt/homebrew/bin/python3"),
+            Path("/usr/local/bin/python3"),
+            Path("/usr/bin/python3"),
+            *_DARWIN_APPLE_PYTHON_FRAMEWORKS,
+        ]
+    )
+
+    expanded: list[Path] = []
+    seen_paths: set[Path] = set()
+    for cand in raw_candidates:
+        for variant in (cand,):
+            if variant not in seen_paths:
+                seen_paths.add(variant)
+                expanded.append(variant)
+            try:
+                resolved = variant.resolve()
+            except OSError:
+                continue
+            if resolved not in seen_paths:
+                seen_paths.add(resolved)
+                expanded.append(resolved)
+            # macOS Python.framework launcher stubs under .../Versions/<ver>/bin/python3*
+            # re-exec .../Versions/<ver>/Resources/Python.app/Contents/MacOS/Python.
+            if resolved.parent.name == "bin":
+                fw_app = resolved.parent.parent / "Resources/Python.app/Contents/MacOS/Python"
+                if fw_app not in seen_paths:
+                    seen_paths.add(fw_app)
+                    expanded.append(fw_app)
+
+    trusted: list[os.stat_result] = []
+    seen_files: set[tuple[int, int]] = set()
+    for path in expanded:
+        info = _trusted_exe_stat(path)
+        if info is None:
+            continue
+        key = (info.st_dev, info.st_ino)
+        if key not in seen_files:
+            seen_files.add(key)
+            trusted.append(info)
+    return trusted
 
 
 class ServiceError(Exception):
@@ -154,10 +378,53 @@ def initialize(collie_dir: Path) -> None:
                 file.write("\n")
 
 
+def _process_ticks_darwin(pid: int, collie_dir: Path) -> int | None:
+    """macOS 进程身份校验：匹配 UID、非僵尸、可信 Python 实二进制、完整参数与微秒级启动时刻。"""
+    try:
+        bsd1 = darwin_bsdinfo(pid)
+        if bsd1 is None:
+            return None
+        pbi_status, pbi_uid, start_ticks = bsd1
+        if pbi_status == _DARWIN_SZOMB or pbi_uid != os.getuid() or start_ticks <= 0:
+            return None
+
+        exe_path = darwin_proc_pidpath(pid)
+        if exe_path is None:
+            return None
+        exe_stat = _trusted_exe_stat(exe_path)
+        if exe_stat is None:
+            return None
+        trusted_pythons = _darwin_trusted_python_stats()
+        if not any(os.path.samestat(exe_stat, cand) for cand in trusted_pythons):
+            return None
+
+        argv = _darwin_proc_argv(pid)
+        expected_tail = [
+            b"-EsB",
+            os.fsencode(ENTRY),
+            b"_serve",
+            b"--data-dir",
+            os.fsencode(collie_dir.resolve()),
+        ]
+        if argv is None or len(argv) != len(expected_tail) + 1 or argv[1:] != expected_tail:
+            return None
+
+        # Anti-TOCTOU re-verification of process identity & start time
+        bsd2 = darwin_bsdinfo(pid)
+        exe_path2 = darwin_proc_pidpath(pid)
+        if bsd2 != bsd1 or exe_path2 is None or not os.path.samestat(exe_path2.stat(), exe_stat):
+            return None
+        return start_ticks
+    except (OSError, ValueError):
+        return None
+
+
 def process_ticks(pid: int, collie_dir: Path) -> int | None:
     """完整匹配 UID、脚本、运行模式、数据目录与启动时刻。"""
     if type(pid) is not int or pid <= 1:
         return None
+    if sys.platform == "darwin":
+        return _process_ticks_darwin(pid, collie_dir)
     try:
         proc = Path("/proc") / str(pid)
         if proc.stat().st_uid != os.getuid():
@@ -351,10 +618,37 @@ def serve_foreground(collie_dir: Path) -> None:
             _remove_record(collie_dir, instance_id)
 
 
-def _start(collie_dir: Path) -> None:
-    load_config(collie_dir)
+def _ensure_safe_lifecycle_support() -> None:
+    if sys.platform == "darwin":
+        if (
+            not hasattr(select, "kqueue")
+            or not hasattr(select, "KQ_FILTER_PROC")
+            or not hasattr(select, "KQ_NOTE_EXIT")
+            or darwin_bsdinfo(os.getpid()) is None
+            or darwin_proc_pidpath(os.getpid()) is None
+        ):
+            raise ServiceError("本机 macOS 缺少安全生命周期控制所需的 kqueue/libproc 支持")
+        return
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise ServiceError("本机不支持安全停止所需的 pidfd")
+
+
+def _wait_instance_lock_free(collie_dir: Path, timeout: float = 1.0) -> None:
+    """After kernel NOTE_EXIT, briefly wait for FD teardown to release instance.lock."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with lock(collie_dir, "instance.lock", blocking=False):
+                return
+        except ServiceError:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.01)
+
+
+def _start(collie_dir: Path) -> None:
+    load_config(collie_dir)
+    _ensure_safe_lifecycle_support()
     record = verified_record(collie_dir)
     if record:
         if probe(record) and verified_record(collie_dir) == record:
@@ -389,12 +683,62 @@ def _start(collie_dir: Path) -> None:
     raise ServiceError("青青草原启动失败，请检查端口与插件日志")
 
 
+def _stop_darwin(collie_dir: Path, record: dict) -> None:
+    """macOS 安全停止：先挂载 kqueue NOTE_EXIT 监听，复核进程身份与启动时刻后再 SIGTERM。"""
+    _ensure_safe_lifecycle_support()
+    pid = record["pid"]
+    kq = select.kqueue()
+    try:
+        ev = select.kevent(
+            pid,
+            filter=select.KQ_FILTER_PROC,
+            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+            fflags=select.KQ_NOTE_EXIT,
+        )
+        try:
+            kq.control([ev], 0, 0)
+        except ProcessLookupError:
+            _wait_instance_lock_free(collie_dir)
+            _remove_record(collie_dir, record["instance_id"])
+            refresh_hub_cache(collie_dir)
+            return
+        if verified_record(collie_dir) != record:
+            if kq.control(None, 1, 0):
+                _wait_instance_lock_free(collie_dir)
+                _remove_record(collie_dir, record["instance_id"])
+                refresh_hub_cache(collie_dir)
+                return
+            raise ServiceError("进程身份已变化，请重试")
+        # If the tracked process already exited before signaling, skip os.kill completely
+        if kq.control(None, 1, 0):
+            _wait_instance_lock_free(collie_dir)
+            _remove_record(collie_dir, record["instance_id"])
+            refresh_hub_cache(collie_dir)
+            return
+        if process_ticks(pid, collie_dir) != record["ticks"]:
+            raise ServiceError("进程身份已变化，请重试")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if not kq.control(None, 1, 5.0):
+            raise ServiceError("服务尚未退出，保留运行记录")
+        _wait_instance_lock_free(collie_dir)
+        _remove_record(collie_dir, record["instance_id"])
+    finally:
+        kq.close()
+    refresh_hub_cache(collie_dir)
+
+
 def _stop(collie_dir: Path) -> None:
     record = verified_record(collie_dir)
     if record is None:
         with lock(collie_dir, "instance.lock", blocking=False):
             pass
         refresh_hub_cache(collie_dir)
+        return
+    if sys.platform == "darwin":
+        _stop_darwin(collie_dir, record)
         return
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         raise ServiceError("本机不支持安全停止所需的 pidfd")

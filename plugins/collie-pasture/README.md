@@ -1,12 +1,12 @@
 # Collie Pasture / 青青草原 (`collie-pasture`)
 
-> **Platform support:** **Linux only** (relies on Linux `pidfd` lifecycle control and `/proc` reverse-proxy verification; requires Collie `v0.4.14+` and Python `3.10+`).
+> **Platform support:** **Linux & macOS (`darwin`)** (uses Linux `pidfd` / `/proc` or macOS `kqueue` / `libproc` for lifecycle control and reverse-proxy verification; requires Collie `v0.4.14+` and Python `3.9+`).
 
-Standalone, zero-external-dependency Topic-first 2.5D interactive meadow plugin for [Collie](https://github.com/lihuanyu0w0/collie) on **Linux**.
+Standalone, zero-external-dependency Topic-first 2.5D interactive meadow plugin for [Collie](https://github.com/lihuanyu0w0/collie) on **Linux** and **macOS**.
 
 Each sheep on the sunlit 2.5D meadow represents an active Collie topic, while the Border Collie patrols the hub, the Windmill tracks scheduled timers, the Mailbox highlights pending decisions, the Barn (`羊圈`) archives idle topics, and the Silo summarizes native Collie Hub token usage & rolling quota.
 
-纯单机版 Collie Topic-first 2.5D 可视化交互草原插件（仅支持 **Linux**）：每只羊代表一个活跃话题，边牧居中巡场，风车承载定时任务，信箱提示待拍板决策，羊圈归档历史话题，谷仓与狗粮盆呈现 Collie Hub 原生单机 Token 与滚动额度水位。浏览与控制不唤醒 Router，不上传对话、代码或工作区数据。
+纯单机版 Collie Topic-first 2.5D 可视化交互草原插件（支持 **Linux** 与 **macOS**）：每只羊代表一个活跃话题，边牧居中巡场，风车承载定时任务，信箱提示待拍板决策，羊圈归档历史话题，谷仓与狗粮盆呈现 Collie Hub 原生单机 Token 与滚动额度水位。浏览与控制不唤醒 Router，不上传对话、代码或工作区数据。
 
 ## Screenshots / 演示截图
 
@@ -34,7 +34,7 @@ Each sheep on the sunlit 2.5D meadow represents an active Collie topic, while th
 - **Native Appearance & Coat Sync**:
   - Syncs with Collie's light/dark theme and all 6 native coats (Border Collie, Shiba, Husky, Blue Cat, Ragdoll, Black Cat).
 - **Loopback-Only Local Backend & Zero Router Wake**:
-  - Backend binds strictly to `127.0.0.1:<ephemeral-port>` with Linux `/proc` `proxy_guard` verification, never writes `herd.db`, and never wakes the Router during browsing.
+  - Backend binds strictly to `127.0.0.1:<ephemeral-port>` with OS-native `proxy_guard` verification (Linux `/proc` & `TCP_INFO`, macOS `libproc` & `TCP_CONNECTION_INFO`), never writes `herd.db`, and never wakes the Router during browsing.
   - All interactive mutations go through same-origin Collie Hub APIs (`../../api/...`) gated on real user clicks (`event.isTrusted`).
 
 ## Network & Privacy / 网络与隐私说明
@@ -52,7 +52,7 @@ All network hosts are explicitly declared in `plugin.json` (`permissions.network
 
 ## Install / 安装
 
-Requires **Linux**, Collie `v0.4.14+`, and Python `3.10+` (standard library only, zero pip/npm runtime dependencies).
+Requires **Linux** or **macOS**, Collie `v0.4.14+`, and Python `3.9+` (standard library only, zero pip/npm runtime dependencies).
 
 ```bash
 collie plugin add https://github.com/lihuanyu0w0/collie-plugins --id collie-pasture

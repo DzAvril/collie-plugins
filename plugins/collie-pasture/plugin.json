@@ -3,10 +3,10 @@
   "id": "collie-pasture",
   "name": "青青草原",
   "subtitle": "单机 Agent 可视化态势与交互草原",
-  "description": "纯单机版 Collie Topic-first 2.5D 可视化交互草原（Linux only）：2.5D 写实开阔草原上每只羊代表一个活跃话题，支持随实时天气与固定城市自动变换草原气候氛围、四向真实迈步与贴地阴影、底层 Agent 退居折叠执行详情、点击就近悬浮弹窗直接回复与原地拍板。浏览与控制不唤醒 Router，不上传对话与工作区数据；仅在启用动态天气或城市搜索时通过 HTTPS 访问公开天气与地理编码服务。",
+  "description": "纯单机版 Collie Topic-first 2.5D 可视化交互草原（Linux / macOS）：2.5D 写实开阔草原上每只羊代表一个活跃话题，支持随实时天气与固定城市自动变换草原气候氛围、四向真实迈步与贴地阴影、底层 Agent 退居折叠执行详情、点击就近悬浮弹窗直接回复与原地拍板。浏览与控制不唤醒 Router，不上传对话与工作区数据；仅在启用动态天气或城市搜索时通过 HTTPS 访问公开天气与地理编码服务。",
   "author": "DzAvril",
   "license": "MIT",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "min_collie_version": "0.4.14",
   "kind": "service",
   "icon": "activity",
@@ -16,9 +16,9 @@
     "icon": "activity"
   },
   "requires": {
-    "os": ["linux"],
+    "os": ["linux", "darwin"],
     "bins": ["python3"],
-    "min_versions": { "python3": "3.10" }
+    "min_versions": { "python3": "3.9" }
   },
   "permissions": {
     "access": "read_write",

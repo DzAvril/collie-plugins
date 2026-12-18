@@ -204,6 +204,65 @@ class TestLifecycleAndStrictValidate(unittest.TestCase):
         self.assertEqual(payload3["state"], "stopped")
         self.assertNotIn("web_url", payload3)
 
+    def test_restart_replaces_process_cleanly_without_orphans(self) -> None:
+        service.initialize(self.tmp)
+        service.control(self.tmp, "start")
+        p1, c1 = service.status(self.tmp)
+        self.assertEqual(c1, 0)
+        pid1 = p1["pid"]
+
+        service.control(self.tmp, "restart")
+        p2, c2 = service.status(self.tmp)
+        self.assertEqual(c2, 0)
+        pid2 = p2["pid"]
+        self.assertNotEqual(pid1, pid2)
+        self.assertIsNone(service.process_ticks(pid1, self.tmp))
+
+        service.control(self.tmp, "stop")
+        p3, c3 = service.status(self.tmp)
+        self.assertEqual(c3, 3)
+        self.assertEqual(p3["state"], "stopped")
+        self.assertIsNone(service.process_ticks(pid2, self.tmp))
+
+    def test_darwin_procargs2_parser_and_identity_guards(self) -> None:
+        import struct
+
+        # Valid KERN_PROCARGS2 buffer: argc(4) + exec_path + NUL padding + argv[0..argc-1]
+        raw = (
+            struct.pack("<i", 3)
+            + b"/usr/bin/python3\x00\x00\x00\x00"
+            + b"/usr/bin/python3\x00-EsB\x00service.py\x00ENV=1\x00"
+        )
+        self.assertEqual(service._parse_darwin_procargs2(raw), [b"/usr/bin/python3", b"-EsB", b"service.py"])
+        # Malformed/truncated buffers fail closed
+        self.assertIsNone(service._parse_darwin_procargs2(b""))
+        self.assertIsNone(service._parse_darwin_procargs2(struct.pack("<i", 0) + b"/bin/sh\x00"))
+        self.assertIsNone(service._parse_darwin_procargs2(struct.pack("<i", 5) + b"/bin/sh\x00\x00arg0\x00"))
+
+        if sys.platform == "darwin":
+            # Current Python executable (normalized across Homebrew / Apple CLT shims) must be trusted
+            self_exe = service.darwin_proc_pidpath(os.getpid())
+            self.assertIsNotNone(self_exe)
+            trusted = service._darwin_trusted_python_stats()
+            self.assertTrue(any(os.path.samestat(self_exe.stat(), st) for st in trusted))
+
+            # Unrelated process (our own test runner PID) must not pass process_ticks()
+            self.assertIsNone(service.process_ticks(os.getpid(), self.tmp))
+
+            # _stop_darwin must NOT send SIGTERM if process identity drifts after kqueue attach
+            service.initialize(self.tmp)
+            service.control(self.tmp, "start")
+            rec = service.verified_record(self.tmp)
+            self.assertIsNotNone(rec)
+            with (
+                mock.patch.object(service, "verified_record", return_value=None),
+                mock.patch("os.kill") as kill_mock,
+            ):
+                with self.assertRaises(service.ServiceError):
+                    service._stop_darwin(self.tmp, rec)
+                kill_mock.assert_not_called()
+            service.control(self.tmp, "stop")
+
     def test_config_rejects_non_loopback_host(self) -> None:
         service.initialize(self.tmp)
         cfg_path = service.data_root(self.tmp) / "config.json"
