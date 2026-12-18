@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 PLUGIN_ID = "task-radar"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 17799
-DEFAULT_VERSION = "0.9.5"
+DEFAULT_VERSION = "0.9.6"
 VERSION_RE = re.compile(r'^__version__\s*=\s*["\']([^"\']+)["\']', re.M)
 _FORBIDDEN_PY_FLAG_RE = re.compile(r"(?:^|\s)-(?:c|m)(?:\s|$|\S)")
 _SERVE_FLAG_RE = re.compile(r"(?:^|\s)--serve(?:\s|$)")

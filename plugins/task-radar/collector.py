@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Strictly read-only telemetry collector for Collie `task-radar` plugin.
+"""Strictly read-only telemetry collector for Collie `task-radar` plugin (v0.9.6).
 
 Data sources (100% read-only, Python standard library only):
 1. `~/.collie/herd.db` opened exclusively with SQLite URI `mode=ro` + `PRAGMA query_only=ON`.
 2. `~/.collie/router/memory/tasks/*.md` (and `done/*.md` slugs) scanned read-only.
+
+Key v0.9.6 semantics:
+- Single authoritative source of truth for 3-rule anti-miss bucket retention
+  (Rule 1 Active Dependency Pin, Rule 2 12h Cooldown + Unread Highlight, Rule 3 Explicit Closure).
+- Strict per-trigger `router_active_turn` topic attribution (never hijacking unrelated `chat:main` topics).
+- Per-topic unstarved `latest_entry_id` / `recent_events` lookup across active, unread, pinned,
+  pending-card, open-task, and dependency-linked topics regardless of 24h cutoff.
+- Subagent/Swarm live worker metadata + remote machine aliases + `pulse.running_tasks_count`.
 
 Security & privacy invariants:
 - NEVER writes to `herd.db`, `tasks/*.md`, or any file in `~/.collie/`.
@@ -23,10 +31,11 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote
 
-__version__ = "0.9.5"
+__version__ = "0.9.6"
 
 DEFAULT_LOOKBACK_DAYS = 7
 DEFAULT_UNARCHIVED_WINDOW_SEC = 24 * 3600
+DONE_COOLDOWN_WINDOW_SEC = 12 * 3600
 MAX_TRACES = 30
 MAX_RECENT_WORKERS = 32
 DEFAULT_STALL_SEC = 1800
@@ -36,6 +45,13 @@ LOST_WORKER_STATUSES = {"failed", "error", "stalled", "lost", "crashed", "timeou
 HOME_WORKER_STATUSES = {"done", "gone", "completed", "retired", "stopped", "exited", "ended", "idle", "closed"}
 CLOSED_PICK_STATES = {"picked", "custom", "superseded", "receded", "resolved", "dismissed", "cancelled"}
 CLOSED_TOKEN_STATUSES = {"revoked", "used", "expired"}
+ACTIVE_TRIGGER_STATUSES = {"queued", "pending", "in_flight", "running", "delivering"}
+ACTIVE_TRIGGER_STATUS_SQL_VALUES = tuple(
+    sorted({v for st in ACTIVE_TRIGGER_STATUSES for v in (st.lower(), st.upper())})
+)
+CLOSED_ACTIVE_TURN_TRIGGER_STATUSES = {"ignored", "cancelled", "canceled", "answered", "done", "completed"}
+ROUTER_BUSY_MAX_AGE_SEC = DEFAULT_STALL_SEC
+ROUTER_BUSY_CUE = "Collie 处理中"
 
 # Redaction patterns for secrets, credentials, and tokens
 _SECRET_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
@@ -68,6 +84,11 @@ _WAIT_HINT_RE = re.compile(
     r"(?:等待|待人类|暂缓|留档观察|拍板|前置|阻塞|按需|配合|待加|待.*确认|串行交棒|巡检|随\s*`|waiting|pending|blocked|defer|hold)",
     re.I,
 )
+_PARKED_TASK_HINT_RE = re.compile(
+    r"(?:暂缓|留档观察|挂起观察|defer|on\s+hold|parked)",
+    re.I,
+)
+_ENTRY_ID_NUM_RE = re.compile(r"^[A-Za-z]+(\d+)$")
 _DONE_NEXT_RE = re.compile(r"^(?:无|none|done|completed|已归档|已完成|已收官|可归档|-|—)$", re.I)
 _DEP_CUE_RE = re.compile(r"(?:依赖|前置|等待|随|合研|强耦合|按需修|阻塞|交棒|基于|承接|沿用|复用|待.*完成|depends\s+on|waiting\s+on|blocked\s+by|blocks\b)", re.I)
 _ENTRY_DEP_CUE_RE = re.compile(
@@ -152,6 +173,78 @@ def _first_meaningful_line(raw: Any, max_len: int = 120) -> str:
 
 def _norm_topic(name: str) -> str:
     return _NORM_RE.sub("", (name or "").strip().lower())
+
+
+def _entry_id_num(raw: Any) -> int:
+    """Parse Collie monotonic entry id (e.g. `e11987`) to its integer sequence number."""
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    m = _ENTRY_ID_NUM_RE.match(s)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return 0
+    if s.isdigit():
+        try:
+            return int(s)
+        except ValueError:
+            return 0
+    return 0
+
+
+def _is_one_shot_timer_spec(spec: str) -> bool:
+    """Mirror Collie native `isOneShotSpec`: true for `in <dur>` / `at <time>` timers."""
+    fields = (spec or "").strip().split()
+    return len(fields) >= 2 and fields[0].lower() in ("in", "at")
+
+
+def _extract_pinned_topic_keys(raw_pins: Any) -> Set[str]:
+    """Normalize `kv['pinned_topics']` entries into lowercased & normalized lookup keys."""
+    keys: Set[str] = set()
+    if not isinstance(raw_pins, list):
+        return keys
+    for item in raw_pins[:128]:
+        if isinstance(item, str):
+            raw_val = item
+        elif isinstance(item, dict):
+            raw_val = str(
+                item.get("topic")
+                or item.get("title")
+                or item.get("key")
+                or item.get("id")
+                or ""
+            )
+        else:
+            continue
+        cleaned = raw_val.strip()
+        while cleaned:
+            low = cleaned.lower()
+            if low.startswith("topic:"):
+                cleaned = cleaned[6:].strip()
+                continue
+            if low.startswith("t:"):
+                cleaned = cleaned[2:].strip()
+                continue
+            break
+        if not cleaned:
+            continue
+        keys.add(cleaned.lower())
+        nk = _norm_topic(cleaned)
+        if nk:
+            keys.add(nk)
+    return keys
+
+
+def _is_topic_pinned(topic_name: str, pinned_keys: Set[str]) -> bool:
+    if not topic_name or not pinned_keys:
+        return False
+    low = topic_name.strip().lower()
+    if low in pinned_keys:
+        return True
+    nk = _norm_topic(topic_name)
+    return bool(nk and nk in pinned_keys)
 
 
 def _parse_iso_ts(raw: Any) -> Optional[float]:
@@ -872,6 +965,13 @@ def collect_snapshot(
     dismissed: Set[str] = set()
     pending_ids: Set[str] = set()
     done_since_panes: Dict[str, float] = {}
+    router_active_turn: Optional[Dict[str, Any]] = None
+    router_busy_candidates: List[Dict[str, Any]] = []
+    router_busy_by_topic: Dict[str, Dict[str, Any]] = {}
+    last_read_entry_id = ""
+    last_read_n = 0
+    pinned_topic_keys: Set[str] = set()
+    machine_aliases: Dict[str, str] = {}
 
     raw_workers: List[Dict[str, Any]] = []
     worker_latest_event_ts: Dict[str, float] = {}
@@ -881,6 +981,7 @@ def collect_snapshot(
     active_timers: List[Dict[str, Any]] = []
     timers_by_topic: Dict[str, List[Dict[str, Any]]] = {}
     timer_to_topic: Dict[str, str] = {}
+    waiting_timer_topics: Set[str] = set()
 
     pending_cards_by_topic: Dict[str, List[Dict[str, Any]]] = {}
     recent_topics_meta: Dict[str, Dict[str, Any]] = {}
@@ -889,12 +990,21 @@ def collect_snapshot(
     latest_entry_id_by_topic: Dict[str, str] = {}
     recent_main_topics: Set[str] = set()
     recent_main_last_at: Dict[str, float] = {}
+    unread_topics: Set[str] = set()
+    pinned_matched_topics: Set[str] = set()
     has_thread_col = False
     traces: List[Dict[str, Any]] = []
 
     cutoff_ts = now - max(1, int(lookback_days)) * 86400
     recent_worker_cutoff = now - 24 * 3600
     unarchived_cutoff = now - DEFAULT_UNARCHIVED_WINDOW_SEC
+
+    # Scan `router/memory/tasks/*.md` upfront (strictly read-only) so open-task topics
+    # also receive guaranteed per-topic latest_entry_id / recent_events coverage below.
+    try:
+        open_tasks, done_topics_mtime, done_tasks_brief = _scan_task_markdown_files(tasks_dir)
+    except OSError:
+        open_tasks, done_topics_mtime, done_tasks_brief = [], {}, {}
 
     conn: Optional[sqlite3.Connection] = None
     db_degraded = False
@@ -914,7 +1024,10 @@ def collect_snapshot(
             # 1) Read safe metadata keys from kv (NEVER read secrets like peer_card_secret)
             if "kv" in tables:
                 for k, v in conn.execute(
-                    "SELECT k, v FROM kv WHERE k IN ('dismissed', 'pending_ids', 'seen_panes')"
+                    "SELECT k, v FROM kv WHERE k IN ("
+                    "'dismissed', 'pending_ids', 'seen_panes', 'router_active_turn', "
+                    "'last_read_entry_id', 'pinned_topics', 'machine_aliases'"
+                    ")"
                 ):
                     if k == "dismissed":
                         arr = _safe_json_loads(v, [])
@@ -931,6 +1044,27 @@ def collect_snapshot(
                                 parsed = _parse_iso_ts(ts_str)
                                 if parsed is not None:
                                     done_since_panes[str(pane_id)] = parsed
+                    elif k == "router_active_turn":
+                        obj = _safe_json_loads(v, {})
+                        if isinstance(obj, dict) and obj:
+                            router_active_turn = obj
+                    elif k == "last_read_entry_id":
+                        raw_lr = str(v or "").strip()
+                        if raw_lr.startswith('"') and raw_lr.endswith('"'):
+                            parsed_lr = _safe_json_loads(raw_lr, raw_lr)
+                            raw_lr = str(parsed_lr or "").strip()
+                        last_read_entry_id = raw_lr
+                        last_read_n = _entry_id_num(raw_lr)
+                    elif k == "pinned_topics":
+                        pinned_topic_keys = _extract_pinned_topic_keys(_safe_json_loads(v, []))
+                    elif k == "machine_aliases":
+                        obj = _safe_json_loads(v, {})
+                        if isinstance(obj, dict):
+                            for mk, mv in obj.items():
+                                mk_s = str(mk or "").strip()
+                                mv_s = redact_text(mv or "", max_len=24)
+                                if mk_s and mv_s:
+                                    machine_aliases[mk_s] = mv_s
 
             # 2) Read approval_tokens statuses (NEVER read `token` column!)
             token_meta_by_entry: Dict[str, Tuple[str, int]] = {}
@@ -943,23 +1077,147 @@ def collect_snapshot(
                     ):
                         token_meta_by_entry[str(eid)] = (str(st or "").lower(), _parse_expiry_ts(exp))
 
-            # 3) Read recent triggers for worker heartbeat/activity & traces
+            # 3) Read recent triggers for worker heartbeat/activity, traces, and in-flight Router turns
+            active_turn_valid = False
+            active_turn_asked_ts: Optional[float] = None
+            active_turn_tids: List[str] = []
+            active_turn_deliver_after: Dict[str, int] = {}
+            if isinstance(router_active_turn, dict):
+                rat_asked = _parse_iso_ts(router_active_turn.get("asked_at"))
+                rat_pane = str(router_active_turn.get("pane_id") or "").strip()
+                pane_done_ts = done_since_panes.get(rat_pane) if rat_pane else None
+                pane_already_done = (
+                    pane_done_ts is not None
+                    and rat_asked is not None
+                    and pane_done_ts >= rat_asked
+                )
+                turn_too_old = (
+                    rat_asked is not None
+                    and (now - rat_asked) > ROUTER_BUSY_MAX_AGE_SEC
+                )
+                if not pane_already_done and not turn_too_old:
+                    active_turn_valid = True
+                    active_turn_asked_ts = rat_asked
+                    raw_tids = router_active_turn.get("triggers")
+                    if isinstance(raw_tids, list):
+                        for x in raw_tids:
+                            s = str(x or "").strip()
+                            if s and s not in active_turn_tids:
+                                active_turn_tids.append(s)
+                    raw_da = router_active_turn.get("deliver_after")
+                    if isinstance(raw_da, dict):
+                        for da_k, da_v in raw_da.items():
+                            try:
+                                da_n = int(da_v)
+                            except (ValueError, TypeError):
+                                continue
+                            if da_n > 0:
+                                active_turn_deliver_after[str(da_k).strip()] = da_n
+                    if not active_turn_tids:
+                        direct_topics = router_active_turn.get("topics")
+                        if isinstance(direct_topics, list):
+                            for dt in direct_topics:
+                                dt_s = str(dt or "").strip()
+                                if dt_s:
+                                    router_busy_candidates.append(
+                                        {
+                                            "id": "",
+                                            "source": "router",
+                                            "topic": dt_s,
+                                            "entry": "",
+                                            "ref": "",
+                                            "at_ts": rat_asked or now,
+                                            "deliver_after_n": None,
+                                            "kind": "active_turn",
+                                        }
+                                    )
+                        else:
+                            dt_s = str(router_active_turn.get("topic") or "").strip()
+                            if dt_s:
+                                router_busy_candidates.append(
+                                    {
+                                        "id": "",
+                                        "source": "router",
+                                        "topic": dt_s,
+                                        "entry": "",
+                                        "ref": "",
+                                        "at_ts": rat_asked or now,
+                                        "deliver_after_n": None,
+                                        "kind": "active_turn",
+                                    }
+                                )
+
             if "triggers" in tables:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(triggers)")}
                 if {"id", "at", "source", "data"}.issubset(cols):
                     order_col = "n" if "n" in cols else "at"
-                    for tid, at_sec, src, data_s in conn.execute(
-                        f"SELECT id, at, source, data FROM triggers ORDER BY {order_col} DESC LIMIT 200"
+                    status_col = "status" if "status" in cols else "''"
+                    trig_thread_col = "thread" if "thread" in cols else "''"
+                    seen_busy_tids: Set[str] = set()
+
+                    def _collect_queued_candidate(
+                        tid_s: str,
+                        at_sec_v: Any,
+                        sql_st_v: Any,
+                        src_v: Any,
+                        thr_v: Any,
+                        d_obj: Dict[str, Any],
+                        ts_v: float,
+                    ) -> None:
+                        if tid_s and tid_s in seen_busy_tids:
+                            return
+                        trig_st = str(sql_st_v or d_obj.get("status") or d_obj.get("state") or "").strip().lower()
+                        if trig_st not in ACTIVE_TRIGGER_STATUSES:
+                            return
+                        action_v = str(d_obj.get("action") or "").strip().lower()
+                        if action_v in ("candidate", "ignore", "ignored"):
+                            return
+                        meta_v = d_obj.get("meta") if isinstance(d_obj.get("meta"), dict) else {}
+                        mkind_v = str(meta_v.get("kind") or "").strip().lower()
+                        src_low = str(src_v or "").strip().lower()
+                        ref_s = str(d_obj.get("ref") or "").strip()
+                        if src_low == "system" and (
+                            mkind_v == "brief"
+                            or ref_s.startswith("routine:")
+                            or (not str(d_obj.get("topic") or "").strip() and not str(d_obj.get("entry") or "").strip())
+                        ):
+                            return
+                        if ts_v <= 0 or (now - ts_v) > ROUTER_BUSY_MAX_AGE_SEC:
+                            return
+                        if tid_s:
+                            seen_busy_tids.add(tid_s)
+                        re_d = d_obj.get("re") if isinstance(d_obj.get("re"), dict) else {}
+                        trig_entry = str(d_obj.get("entry") or re_d.get("entry") or "").strip()
+                        router_busy_candidates.append(
+                            {
+                                "id": tid_s,
+                                "source": str(src_v or "").strip(),
+                                "thread": str(thr_v or d_obj.get("thread") or "").strip(),
+                                "topic": str(d_obj.get("topic") or "").strip(),
+                                "entry": trig_entry,
+                                "ref": str(d_obj.get("ref") or "").strip(),
+                                "at_ts": ts_v,
+                                "deliver_after_n": None,
+                                "kind": "queued",
+                            }
+                        )
+
+                    for tid, at_sec, sql_st, src, trig_thr, data_s in conn.execute(
+                        f"SELECT id, at, {status_col}, source, {trig_thread_col}, data "
+                        f"FROM triggers ORDER BY {order_col} DESC LIMIT 200"
                     ):
                         d = _safe_json_loads(data_s, {})
                         if not isinstance(d, dict):
                             continue
+                        tid_s = str(tid or "").strip()
                         ts_val = _parse_iso_ts(d.get("at")) or float(at_sec or 0)
                         ref = str(d.get("ref") or "").strip()
                         frm = str(d.get("from") or "").strip()
                         meta = d.get("meta") if isinstance(d.get("meta"), dict) else {}
                         mkind = str(meta.get("kind") or "").strip().lower()
                         topic = str(d.get("topic") or "").strip()
+
+                        _collect_queued_candidate(tid_s, at_sec, sql_st, src, trig_thr, d, ts_val)
 
                         if src == "worker" or mkind in ("report", "brief", "heartbeat"):
                             wkey = ref or frm
@@ -982,7 +1240,7 @@ def collect_snapshot(
                             level = "error" if "error" in summary.lower() or "fail" in summary.lower() else "info"
                             traces.append(
                                 {
-                                    "id": str(tid),
+                                    "id": tid_s,
                                     "at": _format_iso_local(ts_val),
                                     "ts": int(ts_val),
                                     "kind": "timer" if src == "timer" else "worker",
@@ -992,6 +1250,76 @@ def collect_snapshot(
                                     "summary": summary,
                                 }
                             )
+
+                    # Direct SQL check for any queued/in-flight triggers outside LIMIT 200
+                    if "status" in cols:
+                        st_placeholders = ",".join("?" for _ in ACTIVE_TRIGGER_STATUS_SQL_VALUES)
+                        for tid, at_sec, sql_st, src, trig_thr, data_s in conn.execute(
+                            f"SELECT id, at, status, source, {trig_thread_col}, data FROM triggers "
+                            f"WHERE status IN ({st_placeholders}) AND at >= ? "
+                            f"ORDER BY {order_col} DESC LIMIT 100",
+                            [*ACTIVE_TRIGGER_STATUS_SQL_VALUES, int(now - ROUTER_BUSY_MAX_AGE_SEC)],
+                        ):
+                            d = _safe_json_loads(data_s, {})
+                            if not isinstance(d, dict):
+                                continue
+                            tid_s = str(tid or "").strip()
+                            ts_val = _parse_iso_ts(d.get("at")) or float(at_sec or 0)
+                            _collect_queued_candidate(tid_s, at_sec, sql_st, src, trig_thr, d, ts_val)
+
+                    # Direct lookup for triggers referenced by active kv['router_active_turn']
+                    # (chunked <= 400 to stay safely below SQLite's parameter limit)
+                    if active_turn_valid and active_turn_tids:
+                        chunk_size = 400
+                        for start in range(0, len(active_turn_tids), chunk_size):
+                            chunk = active_turn_tids[start : start + chunk_size]
+                            placeholders = ",".join("?" for _ in chunk)
+                            for tid, at_sec, sql_st, src, trig_thr, data_s in conn.execute(
+                                f"SELECT id, at, {status_col}, source, {trig_thread_col}, data FROM triggers "
+                                f"WHERE id IN ({placeholders})",
+                                chunk,
+                            ):
+                                d = _safe_json_loads(data_s, {})
+                                if not isinstance(d, dict):
+                                    continue
+                                tid_s = str(tid or "").strip()
+                                trig_st = str(sql_st or d.get("status") or d.get("state") or "").strip().lower()
+                                if trig_st in CLOSED_ACTIVE_TURN_TRIGGER_STATUSES:
+                                    continue
+                                action_v = str(d.get("action") or "").strip().lower()
+                                if action_v in ("candidate", "ignore", "ignored"):
+                                    continue
+                                meta_v = d.get("meta") if isinstance(d.get("meta"), dict) else {}
+                                mkind_v = str(meta_v.get("kind") or "").strip().lower()
+                                src_low = str(src or "").strip().lower()
+                                ref_s = str(d.get("ref") or "").strip()
+                                re_d = d.get("re") if isinstance(d.get("re"), dict) else {}
+                                trig_entry = str(d.get("entry") or re_d.get("entry") or "").strip()
+                                if src_low == "system" and (
+                                    mkind_v == "brief"
+                                    or ref_s.startswith("routine:")
+                                    or (not str(d.get("topic") or "").strip() and not trig_entry)
+                                ):
+                                    continue
+                                ts_val = _parse_iso_ts(d.get("at")) or float(at_sec or 0) or (active_turn_asked_ts or 0.0)
+                                if ts_val > 0 and (now - ts_val) > ROUTER_BUSY_MAX_AGE_SEC:
+                                    continue
+                                if tid_s in seen_busy_tids:
+                                    continue
+                                seen_busy_tids.add(tid_s)
+                                router_busy_candidates.append(
+                                    {
+                                        "id": tid_s,
+                                        "source": str(src or "").strip(),
+                                        "thread": str(trig_thr or d.get("thread") or "").strip(),
+                                        "topic": str(d.get("topic") or "").strip(),
+                                        "entry": trig_entry,
+                                        "ref": ref_s,
+                                        "at_ts": ts_val if ts_val > 0 else now,
+                                        "deliver_after_n": active_turn_deliver_after.get(tid_s),
+                                        "kind": "active_turn",
+                                    }
+                                )
 
             # 4) Read workers
             if "workers" in tables:
@@ -1013,7 +1341,12 @@ def collect_snapshot(
                         kind = str(d.get("kind") or "unknown").strip()
                         topic = str(d.get("topic") or "").strip()
                         label = redact_text(d.get("label") or label_col_val or name, max_len=110)
-                        machine = str(d.get("machine") or "hub").strip()
+                        machine = str(d.get("machine") or "hub").strip() or "hub"
+                        machine_label = (
+                            machine_aliases.get(machine, "")
+                            if machine.lower() != "hub"
+                            else ""
+                        )
                         pane_id = str(d.get("pane_id") or "").strip()
 
                         created_ts = _parse_iso_ts(d.get("created_at")) or float(created_at_col or 0)
@@ -1084,6 +1417,7 @@ def collect_snapshot(
                                 "topic": topic,
                                 "label": label,
                                 "machine": machine,
+                                "machine_label": machine_label,
                                 "model": model_hint,
                                 "elapsed_sec": elapsed_sec,
                                 "heartbeat_age_sec": heartbeat_age_sec,
@@ -1148,11 +1482,12 @@ def collect_snapshot(
                             else ""
                         )
                         countdown_sec = max(0, int(next_ts - now)) if next_ts is not None else 0
+                        spec_str = str(d.get("spec") or "").strip()
                         timer_obj = {
                             "id": timer_id,
                             "next_run": next_run_iso,
                             "next_time_hm": next_time_hm,
-                            "spec": str(d.get("spec") or "").strip(),
+                            "spec": spec_str,
                             "text": redact_text(d.get("text") or "", max_len=120),
                             "topic": topic,
                             "countdown_sec": countdown_sec,
@@ -1161,6 +1496,8 @@ def collect_snapshot(
                         active_timers.append(timer_obj)
                         if topic:
                             timers_by_topic.setdefault(topic, []).append(timer_obj)
+                            if next_ts is not None and (bool(d.get("once")) or _is_one_shot_timer_spec(spec_str)):
+                                waiting_timer_topics.add(topic)
 
             # 6) Read entries for pending approval cards, recent topics, and event traces
             if "entries" in tables:
@@ -1178,10 +1515,15 @@ def collect_snapshot(
                     ):
                         tname = str(topic_val or "").strip()
                         if tname:
-                            recent_topics_meta[tname] = {
-                                "entry_count": int(cnt or 0),
-                                "last_at": float(max_at or 0),
-                            }
+                            prev = recent_topics_meta.get(tname)
+                            if prev is None:
+                                recent_topics_meta[tname] = {
+                                    "entry_count": int(cnt or 0),
+                                    "last_at": float(max_at or 0),
+                                }
+                            else:
+                                prev["entry_count"] += int(cnt or 0)
+                                prev["last_at"] = max(prev["last_at"], float(max_at or 0))
 
                     if "thread" in cols:
                         has_thread_col = True
@@ -1189,7 +1531,7 @@ def collect_snapshot(
                             for topic_val, max_at in conn.execute(
                                 "SELECT topic, MAX(at) FROM entries "
                                 "WHERE thread = 'chat:main' AND at >= ? "
-                                "AND topic IS NOT NULL AND TRIM(topic) != '' "
+                                "AND topic IS NOT NULL AND topic != '' "
                                 "GROUP BY topic",
                                 (unarchived_cutoff,),
                             ):
@@ -1205,6 +1547,87 @@ def collect_snapshot(
                                     if ts_val > meta["last_at"]:
                                         meta["last_at"] = ts_val
 
+                    # Resolve explicitly pinned topics even if older than the lookback window
+                    if "topic" in cols and pinned_topic_keys:
+                        count_where = (
+                            "WHERE thread = 'chat:main' AND topic IS NOT NULL AND topic != ''"
+                            if has_thread_col
+                            else "WHERE topic IS NOT NULL AND topic != ''"
+                        )
+                        for topic_val, tot_cnt, max_at in conn.execute(
+                            f"SELECT topic, COUNT(*), MAX(at) FROM entries {count_where} GROUP BY topic"
+                        ):
+                            tname = str(topic_val or "").strip()
+                            if not tname:
+                                continue
+                            if _is_topic_pinned(tname, pinned_topic_keys):
+                                pinned_matched_topics.add(tname)
+                                ts_val = float(max_at or 0.0)
+                                meta = recent_topics_meta.setdefault(
+                                    tname, {"entry_count": int(tot_cnt or 0), "last_at": ts_val}
+                                )
+                                if ts_val > meta["last_at"]:
+                                    meta["last_at"] = ts_val
+
+                    # Unread topic detection matching Collie native `last_read_entry_id` cursor:
+                    # a topic is unread iff its newest non-event chat:main entry is `role == 'collie'`
+                    # with sequence number strictly greater than `last_read_n`.
+                    if last_read_n > 0:
+                        unread_rows: List[Tuple[str, int, float, str, str]] = []
+                        thr_filter = "AND thread = 'chat:main' " if has_thread_col else ""
+                        if "n" in cols:
+                            for eid, en, eat, topic_val, data_s in conn.execute(
+                                f"SELECT id, n, at, {topic_col}, data FROM entries "
+                                f"WHERE n > ? {thr_filter}"
+                                f"ORDER BY n DESC LIMIT 2000",
+                                (last_read_n,),
+                            ):
+                                unread_rows.append(
+                                    (str(eid or ""), int(en or 0), float(eat or 0.0), str(topic_val or ""), str(data_s or ""))
+                                )
+                        else:
+                            cand_rows: List[Tuple[int, float, str, str, str]] = []
+                            where_clause = "WHERE thread = 'chat:main'" if has_thread_col else ""
+                            for eid, eat, topic_val, data_s in conn.execute(
+                                f"SELECT id, at, {topic_col}, data FROM entries {where_clause} ORDER BY at DESC LIMIT 2000"
+                            ):
+                                en_num = _entry_id_num(eid)
+                                if en_num > last_read_n:
+                                    cand_rows.append(
+                                        (en_num, float(eat or 0.0), str(eid or ""), str(topic_val or ""), str(data_s or ""))
+                                    )
+                            cand_rows.sort(key=lambda x: (-x[0], -x[1]))
+                            unread_rows = [(eid, en_num, eat, tv, ds) for en_num, eat, eid, tv, ds in cand_rows]
+
+                        unread_decided: Set[str] = set()
+                        for eid_s, _en_num, eat_val, topic_val, data_s in unread_rows:
+                            d = _safe_json_loads(data_s, {})
+                            if not isinstance(d, dict):
+                                continue
+                            etopic = str(topic_val or d.get("topic") or "").strip()
+                            if not etopic:
+                                continue
+                            if etopic not in latest_entry_id_by_topic and eid_s:
+                                latest_entry_id_by_topic[etopic] = eid_s
+                            ets_val = _parse_iso_ts(d.get("at")) or eat_val
+                            meta = recent_topics_meta.setdefault(etopic, {"entry_count": 0, "last_at": ets_val})
+                            if ets_val > meta["last_at"]:
+                                meta["last_at"] = ets_val
+                            if etopic in unread_decided:
+                                continue
+                            if d.get("in_place"):
+                                continue
+                            role = str(d.get("role") or "").strip().lower()
+                            if role == "user":
+                                unread_decided.add(etopic)
+                                continue
+                            if role == "collie":
+                                tone = str(d.get("tone") or d.get("kind") or "").strip().lower()
+                                if tone in ("peer-note", "quota-switch"):
+                                    continue
+                                unread_decided.add(etopic)
+                                unread_topics.add(etopic)
+
                     # 6b) Scan option entries & kv.pending_ids (including check:true ack cards) for open待拍板 items
                     card_cutoff = int(now - 30 * 86400)
                     card_rows: List[Tuple[Any, Any, Any, Any]] = list(
@@ -1218,7 +1641,7 @@ def collect_snapshot(
                     seen_card_eids: Set[str] = {str(r[0]) for r in card_rows}
                     extra_pending = sorted(pid for pid in pending_ids if pid not in seen_card_eids and pid not in dismissed)
                     if extra_pending:
-                        chunk_size = 500
+                        chunk_size = 400
                         for start in range(0, len(extra_pending), chunk_size):
                             chunk = extra_pending[start : start + chunk_size]
                             placeholders = ",".join("?" for _ in chunk)
@@ -1355,79 +1778,288 @@ def collect_snapshot(
                                 }
                             )
 
-                    # 6d) Guarantee full latest_entry_id & recent_events coverage for ALL 24h active topics
-                    # (never truncated by the LIMIT 320 global feed scan above)
-                    if "topic" in cols:
-                        active_24h_topics: Set[str] = set(recent_main_topics)
-                        for eid, topic_val in conn.execute(
-                            f"SELECT e.id, e.topic FROM entries e "
-                            f"INNER JOIN ("
-                            f"  SELECT topic, MAX({order_col}) AS max_ord FROM entries "
-                            f"  WHERE at >= ? AND topic IS NOT NULL AND TRIM(topic) != '' "
-                            f"  GROUP BY topic"
-                            f") latest ON e.topic = latest.topic AND e.{order_col} = latest.max_ord "
-                            f"WHERE e.at >= ? "
-                            f"ORDER BY e.{order_col} DESC",
-                            (unarchived_cutoff, unarchived_cutoff),
-                        ):
-                            tname = str(topic_val or "").strip()
-                            if tname:
-                                active_24h_topics.add(tname)
-                                if tname not in latest_entry_id_by_topic:
-                                    latest_entry_id_by_topic[tname] = str(eid)
+            # 6d) Resolve in-flight / queued Router-busy triggers to topics (strict per-trigger reply match + anti-stale)
+            entry_cols: Set[str] = set()
+            if "entries" in tables:
+                entry_cols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
 
-                        missing_24h_ev_topics = sorted(
-                            t for t in active_24h_topics if t not in recent_events_by_topic
+            if router_busy_candidates:
+                entry_topic_cache: Dict[str, str] = {}
+                thread_topic_cache: Dict[str, str] = {}
+
+                def _lookup_entry_topic(eid_key: str, _depth: int = 0) -> str:
+                    if not eid_key or _depth > 3 or "entries" not in tables or "id" not in entry_cols:
+                        return ""
+                    if eid_key in entry_topic_cache:
+                        return entry_topic_cache[eid_key]
+                    et_col = "topic" if "topic" in entry_cols else "''"
+                    ed_col = "data" if "data" in entry_cols else "''"
+                    row_e = conn.execute(
+                        f"SELECT {et_col}, {ed_col} FROM entries WHERE id = ? LIMIT 1",
+                        (eid_key,),
+                    ).fetchone()
+                    resolved_t = ""
+                    parent_eid = ""
+                    if row_e:
+                        resolved_t = str(row_e[0] or "").strip()
+                        if not resolved_t and row_e[1]:
+                            ed = _safe_json_loads(row_e[1], {})
+                            if isinstance(ed, dict):
+                                resolved_t = str(ed.get("topic") or "").strip()
+                                if not resolved_t:
+                                    re_sub = ed.get("re")
+                                    if isinstance(re_sub, dict):
+                                        parent_eid = str(re_sub.get("entry") or "").strip()
+                    if not resolved_t and parent_eid and parent_eid != eid_key:
+                        entry_topic_cache[eid_key] = ""
+                        resolved_t = _lookup_entry_topic(parent_eid, _depth + 1)
+                    entry_topic_cache[eid_key] = resolved_t
+                    return resolved_t
+
+                def _lookup_thread_latest_topic(thr_key: str) -> str:
+                    if (
+                        not thr_key
+                        or thr_key == "chat:main"
+                        or "entries" not in tables
+                        or "topic" not in entry_cols
+                        or "thread" not in entry_cols
+                    ):
+                        return ""
+                    if thr_key in thread_topic_cache:
+                        return thread_topic_cache[thr_key]
+                    ord_c = "n" if "n" in entry_cols else "at"
+                    row_t = conn.execute(
+                        f"SELECT topic FROM entries "
+                        f"WHERE thread = ? AND topic IS NOT NULL AND topic != '' "
+                        f"ORDER BY {ord_c} DESC LIMIT 1",
+                        (thr_key,),
+                    ).fetchone()
+                    resolved_t = str(row_t[0] or "").strip() if row_t else ""
+                    thread_topic_cache[thr_key] = resolved_t
+                    return resolved_t
+
+                # Pre-fetch Collie replies strictly after the minimum deliver_after / target-entry watermark
+                da_watermarks: List[int] = []
+                for c in router_busy_candidates:
+                    if c.get("kind") != "active_turn":
+                        continue
+                    c_da = c.get("deliver_after_n")
+                    if isinstance(c_da, int) and c_da > 0:
+                        da_watermarks.append(c_da)
+                    else:
+                        c_eid = str(c.get("entry") or "").strip() or (
+                            str(c.get("ref") or "").strip()
+                            if _ENTRY_REF_RE.fullmatch(str(c.get("ref") or "").strip())
+                            else ""
                         )
-                        if missing_24h_ev_topics:
-                            chunk_size = 500
-                            for start in range(0, len(missing_24h_ev_topics), chunk_size):
-                                chunk = missing_24h_ev_topics[start : start + chunk_size]
-                                placeholders = ",".join("?" for _ in chunk)
-                                for eid, at_sec, topic_val, data_s in conn.execute(
-                                    f"SELECT id, at, topic, data FROM entries "
-                                    f"WHERE at >= ? AND TRIM(topic) IN ({placeholders}) "
-                                    f"ORDER BY {order_col} DESC",
-                                    [unarchived_cutoff, *chunk],
-                                ):
-                                    tname = str(topic_val or "").strip()
-                                    if not tname:
-                                        continue
-                                    ev_list = recent_events_by_topic.setdefault(tname, [])
-                                    if len(ev_list) >= 3:
-                                        continue
-                                    d = _safe_json_loads(data_s, {})
-                                    if not isinstance(d, dict):
-                                        continue
-                                    role = str(d.get("role") or "").strip().lower()
-                                    if role not in ("event", "collie", "user"):
-                                        continue
-                                    ets = _parse_iso_ts(d.get("at")) or float(at_sec or now)
-                                    eid_s = str(eid)
-                                    if tname not in latest_entry_id_by_topic:
-                                        latest_entry_id_by_topic[tname] = eid_s
-                                    raw_entry_txt = str(d.get("text") or "")
-                                    if raw_entry_txt and _ENTRY_DEP_CUE_RE.search(raw_entry_txt):
-                                        dep_bucket_lines = entry_dep_lines_by_topic.setdefault(tname, [])
-                                        if len(dep_bucket_lines) < 24:
-                                            for raw_ln in raw_entry_txt.splitlines():
-                                                if len(dep_bucket_lines) >= 24:
-                                                    break
-                                                if _ENTRY_DEP_CUE_RE.search(raw_ln):
-                                                    cleaned_ln = redact_text(raw_ln, max_len=140)
-                                                    if cleaned_ln and cleaned_ln not in dep_bucket_lines:
-                                                        dep_bucket_lines.append(cleaned_ln)
-                                    summary = _first_meaningful_line(raw_entry_txt, max_len=120)
-                                    if summary:
-                                        ev_list.append(
-                                            {
-                                                "entry_id": eid_s,
-                                                "role": role,
-                                                "at": _format_iso_local(ets),
-                                                "age_sec": max(0, int(now - ets)),
-                                                "summary": redact_text(summary, max_len=110),
-                                            }
-                                        )
+                        c_en = _entry_id_num(c_eid)
+                        if c_en > 0:
+                            da_watermarks.append(c_en)
+
+                # Tuple: (r_n, r_topic, re_eid, re_worker, re_who, r_trigger)
+                collie_replies_after: List[Tuple[int, str, str, str, str, str]] = []
+                if da_watermarks and "entries" in tables and {"n", "data"}.issubset(entry_cols):
+                    min_da = min(da_watermarks)
+                    et_col = "topic" if "topic" in entry_cols else "''"
+                    for r_n, r_topic, r_data in conn.execute(
+                        f"SELECT n, {et_col}, data FROM entries WHERE n > ? ORDER BY n ASC LIMIT 200",
+                        (min_da,),
+                    ):
+                        rd = _safe_json_loads(r_data, {})
+                        if not isinstance(rd, dict):
+                            continue
+                        if str(rd.get("role") or "").strip().lower() != "collie":
+                            continue
+                        if rd.get("in_place"):
+                            continue
+                        tone = str(rd.get("tone") or rd.get("kind") or "").strip().lower()
+                        if tone in ("peer-note", "quota-switch"):
+                            continue
+                        rt = str(r_topic or rd.get("topic") or "").strip()
+                        re_obj = rd.get("re")
+                        if isinstance(re_obj, dict):
+                            re_eid = str(re_obj.get("entry") or "").strip()
+                            re_worker = str(re_obj.get("worker") or "").strip()
+                            re_who = str(re_obj.get("who") or "").strip()
+                        else:
+                            re_eid, re_worker, re_who = "", "", ""
+                        r_trig = str(rd.get("trigger") or rd.get("trigger_id") or "").strip()
+                        collie_replies_after.append((int(r_n or 0), rt, re_eid, re_worker, re_who, r_trig))
+
+                for cand in router_busy_candidates:
+                    tname = str(cand.get("topic") or "").strip()
+                    cand_entry = str(cand.get("entry") or "").strip()
+                    cand_ref = str(cand.get("ref") or "").strip()
+                    cand_thread = str(cand.get("thread") or "").strip()
+                    if not tname and cand_entry:
+                        tname = _lookup_entry_topic(cand_entry)
+                    if not tname and cand_ref:
+                        tname = worker_to_topic.get(cand_ref, "") or timer_to_topic.get(cand_ref, "")
+                        if not tname and _ENTRY_REF_RE.fullmatch(cand_ref):
+                            tname = _lookup_entry_topic(cand_ref)
+                    if not tname and cand_thread and str(cand.get("source") or "").strip().lower() != "system":
+                        # Only fall back to thread's latest topic for dedicated non-main threads.
+                        # NEVER fall back to an arbitrary latest topic on `chat:main`, which would
+                        # hijack unrelated finished topics into `running` on untopicked triggers.
+                        if cand_thread != "chat:main":
+                            tname = _lookup_thread_latest_topic(cand_thread)
+                    if not tname:
+                        continue
+
+                    if cand.get("kind") == "active_turn":
+                        tid_s = str(cand.get("id") or "").strip()
+                        cand_source = str(cand.get("source") or "").strip().lower()
+                        target_eid = cand_entry or (cand_ref if _ENTRY_REF_RE.fullmatch(cand_ref) else "")
+                        raw_da = cand.get("deliver_after_n")
+                        da_n = int(raw_da) if isinstance(raw_da, int) and raw_da > 0 else _entry_id_num(target_eid)
+                        if da_n > 0 and collie_replies_after:
+                            already_replied = False
+                            for r_n, r_topic, re_eid, re_worker, re_who, r_trig in collie_replies_after:
+                                if r_n <= da_n:
+                                    continue
+                                if tid_s and r_trig and r_trig == tid_s:
+                                    already_replied = True
+                                    break
+                                if target_eid:
+                                    # Mid-turn follow-ups on the same topic MUST only clear when an explicit
+                                    # reply targets target_eid (or worker ref for worker triggers without re.entry).
+                                    if re_eid:
+                                        if re_eid == target_eid:
+                                            already_replied = True
+                                            break
+                                    elif cand_source == "worker" and cand_ref and re_worker == cand_ref:
+                                        already_replied = True
+                                        break
+                                else:
+                                    if cand_source == "worker" and cand_ref:
+                                        if re_worker == cand_ref or (
+                                            not re_eid and not re_worker and re_who != "定时" and r_topic == tname
+                                        ):
+                                            already_replied = True
+                                            break
+                                    elif not re_eid and r_topic == tname:
+                                        already_replied = True
+                                        break
+                            if already_replied:
+                                continue
+
+                    at_ts_val = float(cand.get("at_ts") or now)
+                    prev_rb = router_busy_by_topic.get(tname)
+                    if prev_rb is None or at_ts_val < float(prev_rb.get("at_ts") or now):
+                        router_busy_by_topic[tname] = {
+                            "trigger_id": str(cand.get("id") or ""),
+                            "kind": str(cand.get("kind") or "active_turn"),
+                            "source": str(cand.get("source") or ""),
+                            "entry_id": cand_entry,
+                            "at_ts": at_ts_val,
+                            "cue": ROUTER_BUSY_CUE,
+                        }
+                    if cand_entry and tname not in latest_entry_id_by_topic:
+                        latest_entry_id_by_topic[tname] = cand_entry
+
+            # 6e) Guarantee unstarved per-topic latest_entry_id & recent_events coverage for ALL tracked
+            # topics (active 24h, unread, pinned_topics, open pending cards, open tasks, active-dep pinned,
+            # timers, workers, router_busy) without any 24h cutoff or shared LIMIT starvation.
+            if "entries" in tables and {"id", "at", "data", "topic"}.issubset(entry_cols):
+                ord_col = "n" if "n" in entry_cols else "at"
+                tracked_topics: Set[str] = set(recent_topics_meta.keys())
+                tracked_topics.update(recent_main_topics)
+                tracked_topics.update(unread_topics)
+                tracked_topics.update(pinned_matched_topics)
+                tracked_topics.update(pending_cards_by_topic.keys())
+                tracked_topics.update(timers_by_topic.keys())
+                tracked_topics.update(router_busy_by_topic.keys())
+                for w in raw_workers:
+                    if w["topic"] and (w["state"] == "flying" or w["_created_ts"] >= cutoff_ts):
+                        tracked_topics.add(w["topic"])
+                for (t24_val,) in conn.execute(
+                    "SELECT DISTINCT topic FROM entries "
+                    "WHERE at >= ? AND topic IS NOT NULL AND topic != ''",
+                    (unarchived_cutoff,),
+                ):
+                    t24 = str(t24_val or "").strip()
+                    if t24:
+                        tracked_topics.add(t24)
+                for task in open_tasks:
+                    matched_t = _match_task_to_topic(task, tracked_topics, worker_to_topic, timer_to_topic)
+                    if matched_t:
+                        tracked_topics.add(matched_t)
+
+                missing_tracked_topics = sorted(
+                    t
+                    for t in tracked_topics
+                    if t and (t not in latest_entry_id_by_topic or t not in recent_events_by_topic)
+                )
+                if missing_tracked_topics:
+                    per_topic_limit = 16
+                    use_window_fn = sqlite3.sqlite_version_info >= (3, 25, 0)
+
+                    def _absorb_topic_entry_row(eid_v: Any, at_v: Any, topic_v: Any, data_v: Any) -> None:
+                        tname_s = str(topic_v or "").strip()
+                        if not tname_s:
+                            return
+                        eid_str = str(eid_v or "")
+                        if eid_str and tname_s not in latest_entry_id_by_topic:
+                            latest_entry_id_by_topic[tname_s] = eid_str
+                        ev_list = recent_events_by_topic.get(tname_s)
+                        if ev_list is not None and len(ev_list) >= 3:
+                            return
+                        d_obj = _safe_json_loads(data_v, {})
+                        if not isinstance(d_obj, dict):
+                            return
+                        role_s = str(d_obj.get("role") or "").strip().lower()
+                        if role_s not in ("event", "collie", "user"):
+                            return
+                        ets_val = _parse_iso_ts(d_obj.get("at")) or float(at_v or now)
+                        raw_entry_txt = str(d_obj.get("text") or "")
+                        if raw_entry_txt and _ENTRY_DEP_CUE_RE.search(raw_entry_txt):
+                            dep_bucket_lines = entry_dep_lines_by_topic.setdefault(tname_s, [])
+                            if len(dep_bucket_lines) < 24:
+                                for raw_ln in raw_entry_txt.splitlines():
+                                    if len(dep_bucket_lines) >= 24:
+                                        break
+                                    if _ENTRY_DEP_CUE_RE.search(raw_ln):
+                                        cleaned_ln = redact_text(raw_ln, max_len=140)
+                                        if cleaned_ln and cleaned_ln not in dep_bucket_lines:
+                                            dep_bucket_lines.append(cleaned_ln)
+                        summary_s = _first_meaningful_line(raw_entry_txt, max_len=120)
+                        if summary_s:
+                            target_evs = recent_events_by_topic.setdefault(tname_s, [])
+                            if len(target_evs) < 3:
+                                target_evs.append(
+                                    {
+                                        "entry_id": eid_str,
+                                        "role": role_s,
+                                        "at": _format_iso_local(ets_val),
+                                        "age_sec": max(0, int(now - ets_val)),
+                                        "summary": redact_text(summary_s, max_len=110),
+                                    }
+                                )
+
+                    if use_window_fn:
+                        chunk_size = 400
+                        for start in range(0, len(missing_tracked_topics), chunk_size):
+                            chunk = missing_tracked_topics[start : start + chunk_size]
+                            placeholders = ",".join("?" for _ in chunk)
+                            for eid, at_sec, topic_val, data_s in conn.execute(
+                                f"SELECT id, at, topic, data FROM ("
+                                f"  SELECT id, at, topic, data, "
+                                f"         ROW_NUMBER() OVER (PARTITION BY topic ORDER BY {ord_col} DESC, id DESC) AS rn "
+                                f"  FROM entries "
+                                f"  WHERE topic IS NOT NULL AND topic IN ({placeholders})"
+                                f") sub WHERE rn <= ? ORDER BY topic, rn ASC",
+                                [*chunk, per_topic_limit],
+                            ):
+                                _absorb_topic_entry_row(eid, at_sec, topic_val, data_s)
+                    else:
+                        for tname_q in missing_tracked_topics:
+                            for eid, at_sec, topic_val, data_s in conn.execute(
+                                f"SELECT id, at, topic, data FROM entries "
+                                f"WHERE topic IS NOT NULL AND topic = ? "
+                                f"ORDER BY {ord_col} DESC, id DESC LIMIT ?",
+                                (tname_q, per_topic_limit),
+                            ):
+                                _absorb_topic_entry_row(eid, at_sec, topic_val, data_s)
         except (sqlite3.Error, OSError):
             db_degraded = True
         finally:
@@ -1436,16 +2068,13 @@ def collect_snapshot(
             except Exception:
                 pass
 
-    # 7) Scan `router/memory/tasks/*.md` (strictly read-only)
-    try:
-        open_tasks, done_topics_mtime, done_tasks_brief = _scan_task_markdown_files(tasks_dir)
-    except OSError:
-        open_tasks, done_topics_mtime, done_tasks_brief = [], {}, {}
-
-    # Assemble universe of candidate topics
+    # 7) Assemble universe of candidate topics (tasks/*.md already scanned upfront)
     known_topics: Set[str] = set(recent_topics_meta.keys())
     known_topics.update(pending_cards_by_topic.keys())
     known_topics.update(timers_by_topic.keys())
+    known_topics.update(router_busy_by_topic.keys())
+    known_topics.update(unread_topics)
+    known_topics.update(pinned_matched_topics)
     for w in raw_workers:
         if w["topic"] and (w["state"] == "flying" or w["_created_ts"] >= cutoff_ts):
             known_topics.add(w["topic"])
@@ -1486,6 +2115,7 @@ def collect_snapshot(
     for tname in sorted(known_topics):
         t_cards = pending_cards_by_topic.get(tname, [])
         t_flying = flying_workers_by_topic.get(tname, [])
+        t_router_busy = router_busy_by_topic.get(tname)
         t_timers = sorted(
             timers_by_topic.get(tname, []),
             key=lambda x: (x.get("countdown_sec", 0), x.get("id", "")),
@@ -1508,7 +2138,14 @@ def collect_snapshot(
             last_at = max(last_at, latest_worker_ts_by_topic[tname])
         for w in t_flying:
             last_at = max(last_at, float(w["_created_ts"]))
+        if t_router_busy is not None:
+            last_at = max(last_at, float(t_router_busy.get("at_ts") or 0.0))
 
+        router_busy_sec = (
+            max(0, int(now - float(t_router_busy.get("at_ts") or now)))
+            if t_router_busy is not None
+            else 0
+        )
         topics_map[tname] = {
             "id": f"topic:{tname}",
             "title": tname,
@@ -1516,6 +2153,10 @@ def collect_snapshot(
             "state": "done",
             "bucket": "archived",
             "waiting_reason": "",
+            "router_busy": t_router_busy is not None,
+            "router_busy_cue": str(t_router_busy.get("cue") or ROUTER_BUSY_CUE) if t_router_busy is not None else "",
+            "router_busy_since_sec": router_busy_sec,
+            "router_busy_elapsed_sec": router_busy_sec,
             "depends_on": [],
             "depended_by": [],
             "blocks": [],
@@ -1527,7 +2168,10 @@ def collect_snapshot(
                     "name": w["name"],
                     "kind": w["kind"],
                     "status": w["status"],
+                    "state": w["state"],
                     "label": w["label"],
+                    "machine": w["machine"],
+                    "machine_label": w["machine_label"],
                     "elapsed_sec": w["elapsed_sec"],
                     "heartbeat_age_sec": w["heartbeat_age_sec"],
                     "phase_snippet": w["phase_snippet"],
@@ -1546,6 +2190,7 @@ def collect_snapshot(
             ],
             "task_progress": task_progress,
             "_flying_workers": t_flying,
+            "_router_busy": t_router_busy,
             "_task": task,
             "_last_at": last_at,
         }
@@ -1561,7 +2206,7 @@ def collect_snapshot(
             tobj["waiting_reason"] = ""
             continue
 
-        if tobj["_flying_workers"]:
+        if tobj["_flying_workers"] or tobj["_router_busy"]:
             tobj["state"] = "running"
             tobj["waiting_reason"] = ""
             continue
@@ -1612,33 +2257,88 @@ def collect_snapshot(
                 f"等待前置话题完成: {', '.join(unresolved)}", max_len=140
             )
 
-    # 10) Assign 3-Chamber Connected Hydraulic Tank bucket:
+    # 10) Assign 3-Chamber bucket using the 3-Rule Anti-Miss Retention Policy:
     #     pending (待拍板) | running (工作中) | done_unarchived (已完成·未归档) | archived (已归档)
+    #
+    #     Rule 1 — Active Dependency Pin:
+    #       Any done/waiting topic depended on by an active (`pending` or `running`) topic MUST stay
+    #       in `done_unarchived` regardless of age, `last_read_entry_id`, or `tasks/done/*.md`.
+    #     Rule 3 — Explicit Closure Instant Archive:
+    #       If a done/waiting topic has a matching `memory/tasks/done/*.md` (`mtime + 300s >= last_at`)
+    #       AND is NOT pinned by Rule 1 AND NOT explicitly pinned in `pinned_topics`, immediately
+    #       classify it as `archived`.
+    #     Rule 2 — 12-Hour Cooldown Window + Unread Highlight:
+    #       Never auto-archive solely because global `last_read_entry_id` advanced past the topic.
+    #       Keep in `done_unarchived` if pinned (`pinned_topics`), pinned by active dep (Rule 1),
+    #       unread (`unread == True`), has an active one-shot timer (`in`/`at`), has an active
+    #       non-parked open `tasks/*.md`, OR had `chat:main` activity within the last 12 hours
+    #       (`DONE_COOLDOWN_WINDOW_SEC`).
+    active_topic_names: Set[str] = {
+        tname
+        for tname, tobj in topics_map.items()
+        if tobj["state"] in ("requires_action", "running")
+    }
     for tname, tobj in topics_map.items():
+        is_pinned = _is_topic_pinned(tname, pinned_topic_keys)
+        is_unread = tname in unread_topics
+        tobj["pinned"] = is_pinned
+        tobj["unread"] = is_unread
+
         st = tobj["state"]
         if st == "requires_action":
+            tobj["pinned_by_active_dep"] = False
             tobj["bucket"] = "pending"
             continue
         if st == "running":
+            tobj["pinned_by_active_dep"] = False
             tobj["bucket"] = "running"
             continue
 
-        # Both `waiting` and `done` topics enter `done_unarchived` ONLY IF they actually
-        # appeared in Collie's native recent main-thread timeline window AND within the
-        # unarchived recency cutoff. Dormant/parked `tasks/*.md` files and silent timers
-        # without recent `chat:main` activity land in `archived` (preserving all metadata).
+        # Rule 1: Active dependency pin (upstream of any currently active pending/running topic)
+        is_pinned_by_active_dep = any(
+            dep in active_topic_names for dep in tobj.get("_blocks_names", [])
+        )
+        tobj["pinned_by_active_dep"] = is_pinned_by_active_dep
+
+        if is_pinned_by_active_dep or is_pinned:
+            tobj["bucket"] = "done_unarchived"
+            continue
+
+        # Rule 3: Explicit closure instant archive via `memory/tasks/done/*.md`
         last_at = float(tobj.get("_last_at") or 0.0)
         done_md_mtime = done_topics_mtime.get(_norm_topic(tname), 0.0)
-        explicitly_archived = done_md_mtime > 0.0 and (last_at <= done_md_mtime + 300.0)
+        explicitly_archived = done_md_mtime > 0.0 and (done_md_mtime + 300.0 >= last_at)
+        if explicitly_archived:
+            tobj["bucket"] = "archived"
+            continue
+
+        # Rule 2: 12-hour cooldown window + active retention signals
         if has_thread_col:
             in_recent_main_window = tname in recent_main_topics
             main_last_ts = float(recent_main_last_at.get(tname, 0.0))
         else:
             in_recent_main_window = tname in recent_topics_meta
             main_last_ts = float(recent_topics_meta.get(tname, {}).get("last_at", 0.0))
-        within_window = main_last_ts >= unarchived_cutoff
 
-        if (not explicitly_archived) and in_recent_main_window and within_window:
+        has_waiting_timer = tname in waiting_timer_topics
+        task_doc = tobj.get("_task")
+        has_active_task_progress = False
+        if task_doc is not None and in_recent_main_window:
+            has_open_cb = (int(task_doc.get("in_progress") or 0) + int(task_doc.get("todo") or 0)) > 0
+            next_raw = str(task_doc.get("next_text") or "")
+            is_parked = (
+                int(task_doc.get("in_progress") or 0) == 0
+                and bool(_PARKED_TASK_HINT_RE.search(next_raw))
+            )
+            if has_open_cb and not is_parked:
+                has_active_task_progress = True
+
+        within_12h_cooldown = (
+            main_last_ts > 0.0
+            and (now - main_last_ts) <= DONE_COOLDOWN_WINDOW_SEC
+        )
+
+        if is_unread or has_waiting_timer or has_active_task_progress or within_12h_cooldown:
             tobj["bucket"] = "done_unarchived"
         else:
             tobj["bucket"] = "archived"
@@ -1685,7 +2385,7 @@ def collect_snapshot(
         "running": 0,
         "waiting": 0,
         "done": 0,
-        # v0.6.0 3-chamber connected tank + archive counts
+        # 3-chamber connected tank + archive counts
         "pending": 0,
         "done_unarchived": 0,
         "archived": 0,
@@ -1733,13 +2433,17 @@ def collect_snapshot(
         nb_workers = [
             {
                 "name": w["name"],
+                "kind": w["kind"],
                 "status": w["status"],
                 "state": w["state"],
+                "label": w["label"],
+                "machine": w["machine"],
+                "machine_label": w["machine_label"],
                 "elapsed_sec": w["elapsed_sec"],
                 "heartbeat_age_sec": w["heartbeat_age_sec"],
                 "phase_snippet": w["phase_snippet"],
             }
-            for w in recent_workers_by_topic.get(tname, [])[:4]
+            for w in recent_workers_by_topic.get(tname, [])[:5]
         ]
         nb_events = recent_events_by_topic.get(tname, [])[:3]
 
@@ -1764,6 +2468,13 @@ def collect_snapshot(
             "topic": tname,
             "bucket": bkt,
             "state": st,
+            "pinned": bool(tobj.get("pinned")),
+            "unread": bool(tobj.get("unread")),
+            "pinned_by_active_dep": bool(tobj.get("pinned_by_active_dep")),
+            "router_busy": bool(tobj["router_busy"]),
+            "router_busy_cue": str(tobj["router_busy_cue"]),
+            "router_busy_since_sec": int(tobj["router_busy_since_sec"]),
+            "router_busy_elapsed_sec": int(tobj["router_busy_elapsed_sec"]),
             "last_at_ts": int(last_at_val) if last_at_val > 0 else 0,
             "latest_entry_id": latest_eid,
             "waiting_reason": tobj["waiting_reason"],
@@ -1801,6 +2512,7 @@ def collect_snapshot(
                 "topic": w["topic"],
                 "label": w["label"],
                 "machine": w["machine"],
+                "machine_label": w["machine_label"],
                 "model": w["model"],
                 "elapsed_sec": w["elapsed_sec"],
                 "heartbeat_age_sec": w["heartbeat_age_sec"],
@@ -1821,7 +2533,7 @@ def collect_snapshot(
         if len(traces_dedup) >= max_traces:
             break
 
-    # Build v0.8.1 real-time runtime pulse telemetry
+    # Build v0.9.6 real-time runtime pulse telemetry (running_tasks_count aligns live workers + active Router turns)
     local_tz = _dt.datetime.now().astimezone().tzinfo or _dt.timezone.utc
     local_day_start_ts = (
         _dt.datetime.fromtimestamp(now, tz=local_tz)
@@ -1831,7 +2543,21 @@ def collect_snapshot(
 
     flying_all = [w for w in raw_workers if w["state"] == "flying"]
     running_workers_count = len(flying_all)
-    longest_running_sec = max((int(w["elapsed_sec"]) for w in flying_all), default=0)
+    router_busy_topics = [
+        t
+        for t in topics_out
+        if t.get("bucket") == "running" and t.get("router_busy")
+    ]
+    router_busy_count = len(router_busy_topics)
+    router_busy_elapsed = [
+        int(t.get("router_busy_elapsed_sec") or t.get("router_busy_since_sec") or 0)
+        for t in router_busy_topics
+    ]
+    running_tasks_count = int(counts.get("running", running_workers_count))
+    longest_running_sec = max(
+        [int(w["elapsed_sec"]) for w in flying_all] + router_busy_elapsed,
+        default=0,
+    )
 
     blocked_count = 0
     for w in raw_workers:
@@ -1871,6 +2597,8 @@ def collect_snapshot(
 
     pulse: Dict[str, Any] = {
         "running_workers_count": running_workers_count,
+        "running_tasks_count": running_tasks_count,
+        "router_busy_count": router_busy_count,
         "longest_running_sec": longest_running_sec,
         "blocked_count": blocked_count,
         "next_timer": next_timer_out,
@@ -1899,6 +2627,8 @@ def snapshot_fingerprint(snapshot: Dict[str, Any]) -> str:
         "counts": snapshot.get("counts"),
         "pulse": {
             "running_workers_count": pulse.get("running_workers_count", 0),
+            "running_tasks_count": pulse.get("running_tasks_count", 0),
+            "router_busy_count": pulse.get("router_busy_count", 0),
             "blocked_count": pulse.get("blocked_count", 0),
             "completed_today_count": pulse.get("completed_today_count", 0),
             "next_timer_id": next_tm.get("id", "") if next_tm else "",
@@ -1910,6 +2640,11 @@ def snapshot_fingerprint(snapshot: Dict[str, Any]) -> str:
                 "topic": t.get("topic"),
                 "bucket": t.get("bucket"),
                 "state": t.get("state"),
+                "pinned": bool(t.get("pinned")),
+                "unread": bool(t.get("unread")),
+                "pinned_by_active_dep": bool(t.get("pinned_by_active_dep")),
+                "router_busy": bool(t.get("router_busy")),
+                "router_busy_cue": t.get("router_busy_cue") or "",
                 "waiting_reason": t.get("waiting_reason"),
                 "depends_on": [
                     (d.get("topic"), d.get("bucket"), d.get("reason"))
@@ -1941,6 +2676,10 @@ def snapshot_fingerprint(snapshot: Dict[str, Any]) -> str:
                     (t.get("notebook") or {}).get("next", ""),
                     (t.get("notebook") or {}).get("latest_entry_id", ""),
                     len((t.get("notebook") or {}).get("checklist") or []),
+                    [
+                        (w.get("name"), w.get("status"), w.get("state"))
+                        for w in ((t.get("notebook") or {}).get("recent_workers") or [])
+                    ],
                 ),
             }
             for t in (snapshot.get("topics") or [])

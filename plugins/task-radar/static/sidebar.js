@@ -1,9 +1,9 @@
 /**
- * task-radar v0.9.5 · Scheme B Editorial Ink-Line Meadow (极简墨线牧场小丘)
+ * task-radar v0.9.6 · Scheme B Editorial Ink-Line Meadow (极简墨线牧场小丘)
  * + 3-Zone Monoline Weather Sky (Sun / Rain / Overcast) & Calm Grazing Sheep
  * + Real-Time Border Collie Herding Sheep & Dashed Parabolic Fence Leap
- * + 3-Layer Lightweight Cross-State Dependency Linkage (Pinned Done Badge + Topic Book Jump + Fence Gate Badge)
- * + Warm Paper Real-Time Runtime Pulse Strip + Topic Book Cards (Option B)
+ * + 3-Rule Anti-Miss Retention & Cross-State Dependency Linkage (Pinned Done Badge + Dep Chip Jump + Fence Gate Badge)
+ * + Warm Paper Real-Time Runtime Pulse Strip (`pulse.running_tasks_count`) + Subagent/Swarm Status Drawer
  *
  * Pure deterministic local renderer (zero CDN, zero LLM tokens, zero XSS sinks):
  * - Upper Zone: Warm Paper surface (#F6F3EC light / Warm Obsidian dark) with a continuous
@@ -13,9 +13,13 @@
  *   that patrols calmly when idle and sprints, crouches, and herds leaping sheep across the
  *   wooden fence along a dashed parabolic arc on real snapshot topic state transitions.
  * - Middle Bar: Warm paper 3-cell read-only Real-Time Runtime Pulse Strip (#F3EFE9):
- *   active running tasks + longest elapsed | next timer or blocked alert | completed today.
- * - Lower Zone: Option B warm-white ceramic Topic Book cards (`#FFFDFB`) with clean 2-column
- *   structured rows (`拍板 / 目标 / 进展 / 清单 / 运行 / 定时 / 依赖 / 动态`) and `打开对话 ›`.
+ *   active running tasks (`pulse.running_tasks_count`) + longest elapsed | next timer or blocked alert | completed today.
+ * - Lower Zone: Warm-white ceramic topic rows (`#FFFDFB`) with bucket semantic accents (`pending` ochre,
+ *   `running` cobalt, `done` moss) where clicking the main row button immediately opens the right-side
+ *   Collie native topic drawer, paired with a right-aligned 24x24 SVG `[⌄]` chevron `<button>` toggling
+ *   the compact Subagent/Swarm live status drawer (Collie Router + up to 5 deduplicated workers +
+ *   optional timer/dependency chips, zero text-summary walls), hover/focus-revealed `×` local archive
+ *   button for eligible done topics, and a clean reverse-chronological archive drawer at bottom.
  */
 (() => {
   "use strict";
@@ -25,7 +29,7 @@
   const LOCAL_ARCHIVE_STORAGE_KEY = "taskRadar.archivedTopics.v1";
   const LOCAL_ARCHIVE_TTL_MS = 30 * 86400 * 1000;
   const VALID_THEMES = new Set(["warm-light", "cool-dark", "cool-light", "warm-dark"]);
-  const PLUGIN_VERSION = "0.9.5";
+  const PLUGIN_VERSION = "0.9.6";
   const VERSION = PLUGIN_VERSION;
 
   const Physics = window.TaskRadarPhysics || null;
@@ -262,7 +266,6 @@
     eventSource: null,
     pollTimer: null,
     archiveExpanded: false,
-    expandedArchivedTopic: null,
     activeBucketFilter: null, // null ("全部") | "pending" | "running" | "done"
     depDoneFilter: false, // Layer 3: true when filtering done topics depended on by active tasks
     hoveredDepNode: false, // hover state on Layer 3 capillary micro-connector
@@ -274,11 +277,11 @@
     },
     focusPulseTimer: null,
     hoveredTopic: null,
-    pinnedTopic: null, // expanded active topic book ID
+    pinnedTopic: null, // expanded active topic Subagent/Swarm drawer ID
     pinnedTopicTitle: null, // stable title fallback across live refreshes
+    lastLocatedTopicId: null, // last successfully located topic in right-side drawer
     autoExpandFirstPending: false,
     hoveredChamber: null, // "pending" | "running" | "done" | null
-    recentFlowMeta: null, // { from, to, title }
     prevBucketMap: null,
     hasBaseline: false,
     liveCounts: {
@@ -302,6 +305,9 @@
     toastTimer: null,
     reducedMotion: false,
     localArchiveFallback: {},
+    hasInjectParent: false,
+    locateSeq: 0,
+    pendingLocateRequests: new Map(),
     // Scheme B Meadow & Border Collie Herding Physics Engine State
     vessels: {
       scaleMax: 10,
@@ -463,6 +469,7 @@
 
   function hasActiveDependents(topicObj) {
     if (!topicObj || typeof topicObj !== "object") return false;
+    if (topicObj.pinned_by_active_dep) return true;
     const dep = topicObj.depended_by_active;
     if (Array.isArray(dep)) return dep.length > 0;
     return Boolean(dep);
@@ -520,11 +527,6 @@
     }
     delete store[key];
     writeLocalArchivedMap(store);
-
-    const tid = topicObj && String(topicObj.id || topicObj.topic || topicObj.title || "");
-    if (state.expandedArchivedTopic && state.expandedArchivedTopic === tid) {
-      state.expandedArchivedTopic = null;
-    }
 
     applyEffectiveState({ suppressFlow: true });
     if (!state.reducedMotion) {
@@ -615,7 +617,7 @@
           const hasNewerEntry =
             !olderThanArchiveWithoutPrevTs && isNewerEntryId(curEntryId, recEntryId);
 
-          if (hasNewerTs || hasNewerEntry) {
+          if (hasNewerTs || hasNewerEntry || rawTopic.pinned_by_active_dep) {
             delete store[key];
             storeDirty = true;
             autoRestored.push({
@@ -698,22 +700,24 @@
     return remH > 0 ? `${days}d${remH}h` : `${days}d`;
   }
 
+  function formatWorkerDuration(sec) {
+    const n = Math.max(0, Math.floor(Number(sec) || 0));
+    if (n <= 0) return "";
+    if (n < 60) return `${n}s`;
+    const mins = Math.floor(n / 60);
+    const remS = n % 60;
+    if (mins < 10) {
+      return remS > 0 ? `${mins}m${String(remS).padStart(2, "0")}s` : `${mins}m`;
+    }
+    return formatCompactDuration(n);
+  }
+
   function formatRelativeAge(tsSec) {
     const t = Number(tsSec) || 0;
     if (t <= 0) return "";
     const diff = Math.max(0, Math.floor(Date.now() / 1000 - t));
     if (diff < 60) return "刚刚";
     return `${formatCompactDuration(diff)} 前`;
-  }
-
-  function formatUpdatedFooter(tsSec) {
-    const t = Number(tsSec) || 0;
-    if (t <= 0) return "实时同步";
-    const diff = Math.max(0, Math.floor(Date.now() / 1000 - t));
-    if (diff < 60) return "刚刚更新";
-    if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前更新`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前更新`;
-    return `${Math.floor(diff / 86400)} 天前更新`;
   }
 
   function svgEl(tag, attrs) {
@@ -847,12 +851,6 @@
     const route = Physics.resolveFlowRoute(fromRaw, toRaw);
     if (!route) return null;
     const options = opts || {};
-
-    state.recentFlowMeta = {
-      from: route.from,
-      to: route.to,
-      title: cleanText(title) || "",
-    };
 
     if (state.reducedMotion) {
       if (options.showToast !== false) {
@@ -2465,10 +2463,22 @@
     const topics = snap && Array.isArray(snap.topics) ? snap.topics : [];
     const seenW = new Set();
     let runCnt = 0;
+    let runningTasksCnt = 0;
+    let routerBusyCnt = 0;
     let maxElapsed = 0;
     const timers = [];
     for (const t of topics) {
       if (!t) continue;
+      if (t.bucket === "running") {
+        runningTasksCnt += 1;
+        if (t.router_busy) {
+          routerBusyCnt += 1;
+          maxElapsed = Math.max(
+            maxElapsed,
+            Math.max(0, Math.round(Number(t.router_busy_elapsed_sec || t.router_busy_since_sec) || 0))
+          );
+        }
+      }
       for (const w of Array.isArray(t.workers) ? t.workers : []) {
         const wKey = String(w.name || "");
         if (wKey && seenW.has(wKey)) continue;
@@ -2495,6 +2505,8 @@
     timers.sort((a, b) => a.countdown_sec - b.countdown_sec);
     return {
       running_workers_count: runCnt,
+      running_tasks_count: runningTasksCnt || runCnt,
+      router_busy_count: routerBusyCnt,
       longest_running_sec: maxElapsed,
       blocked_count: 0,
       next_timer: timers[0] || null,
@@ -2504,13 +2516,24 @@
 
   function renderPulseStrip(pulseData) {
     const p = pulseData && typeof pulseData === "object" ? pulseData : {};
-    const runCnt = Math.max(0, Math.round(Number(p.running_workers_count) || 0));
+    const workerCnt = Math.max(0, Math.round(Number(p.running_workers_count) || 0));
+    const routerBusyCnt = Math.max(0, Math.round(Number(p.router_busy_count) || 0));
+    const runCnt = Math.max(
+      0,
+      Math.round(
+        Number(
+          p.running_tasks_count !== undefined && p.running_tasks_count !== null
+            ? p.running_tasks_count
+            : p.running_workers_count
+        ) || 0
+      )
+    );
     const longestSec = Math.max(0, Math.round(Number(p.longest_running_sec) || 0));
     const blockedCnt = Math.max(0, Math.round(Number(p.blocked_count) || 0));
     const doneToday = Math.max(0, Math.round(Number(p.completed_today_count) || 0));
     const nextTimer = p.next_timer && typeof p.next_timer === "object" ? p.next_timer : null;
 
-    // Cell 1: Active running tasks + longest elapsed
+    // Cell 1: Active running tasks (aligned with 工作中 count) + longest elapsed
     if (dom.pulseRunning && dom.pulseRunningText) {
       dom.pulseRunning.setAttribute("data-busy", runCnt > 0 ? "true" : "false");
       if (runCnt > 0) {
@@ -2518,12 +2541,16 @@
         dom.pulseRunningText.textContent = durText
           ? `${runCnt}在跑·最长${durText}`
           : `${runCnt}在跑`;
+        const detail =
+          routerBusyCnt > 0
+            ? `（含 ${workerCnt} 后台 Worker + ${routerBusyCnt} Collie 处理中）`
+            : "";
         dom.pulseRunning.title = durText
-          ? `当前有 ${runCnt} 个后台任务正在运行，最长已持续 ${durText}`
-          : `当前有 ${runCnt} 个后台任务正在运行`;
+          ? `当前有 ${runCnt} 个运行中任务${detail}，最长已持续 ${durText}`
+          : `当前有 ${runCnt} 个运行中任务${detail}`;
       } else {
         dom.pulseRunningText.textContent = "0 在跑";
-        dom.pulseRunning.title = "当前有 0 个后台任务正在运行";
+        dom.pulseRunning.title = "当前有 0 个运行中任务";
       }
     }
 
@@ -2564,40 +2591,591 @@
     }
   }
 
-  /* ---------- Locate Topic in Parent Main Chat ("打开对话 ›") ---------- */
+  /* ---------- Locate Topic in Parent Collie Native Topic Drawer ---------- */
 
-  function locateTopicInParent(topicObj, isArchived, btnEl) {
+  function hasCssClass(el, cls) {
+    if (!el) return false;
+    if (el.classList && typeof el.classList.contains === "function") {
+      return el.classList.contains(cls);
+    }
+    return String(el.className || "").split(/\s+/).includes(cls);
+  }
+
+  function queryAllSafe(root, selector) {
+    if (!root || typeof root.querySelectorAll !== "function") return [];
+    try {
+      return Array.from(root.querySelectorAll(selector) || []);
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  function queryOneSafe(root, selector) {
+    if (!root || typeof root.querySelector !== "function") return null;
+    try {
+      return root.querySelector(selector);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function getRowAttrSafe(el, dataKey, attrName) {
+    if (!el) return "";
+    const dsVal = el.dataset && dataKey ? el.dataset[dataKey] : "";
+    if (dsVal) return cleanText(dsVal);
+    if (typeof el.getAttribute === "function" && attrName) {
+      return cleanText(el.getAttribute(attrName) || "");
+    }
+    return "";
+  }
+
+  function isNavCollieActive(el) {
+    if (!el) return false;
+    const aria = typeof el.getAttribute === "function" ? cleanText(el.getAttribute("aria-current") || "") : "";
+    return aria === "page" || hasCssClass(el, "on") || hasCssClass(el, "active");
+  }
+
+  function isInsideInertSubtree(el) {
+    let cur = el;
+    while (cur) {
+      if (cur.inert === true) return true;
+      if (typeof cur.hasAttribute === "function" && cur.hasAttribute("inert")) return true;
+      cur = cur.parentElement || null;
+    }
+    return false;
+  }
+
+  function matchCollieThreadRow(rows, rootId, idCandidates, normTitle) {
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+
+    const extractIds = (r) => ({
+      pick: getRowAttrSafe(r, "thPick", "data-th-pick"),
+      threadRoot: getRowAttrSafe(r, "threadRoot", "data-thread-root"),
+      rootAttr: getRowAttrSafe(r, "rootId", "data-root-id"),
+      latest: getRowAttrSafe(r, "thLatest", "data-th-latest"),
+      focus: getRowAttrSafe(r, "thFocus", "data-th-focus"),
+      dataId: getRowAttrSafe(r, "id", "data-id"),
+    });
+
+    if (rootId) {
+      for (const r of rows) {
+        const ids = extractIds(r);
+        if (
+          ids.pick === rootId ||
+          ids.threadRoot === rootId ||
+          ids.rootAttr === rootId ||
+          ids.dataId === rootId
+        ) {
+          return { row: r, ids };
+        }
+      }
+    }
+
+    if (idCandidates.length > 0) {
+      const idSet = new Set(idCandidates);
+      for (const r of rows) {
+        const ids = extractIds(r);
+        if (
+          (ids.pick && idSet.has(ids.pick)) ||
+          (ids.latest && idSet.has(ids.latest)) ||
+          (ids.focus && idSet.has(ids.focus)) ||
+          (ids.threadRoot && idSet.has(ids.threadRoot)) ||
+          (ids.rootAttr && idSet.has(ids.rootAttr)) ||
+          (ids.dataId && idSet.has(ids.dataId))
+        ) {
+          return { row: r, ids };
+        }
+      }
+    }
+
+    if (normTitle) {
+      for (const r of rows) {
+        const thTopic = getRowAttrSafe(r, "thTopic", "data-th-topic");
+        const titleEl = queryOneSafe(r, ".th-pop-title");
+        const titleElText = cleanText(titleEl ? titleEl.textContent : "");
+        const titleElAttr =
+          titleEl && typeof titleEl.getAttribute === "function"
+            ? cleanText(titleEl.getAttribute("title") || "")
+            : "";
+        const rowTitleAttr =
+          typeof r.getAttribute === "function" ? cleanText(r.getAttribute("title") || "") : "";
+        const rowTitleBase = rowTitleAttr ? cleanText(rowTitleAttr.split(" · ")[0]) : "";
+
+        const candidates = [thTopic, titleElText, titleElAttr, rowTitleAttr, rowTitleBase];
+        for (const cand of candidates) {
+          if (cand && normKey(cand) === normTitle) {
+            return { row: r, ids: extractIds(r) };
+          }
+        }
+      }
+
+      if (normTitle.length >= 4) {
+        for (const r of rows) {
+          const titleEl = queryOneSafe(r, ".th-pop-title");
+          const rawTitle = cleanText(titleEl ? titleEl.textContent : "");
+          if (rawTitle && (rawTitle.endsWith("…") || rawTitle.endsWith("..."))) {
+            const stripped = rawTitle.replace(/(?:…|\.{3})+$/, "");
+            const normPrefix = normKey(stripped);
+            if (normPrefix.length >= 4 && normTitle.startsWith(normPrefix)) {
+              return { row: r, ids: extractIds(r) };
+            }
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function resolveThreadClickTarget(row) {
+    if (!row) return null;
+    const tag = String(row.tagName || "").toUpperCase();
+    if (
+      tag === "BUTTON" ||
+      hasCssClass(row, "th-pop-item") ||
+      Boolean(getRowAttrSafe(row, "thPick", "data-th-pick"))
+    ) {
+      return row;
+    }
+    return queryOneSafe(row, "button.th-pop-item, button[data-th-pick], .th-pop-item") || row;
+  }
+
+  function flashLocatedElementInDoc(el, win) {
+    if (!el || typeof el.setAttribute !== "function") return;
+    el.setAttribute("data-tr-locate-flash", "1");
+    if (win && typeof win.setTimeout === "function") {
+      win.setTimeout(() => {
+        if (typeof el.removeAttribute === "function") {
+          el.removeAttribute("data-tr-locate-flash");
+        }
+      }, 1500);
+    }
+  }
+
+  /**
+   * Read-only native Collie DOM click locator (used directly when opened inside same-origin
+   * Collie Hub without inject.js listener, e.g. `/plugins/task-radar/`).
+   */
+  function locateTopicInDocument(doc, win, payload) {
+    if (!doc || !payload || typeof payload !== "object") {
+      return { ok: false, method: "none" };
+    }
+    const topic = cleanText(payload.topic || "");
+    const rootId = cleanText(payload.rootId || payload.root_id || "");
+    const entryId = cleanText(payload.entryId || payload.entry_id || "");
+    const pendingEntryId = cleanText(payload.pendingEntryId || payload.pending_entry_id || "");
+    const normTitle = normKey(topic);
+    const idCandidates = [];
+    for (const cid of [rootId, entryId, pendingEntryId]) {
+      if (cid && !idCandidates.includes(cid)) idCandidates.push(cid);
+    }
+
+    const navCollie =
+      typeof doc.getElementById === "function" ? doc.getElementById("nav-collie") : null;
+    let navSwitched = false;
+    const ensureNavCollieActive = () => {
+      if (navCollie && !isNavCollieActive(navCollie) && typeof navCollie.click === "function") {
+        navCollie.click();
+        navSwitched = true;
+      }
+    };
+
+    const collectThreadRows = () => {
+      const listEl =
+        typeof doc.getElementById === "function" ? doc.getElementById("collie-threads-list") : null;
+      if (!listEl) return { listEl: null, rows: [] };
+      const rawRows = queryAllSafe(
+        listEl,
+        ".th-pop-item[data-th-pick], .th-pop-item, [data-th-pick], [data-thread-root], [data-root-id]"
+      );
+      const seen = new Set();
+      const rows = [];
+      for (const r of rawRows) {
+        if (r && !seen.has(r)) {
+          seen.add(r);
+          rows.push(r);
+        }
+      }
+      return { listEl, rows };
+    };
+
+    // Tier 1 (Primary): Native `#collie-threads-list .th-pop-item` click -> opens Collie thread drawer
+    let { listEl: threadsList, rows } = collectThreadRows();
+    if (rows.length === 0 && navCollie && !isNavCollieActive(navCollie)) {
+      ensureNavCollieActive();
+      ({ listEl: threadsList, rows } = collectThreadRows());
+    }
+    if (threadsList && rows.length > 0) {
+      let matched = matchCollieThreadRow(rows, rootId, idCandidates, normTitle);
+      if (matched && matched.row) {
+        if (navCollie && !isNavCollieActive(navCollie)) {
+          ensureNavCollieActive();
+          const refreshed = collectThreadRows();
+          if (refreshed.listEl && refreshed.rows.length > 0) {
+            threadsList = refreshed.listEl;
+            matched = matchCollieThreadRow(refreshed.rows, rootId, idCandidates, normTitle) || matched;
+          }
+        }
+        if (isInsideInertSubtree(matched.row)) {
+          const inactiveToggle = queryOneSafe(
+            threadsList,
+            '[data-th-inactive-toggle][aria-expanded="false"]'
+          );
+          if (inactiveToggle && typeof inactiveToggle.click === "function") {
+            inactiveToggle.click();
+          }
+        }
+        const clickTarget = resolveThreadClickTarget(matched.row);
+        if (clickTarget && typeof clickTarget.click === "function") {
+          clickTarget.click();
+          return {
+            ok: true,
+            method: "collie-thread-item",
+            topic,
+            rootId: matched.ids.pick || matched.ids.threadRoot || matched.ids.rootAttr || rootId,
+            entryId: entryId || matched.ids.latest || matched.ids.focus || "",
+          };
+        }
+      }
+    }
+
+    // Tier 2 (Fallback): Scroll matching main-chat message/event element into view
+    for (const tid of idCandidates) {
+      const escapedTid = cssEscapeValue(tid);
+      const candidates = [
+        ...queryAllSafe(doc, `.msg[data-id="${escapedTid}"]`),
+        ...queryAllSafe(doc, `.event[data-id="${escapedTid}"]`),
+        ...queryAllSafe(doc, `[data-entry-id="${escapedTid}"]`),
+      ];
+      if (candidates.length > 0) {
+        ensureNavCollieActive();
+        const msgEl = candidates[candidates.length - 1];
+        if (typeof msgEl.scrollIntoView === "function") {
+          msgEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+        flashLocatedElementInDoc(msgEl, win);
+        return { ok: true, method: "main-chat-entry", topic, entryId: tid };
+      }
+    }
+
+    // Tier 3 (Last-resort fallback): Switch to `#nav-collie` only when leaving another view
+    if (navSwitched) {
+      return { ok: true, method: "nav-collie", topic };
+    }
+    if (navCollie && !isNavCollieActive(navCollie) && typeof navCollie.click === "function") {
+      navCollie.click();
+      return { ok: true, method: "nav-collie", topic };
+    }
+
+    return { ok: false, method: "none", topic };
+  }
+
+  function tryLocateTopicInSameOriginParent(payload) {
+    try {
+      const parentWin = window.parent;
+      if (!parentWin || parentWin === window) {
+        return { ok: false, method: "none", topic: payload && payload.topic ? payload.topic : "" };
+      }
+      const parentDoc = parentWin.document;
+      if (!parentDoc) {
+        return { ok: false, method: "none", topic: payload && payload.topic ? payload.topic : "" };
+      }
+      return locateTopicInDocument(parentDoc, parentWin, payload);
+    } catch (_err) {
+      return {
+        ok: false,
+        method: "cross-origin",
+        topic: payload && payload.topic ? payload.topic : "",
+      };
+    }
+  }
+
+  function clearActiveTopicHighlights() {
+    const roots = [dom.pipeNodes, dom.archiveList];
+    for (const root of roots) {
+      if (!root || typeof root.querySelectorAll !== "function") continue;
+      for (const el of root.querySelectorAll(".is-active-topic")) {
+        if (el && el.classList) el.classList.remove("is-active-topic");
+      }
+    }
+  }
+
+  function findMountedRowElementsByTopicId(topicId) {
+    const out = [];
+    if (!topicId) return out;
+    const containers = [
+      { root: dom.pipeNodes, rowSel: ".pipe-row", triggerSel: ".pipe-row-trigger" },
+      { root: dom.archiveList, rowSel: ".archive-row", triggerSel: ".archive-row-trigger" },
+    ];
+    for (const cfg of containers) {
+      if (!cfg.root || !cfg.root.children) continue;
+      for (const node of Array.from(cfg.root.children)) {
+        if (!node || !node.dataset || node.dataset.topic !== topicId) continue;
+        const rowEl = typeof node.querySelector === "function" ? node.querySelector(cfg.rowSel) : null;
+        const trigEl = typeof node.querySelector === "function" ? node.querySelector(cfg.triggerSel) : null;
+        if (rowEl) out.push(rowEl);
+        if (trigEl) out.push(trigEl);
+      }
+    }
+    return out;
+  }
+
+  function showLocateButtonFeedback(btnEl, ok, opts) {
+    if (!btnEl) return;
+    const feedbackEl = (opts && opts.feedbackEl) || null;
+    const topicId = String((opts && opts.topicId) || (btnEl.dataset && btnEl.dataset.topicId) || "");
+    const isRowFeedback =
+      Boolean(feedbackEl) ||
+      Boolean(btnEl.dataset && btnEl.dataset.locateFeedback === "row") ||
+      Boolean(
+        btnEl.classList &&
+          (btnEl.classList.contains("pipe-row-trigger") ||
+            btnEl.classList.contains("archive-row-trigger") ||
+            btnEl.classList.contains("pipe-row") ||
+            btnEl.classList.contains("archive-row"))
+      ) ||
+      Array.from(btnEl.children || []).length > 0;
+
+    if (btnEl._trLocateTimer && typeof window.clearTimeout === "function") {
+      window.clearTimeout(btnEl._trLocateTimer);
+      btnEl._trLocateTimer = 0;
+    }
+
+    if (isRowFeedback) {
+      const parentRow =
+        feedbackEl ||
+        (btnEl.classList &&
+        (btnEl.classList.contains("pipe-row") || btnEl.classList.contains("archive-row"))
+          ? btnEl
+          : btnEl.parentElement &&
+              btnEl.parentElement.classList &&
+              (btnEl.parentElement.classList.contains("pipe-row") ||
+                btnEl.parentElement.classList.contains("archive-row"))
+            ? btnEl.parentElement
+            : null);
+      const targets = [];
+      const addTarget = (el) => {
+        if (el && el.classList && !targets.includes(el)) targets.push(el);
+      };
+      addTarget(btnEl);
+      addTarget(parentRow);
+      for (const liveEl of findMountedRowElementsByTopicId(topicId)) {
+        addTarget(liveEl);
+      }
+
+      const hintEls = [];
+      for (const t of targets) {
+        if (typeof t.querySelector === "function") {
+          const h = t.querySelector(".row-locate-hint");
+          if (h && !hintEls.includes(h)) hintEls.push(h);
+        }
+      }
+
+      if (ok === true) {
+        if (topicId) state.lastLocatedTopicId = topicId;
+        clearActiveTopicHighlights();
+        for (const t of targets) {
+          t.classList.remove("is-locate-failed");
+          t.classList.remove("is-located");
+          void t.offsetWidth;
+          t.classList.add("is-located");
+          if (t.classList.contains("pipe-row") || t.classList.contains("archive-row")) {
+            t.classList.add("is-active-topic");
+          }
+        }
+        for (const h of hintEls) {
+          h.textContent = "";
+          h.hidden = true;
+        }
+      } else {
+        for (const t of targets) {
+          t.classList.remove("is-located");
+          t.classList.remove("is-locate-failed");
+          void t.offsetWidth;
+          t.classList.add("is-locate-failed");
+        }
+        for (const h of hintEls) {
+          h.textContent = "未找到";
+          h.hidden = false;
+        }
+      }
+
+      if (typeof window.setTimeout === "function") {
+        btnEl._trLocateTimer = window.setTimeout(() => {
+          btnEl._trLocateTimer = 0;
+          for (const t of targets) {
+            t.classList.remove("is-located");
+            t.classList.remove("is-locate-failed");
+          }
+          for (const h of hintEls) {
+            h.textContent = "";
+            h.hidden = true;
+          }
+        }, 1350);
+      }
+      return;
+    }
+
+    const orig = (btnEl.dataset && btnEl.dataset.origLabel) || btnEl.textContent || "打开对话";
+    if (btnEl.dataset) btnEl.dataset.origLabel = orig;
+    if (ok === true) {
+      btnEl.textContent = "✓ 已定位";
+      if (btnEl.classList) {
+        btnEl.classList.remove("is-locate-failed");
+        btnEl.classList.add("is-located");
+      }
+    } else {
+      btnEl.textContent = "未找到对话";
+      if (btnEl.classList) {
+        btnEl.classList.remove("is-located");
+        btnEl.classList.add("is-locate-failed");
+      }
+    }
+    if (typeof window.setTimeout === "function") {
+      btnEl._trLocateTimer = window.setTimeout(() => {
+        btnEl._trLocateTimer = 0;
+        btnEl.textContent = orig;
+        if (btnEl.classList) {
+          btnEl.classList.remove("is-located");
+          btnEl.classList.remove("is-locate-failed");
+        }
+      }, 1350);
+    }
+  }
+
+  function settleLocateRequest(requestId, res) {
+    let key = requestId && state.pendingLocateRequests.has(requestId) ? requestId : "";
+    if (!key && state.pendingLocateRequests.size > 0) {
+      const iter = state.pendingLocateRequests.keys().next();
+      if (!iter.done) key = iter.value;
+    }
+    if (!key) return false;
+    const entry = state.pendingLocateRequests.get(key);
+    if (!entry || entry.settled) return false;
+    entry.settled = true;
+    state.pendingLocateRequests.delete(key);
+    if (entry.timer && typeof window.clearTimeout === "function") {
+      window.clearTimeout(entry.timer);
+      entry.timer = 0;
+    }
+    showLocateButtonFeedback(entry.btnEl, Boolean(res && res.ok === true), {
+      feedbackEl: entry.feedbackEl,
+      topicId: entry.topicId,
+    });
+    return true;
+  }
+
+  function locateTopicInParent(topicObj, isArchived, btnEl, opts) {
     const nb = (topicObj && topicObj.notebook) || {};
     const cards = Array.isArray(topicObj && topicObj.pending_cards) ? topicObj.pending_cards : [];
+    const pendingEntryId = String(
+      (cards[0] && cards[0].entry_id) || nb.pending_entry_id || ""
+    );
+    const topicId = String(
+      (opts && opts.topicId) || (topicObj && (topicObj.id || topicObj.topic || topicObj.title)) || ""
+    );
+    const feedbackEl = (opts && opts.feedbackEl) || null;
+    state.locateSeq += 1;
+    const requestId = `loc_${state.locateSeq}_${Date.now()}`;
     const payload = {
       type: "task-radar-locate-topic",
+      requestId,
       topic: String((topicObj && (topicObj.title || topicObj.topic)) || ""),
       topicId: String((topicObj && topicObj.id) || ""),
       rootId: String((topicObj && topicObj.root_id) || ""),
       entryId: String(
         (topicObj && topicObj.latest_entry_id) ||
           nb.latest_entry_id ||
-          (cards[0] && cards[0].entry_id) ||
+          pendingEntryId ||
           ""
       ),
+      pendingEntryId,
       archived: Boolean(isArchived),
     };
 
+    // Standalone top-level view (no parent frame): attempt local document match and report honest result
+    if (!window.parent || window.parent === window) {
+      const localRes = locateTopicInDocument(document, window, payload);
+      showLocateButtonFeedback(btnEl, Boolean(localRes && localRes.ok === true), {
+        feedbackEl,
+        topicId,
+      });
+      return localRes;
+    }
+
+    const ackTimeoutMs =
+      opts && Number.isFinite(Number(opts.ackTimeoutMs))
+        ? Math.max(0, Number(opts.ackTimeoutMs))
+        : 80;
+    const injectAckTimeoutMs =
+      opts && Number.isFinite(Number(opts.injectAckTimeoutMs))
+        ? Math.max(0, Number(opts.injectAckTimeoutMs))
+        : 2000;
+    const reqEntry = {
+      btnEl,
+      feedbackEl,
+      topicId,
+      timer: 0,
+      settled: false,
+    };
+    state.pendingLocateRequests.set(requestId, reqEntry);
+
+    // 1. Primary path for 17799 reverse proxy (inject.js listener replies with task-radar-locate-result)
     postToParent(payload);
 
-    if (btnEl) {
-      const orig = btnEl.dataset.origLabel || btnEl.textContent || "打开对话 ›";
-      btnEl.dataset.origLabel = orig;
-      btnEl.textContent = "✓ 已定位";
-      btnEl.classList.add("is-located");
-      window.setTimeout(() => {
-        btnEl.textContent = orig;
-        btnEl.classList.remove("is-located");
-      }, 1250);
+    // 2. When inject.js is confirmed present in the parent window, NEVER fire the 80ms direct
+    //    same-origin DOM fallback (which risks duplicate clicks if the parent main thread is busy >80ms).
+    //    Rely cleanly on postMessage + task-radar-locate-result, with a longer ack-timeout ONLY for
+    //    honest error feedback if no reply ever arrives.
+    const runInjectAckTimeout = () => {
+      if (reqEntry.settled) return;
+      settleLocateRequest(requestId, { ok: false, method: "inject-ack-timeout" });
+    };
+
+    if (state.hasInjectParent) {
+      if (typeof window.setTimeout === "function") {
+        reqEntry.timer = window.setTimeout(runInjectAckTimeout, injectAckTimeoutMs);
+      }
+      return { pending: true, requestId };
     }
+
+    // 3. Fallback for same-origin Collie Hub without inject.js (e.g. opened from native sidebar /plugins/task-radar/)
+    const runFallback = () => {
+      if (reqEntry.settled) return;
+      if (state.hasInjectParent) {
+        if (typeof window.setTimeout === "function") {
+          reqEntry.timer = window.setTimeout(runInjectAckTimeout, injectAckTimeoutMs);
+        }
+        return;
+      }
+      const fallbackRes = tryLocateTopicInSameOriginParent(payload);
+      settleLocateRequest(requestId, fallbackRes);
+    };
+
+    if (typeof window.setTimeout === "function") {
+      reqEntry.timer = window.setTimeout(runFallback, ackTimeoutMs);
+    } else {
+      runFallback();
+    }
+    return { pending: true, requestId };
   }
 
-  /* ---------- Option B Warm Paper Topic Book Card Builder ("话题本") ---------- */
+  /* ---------- Subagent / Swarm Live Status Panel Builder ---------- */
+
+  function stripMarkdownToPlain(raw, maxLen) {
+    const limit =
+      Number.isFinite(Number(maxLen)) && Number(maxLen) > 10 ? Math.floor(Number(maxLen)) : 108;
+    let s = String(raw || "");
+    s = s.replace(/```[\s\S]*?```/g, " ");
+    s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+    s = s.replace(/`([^`]*)`/g, "$1");
+    s = s.replace(/[*_~]+/g, "");
+    s = s.replace(/(?:^|[\r\n])\s*(?:#{1,6}\s+|>\s+|[-*•]\s+|\d+\.\s+)/g, " ");
+    s = cleanText(s);
+    if (!s) return "";
+    if (s.length <= limit) return s;
+    return `${s.slice(0, limit - 1).trimEnd()}…`;
+  }
 
   function extractTopicDisplayId(topicObj) {
     const nb = (topicObj && typeof topicObj.notebook === "object" && topicObj.notebook) || {};
@@ -2617,390 +3195,378 @@
     return cleaned.slice(0, 18);
   }
 
-  function makeKvRow(labelText, valContent, tagVariant) {
-    const row = document.createElement("div");
-    row.className = "nb-kv-row";
+  function createExpandChevronSvg() {
+    const svg = svgEl("svg", {
+      class: "pipe-expand-chevron",
+      viewBox: "0 0 16 16",
+      width: "14",
+      height: "14",
+      fill: "none",
+      "aria-hidden": "true",
+    });
+    if (svg.classList && typeof svg.classList.add === "function") {
+      svg.classList.add("pipe-expand-chevron");
+    }
+    svg.appendChild(
+      svgEl("polyline", {
+        points: "4 6 8 10 12 6",
+        stroke: "currentColor",
+        "stroke-width": "1.8",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      })
+    );
+    return svg;
+  }
 
-    const tag = document.createElement("span");
-    tag.className = tagVariant ? `nb-kv-tag nb-kv-tag--${tagVariant}` : "nb-kv-tag";
-    tag.textContent = labelText;
+  function classifyWorkerStatus(w) {
+    const st = String((w && w.status) || "").trim().toLowerCase();
+    const beeState = String((w && w.state) || "").trim().toLowerCase();
 
-    const val = document.createElement("div");
-    val.className = "nb-kv-val";
-    if (typeof valContent === "string") {
-      val.textContent = valContent;
-    } else if (valContent) {
-      val.appendChild(valContent);
+    if (st === "blocked" || st === "waiting") {
+      return { key: "blocked", label: "阻塞", order: 1 };
+    }
+    if (
+      beeState === "lost" ||
+      st === "failed" ||
+      st === "error" ||
+      st === "stalled" ||
+      st === "lost" ||
+      st === "crashed" ||
+      st === "timeout"
+    ) {
+      return { key: "error", label: "异常", order: 2 };
+    }
+    if (
+      beeState === "flying" ||
+      st === "working" ||
+      st === "running" ||
+      st === "starting" ||
+      st === "queued"
+    ) {
+      return { key: "running", label: "运行中", order: 0 };
+    }
+    return { key: "done", label: "已完成", order: 3 };
+  }
+
+  function mergeTopicWorkers(topicObj) {
+    const nb = (topicObj && typeof topicObj.notebook === "object" && topicObj.notebook) || {};
+    const primary = Array.isArray(topicObj && topicObj.workers) ? topicObj.workers : [];
+    const recent = Array.isArray(nb.recent_workers) ? nb.recent_workers : [];
+    const byKey = new Map();
+    const orderedKeys = [];
+
+    const absorb = (w) => {
+      if (!w || typeof w !== "object") return;
+      const rawName = cleanText(w.name || w.id || "");
+      const rawLabel = cleanText(w.label || "");
+      const key = normKey(rawName || rawLabel);
+      if (!key) return;
+      if (!byKey.has(key)) {
+        orderedKeys.push(key);
+        byKey.set(key, {
+          name: rawName || rawLabel,
+          id: cleanText(w.id || ""),
+          label: rawLabel,
+          status: cleanText(w.status || ""),
+          state: cleanText(w.state || ""),
+          machine: cleanText(w.machine || ""),
+          machine_label: cleanText(w.machine_label || ""),
+          kind: cleanText(w.kind || ""),
+          elapsed_sec: Number(w.elapsed_sec) || 0,
+        });
+      } else {
+        const cur = byKey.get(key);
+        if (!cur.name && rawName) cur.name = rawName;
+        if (!cur.id && w.id) cur.id = cleanText(w.id);
+        if (!cur.label && rawLabel) cur.label = rawLabel;
+        if (!cur.status && w.status) cur.status = cleanText(w.status);
+        if (!cur.state && w.state) cur.state = cleanText(w.state);
+        if ((!cur.machine || cur.machine.toLowerCase() === "hub") && w.machine) {
+          cur.machine = cleanText(w.machine);
+        }
+        if (!cur.machine_label && w.machine_label) cur.machine_label = cleanText(w.machine_label);
+        if (!cur.kind && w.kind) cur.kind = cleanText(w.kind);
+        if (!(cur.elapsed_sec > 0) && Number(w.elapsed_sec) > 0) {
+          cur.elapsed_sec = Number(w.elapsed_sec);
+        }
+      }
+    };
+
+    for (const w of primary) absorb(w);
+    for (const w of recent) absorb(w);
+
+    const merged = orderedKeys.map((k, idx) => {
+      const item = byKey.get(k);
+      return { ...item, _cls: classifyWorkerStatus(item), _idx: idx };
+    });
+
+    merged.sort((a, b) => a._cls.order - b._cls.order || a._idx - b._idx);
+    return merged;
+  }
+
+  function formatWorkerMachineBadge(w) {
+    const raw = cleanText((w && w.machine) || "");
+    if (!raw) return null;
+    const low = raw.toLowerCase();
+    if (low === "hub" || low === "local" || low === "localhost") return null;
+    const alias = cleanText((w && w.machine_label) || "");
+    const display = alias || raw;
+    const shortText = display.length > 10 ? `${display.slice(0, 9)}…` : display;
+    const titleText = alias && alias !== raw ? `${alias} (${raw})` : raw;
+    return { text: shortText, title: titleText };
+  }
+
+  function formatSwarmHeaderText(routerBusy, allWorkers) {
+    const runningN = allWorkers.filter((w) => w._cls.key === "running").length;
+    const blockedN = allWorkers.filter((w) => w._cls.key === "blocked").length;
+    const errorN = allWorkers.filter((w) => w._cls.key === "error").length;
+    const doneN = allWorkers.filter((w) => w._cls.key === "done").length;
+    const totalN = allWorkers.length;
+
+    if (totalN === 0) {
+      return routerBusy ? "Collie 主控处理中" : "";
     }
 
-    row.append(tag, val);
+    const activeParts = [];
+    if (routerBusy) {
+      activeParts.push("主控处理中");
+    }
+    if (runningN > 0) activeParts.push(`${runningN} 运行中`);
+    if (blockedN > 0) activeParts.push(`${blockedN} 阻塞`);
+    if (errorN > 0) activeParts.push(`${errorN} 异常`);
+
+    if (activeParts.length === 0) {
+      return `近期 ${totalN} 个 Subagent`;
+    }
+
+    if (!routerBusy && runningN >= 2 && blockedN === 0 && errorN === 0 && doneN === 0) {
+      return `Swarm · ${runningN} 运行中`;
+    }
+
+    if (doneN > 0) {
+      activeParts.push(`${doneN} 已完成`);
+    }
+    return activeParts.join(" · ");
+  }
+
+  function collectTopicExecutionState(topicObj, upstreams, downstreams, isArchived) {
+    const routerBusy = Boolean(topicObj && topicObj.router_busy);
+    const allWorkers = mergeTopicWorkers(topicObj);
+    const timers =
+      !isArchived && Array.isArray(topicObj && topicObj.timers) ? topicObj.timers : [];
+    const depOnList = resolveDisplayDeps(topicObj, "depends_on", upstreams);
+    const depByList = resolveDisplayDeps(topicObj, "depended_by", downstreams);
+    const activeDepByList = depByList.filter(
+      (d) => d && (d.bucket === "pending" || d.bucket === "running")
+    );
+    const expandable =
+      routerBusy ||
+      allWorkers.length > 0 ||
+      timers.length > 0 ||
+      depOnList.length > 0 ||
+      activeDepByList.length > 0;
+    return {
+      routerBusy,
+      allWorkers,
+      timers,
+      depOnList,
+      activeDepByList,
+      expandable,
+    };
+  }
+
+  function buildSwarmWorkerRow(opts) {
+    const row = document.createElement("div");
+    row.className = "swarm-worker-row";
+    row.dataset.workerStatus = opts.statusKey;
+    if (opts.workerName) {
+      row.dataset.workerName = opts.workerName;
+    }
+    if (opts.workerRole) {
+      row.dataset.workerRole = opts.workerRole;
+    }
+    if (opts.tooltip) {
+      row.title = opts.tooltip;
+    }
+
+    const dot = document.createElement("span");
+    dot.className = `swarm-dot swarm-dot--${opts.statusKey}`;
+    dot.setAttribute("aria-hidden", "true");
+
+    const badge = document.createElement("span");
+    badge.className = `swarm-status-badge swarm-status-badge--${opts.statusKey}`;
+    badge.textContent = opts.statusLabel;
+
+    const labelEl = document.createElement("span");
+    labelEl.className = "swarm-worker-label";
+    labelEl.textContent = opts.displayLabel;
+    if (opts.tooltip) {
+      labelEl.title = opts.tooltip;
+    }
+
+    row.append(dot, badge, labelEl);
+
+    if (opts.machineBadge) {
+      const mEl = document.createElement("span");
+      mEl.className = "swarm-machine-badge mono";
+      mEl.textContent = opts.machineBadge.text;
+      mEl.title = opts.machineBadge.title;
+      row.appendChild(mEl);
+    }
+
+    if (opts.durText) {
+      const dEl = document.createElement("span");
+      dEl.className = "swarm-worker-dur mono";
+      dEl.textContent = opts.durText;
+      row.appendChild(dEl);
+    }
+
     return row;
   }
 
-  function buildTopicNotebookElement(topicObj, upstreams, downstreams, isArchived, onCollapse) {
+  function buildTopicNotebookElement(topicObj, upstreams, downstreams, isArchived, execStateOpt) {
     const bkt = isArchived ? "archived" : Physics.normalizeItemBucket(topicObj);
-    const nb = (topicObj && typeof topicObj.notebook === "object" && topicObj.notebook) || {};
-    const cards = Array.isArray(topicObj && topicObj.pending_cards) ? topicObj.pending_cards : [];
-    const timers = Array.isArray(topicObj && topicObj.timers) ? topicObj.timers : [];
-    const workers =
-      Array.isArray(nb.recent_workers) && nb.recent_workers.length > 0
-        ? nb.recent_workers
-        : Array.isArray(topicObj && topicObj.workers)
-          ? topicObj.workers
-          : [];
-    const checklist = Array.isArray(nb.checklist) ? nb.checklist : [];
-    const recentEvents = Array.isArray(nb.recent_events) ? nb.recent_events : [];
+    const execState =
+      execStateOpt || collectTopicExecutionState(topicObj, upstreams, downstreams, isArchived);
+    if (!execState.expandable) {
+      return null;
+    }
 
     const titleText = cleanText(topicObj.title || topicObj.topic || topicObj.id || "话题");
-    const displayId = extractTopicDisplayId(topicObj);
 
     const card = document.createElement("div");
     card.className = "topic-notebook";
     card.dataset.bucket = bkt;
     card.setAttribute("role", "region");
-    card.setAttribute("aria-label", `${titleText} 话题本`);
+    card.setAttribute("aria-label", `${titleText} Subagent 状态`);
 
-    // Build structured 2-column rows first so subtitle can reflect accurate count
     const rowsWrap = document.createElement("div");
     rowsWrap.className = "nb-rows";
-    let rowCount = 0;
 
-    // 1. Pending approval blocker (if pending)
-    const pendingSum = cleanText((cards[0] && cards[0].summary) || nb.pending_summary || "");
-    if (bkt === "pending" && pendingSum) {
-      rowsWrap.appendChild(makeKvRow("拍板", pendingSum, "pending"));
-      rowCount += 1;
-    }
+    // 1. Compact Swarm Header + 2. Per-Subagent / Worker Rows
+    if (execState.routerBusy || execState.allWorkers.length > 0) {
+      const header = document.createElement("div");
+      header.className = "swarm-header";
 
-    // 2. Goal (`目标`)
-    const goalText = cleanText(nb.goal || "");
-    if (goalText) {
-      rowsWrap.appendChild(makeKvRow("目标", goalText));
-      rowCount += 1;
-    }
+      const headerTitle = document.createElement("span");
+      headerTitle.className = "swarm-header-title";
+      headerTitle.textContent = formatSwarmHeaderText(execState.routerBusy, execState.allWorkers);
+      header.appendChild(headerTitle);
 
-    // 3. Progress / Next (`进展`)
-    const nextText = cleanText(nb.next || topicObj.waiting_reason || "");
-    const cueFallback = cleanText(topicObj.tooltip || topicObj.cue || "");
-    if (nextText) {
-      rowsWrap.appendChild(makeKvRow("进展", nextText));
-      rowCount += 1;
-    } else if (!goalText && !pendingSum && cueFallback) {
-      rowsWrap.appendChild(makeKvRow("进展", cueFallback));
-      rowCount += 1;
-    }
+      if (execState.allWorkers.length > 5) {
+        const moreEl = document.createElement("span");
+        moreEl.className = "swarm-header-more mono";
+        moreEl.textContent = `前 5 / 共 ${execState.allWorkers.length}`;
+        header.appendChild(moreEl);
+      }
 
-    // 4. Checklist (`清单`)
-    const prog = topicObj.task_progress;
-    if (checklist.length > 0 || (prog && prog.done + prog.in_progress + prog.todo > 0)) {
-      const doneCnt = prog
-        ? Number(prog.done || 0)
-        : checklist.filter((x) => x.status === "done").length;
-      const totalCnt = prog
-        ? Number(prog.done || 0) + Number(prog.in_progress || 0) + Number(prog.todo || 0)
-        : checklist.length;
+      rowsWrap.appendChild(header);
 
       const listEl = document.createElement("div");
-      listEl.className = "nb-list";
+      listEl.className = "swarm-worker-list";
 
-      if (checklist.length > 0) {
-        const maxShow = isArchived ? 2 : 4;
-        checklist.slice(0, maxShow).forEach((item) => {
-          const line = document.createElement("div");
-          line.className = "nb-list-line";
-          const st = item.status || "todo";
-          line.dataset.status = st;
-
-          const mark = document.createElement("span");
-          mark.className = "nb-check-mark mono";
-          mark.textContent = st === "done" ? "✓" : st === "in_progress" ? "◐" : "○";
-
-          const txt = document.createElement("span");
-          txt.textContent = cleanText(item.text || "");
-
-          line.append(mark, txt);
-          listEl.appendChild(line);
-        });
-        if (checklist.length > maxShow) {
-          const more = document.createElement("div");
-          more.className = "nb-more-note mono";
-          more.textContent = `已完成 ${doneCnt}/${totalCnt} · 另有 ${checklist.length - maxShow} 项`;
-          listEl.appendChild(more);
-        }
-      } else {
-        const summaryLine = document.createElement("div");
-        summaryLine.className = "nb-list-line mono";
-        summaryLine.textContent = `已完成 ${doneCnt}/${totalCnt} 项`;
-        listEl.appendChild(summaryLine);
+      if (execState.routerBusy) {
+        const rCue = cleanText(topicObj.router_busy_cue || "Collie 处理中");
+        const rDurSec =
+          Number(topicObj.router_busy_elapsed_sec) ||
+          Number(topicObj.router_busy_since_sec) ||
+          0;
+        listEl.appendChild(
+          buildSwarmWorkerRow({
+            statusKey: "running",
+            statusLabel: "处理中",
+            displayLabel: "Collie 主控",
+            workerRole: "router",
+            durText: formatWorkerDuration(rDurSec),
+            tooltip: rCue && rCue !== "Collie 处理中" ? `Collie 主控 · ${rCue}` : "Collie 主控 · 处理中",
+          })
+        );
       }
 
-      rowsWrap.appendChild(makeKvRow("清单", listEl));
-      rowCount += 1;
-    }
-
-    // 5. Associated Workers (`运行`)
-    if (workers.length > 0) {
-      const wList = document.createElement("div");
-      wList.className = "nb-list";
-      const maxWorkers = isArchived ? 1 : 2;
-      workers.slice(0, maxWorkers).forEach((w) => {
-        const wState =
-          w.state || (w.status === "working" || w.status === "running" ? "flying" : "home");
-        const stateTag = wState === "flying" ? "运行中" : wState === "lost" ? "异常" : "已结束";
-        const durTxt = Number(w.elapsed_sec) > 0 ? ` · ${formatCompactDuration(w.elapsed_sec)}` : "";
-
-        const wLine = document.createElement("div");
-        wLine.className = "nb-worker-line";
-
-        const wHead = document.createElement("div");
-        wHead.className = "nb-worker-head";
-
-        const wName = document.createElement("span");
-        wName.className = "nb-worker-name mono";
-        wName.textContent = w.name || "worker";
-        wName.title = w.name || "";
-
-        const wDur = document.createElement("span");
-        wDur.className = "nb-worker-dur mono";
-        wDur.textContent = `${stateTag}${durTxt}`;
-
-        wHead.append(wName, wDur);
-        wLine.appendChild(wHead);
-
-        const snip = cleanText(w.phase_snippet || "");
-        if (snip && snip !== w.name) {
-          const wSnip = document.createElement("div");
-          wSnip.className = "nb-worker-snip";
-          wSnip.textContent = snip;
-          wLine.appendChild(wSnip);
-        }
-        wList.appendChild(wLine);
-      });
-      rowsWrap.appendChild(makeKvRow("运行", wList));
-      rowCount += 1;
-    }
-
-    // 6. Active Timers (`定时`)
-    if (timers.length > 0 && !isArchived) {
-      const tm = timers[0];
-      const specPart = tm.spec ? `${tm.spec} · ` : "";
-      const txt = `${tm.id || "定时"}（${specPart}${formatCompactDuration(tm.countdown_sec)}后）${cleanText(tm.text || "")}`.trim();
-      rowsWrap.appendChild(makeKvRow("定时", txt));
-      rowCount += 1;
-    }
-
-    // 7. Layer 2: Structured Bidirectional Dependencies (`依赖`: 被依赖 / 等待前置)
-    const depByList = resolveDisplayDeps(topicObj, "depended_by", downstreams);
-    const depOnList = resolveDisplayDeps(topicObj, "depends_on", upstreams);
-    if (depByList.length > 0 || depOnList.length > 0) {
-      const depsWrap = document.createElement("div");
-      depsWrap.className = "nb-deps";
-
-      const makeDepLink = (depItem, dir) => {
-        const bktNorm = depItem.bucket || "done";
-        const stateLbl = depBucketLabel(bktNorm);
-        const targetName = depItem.topic;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "nb-dep-link";
-        btn.dataset.depDir = dir;
-        btn.dataset.depBucket = bktNorm;
-        btn.dataset.depTarget = targetName;
-        const reasonPart = depItem.reason ? ` · ${depItem.reason}` : "";
-        btn.title = `点击展开「${targetName}」(${stateLbl})${reasonPart}`;
-
-        const dot = document.createElement("span");
-        dot.className = `status-dot status-dot--${bktNorm} nb-dep-dot`;
-        dot.setAttribute("aria-hidden", "true");
-
-        const nameEl = document.createElement("span");
-        nameEl.className = "nb-dep-name";
-        nameEl.textContent = targetName;
-
-        btn.append(dot, nameEl);
-        btn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          jumpToTopicByName(targetName, { pulse: true });
-        });
-        return btn;
-      };
-
-      if (depByList.length > 0) {
-        const grp = document.createElement("div");
-        grp.className = "nb-dep-group";
-        grp.dataset.depGroup = "depended_by";
-        const dirLbl = document.createElement("span");
-        dirLbl.className = "nb-dep-dir";
-        dirLbl.textContent = "被依赖：";
-        grp.appendChild(dirLbl);
-        for (const item of depByList) {
-          grp.appendChild(makeDepLink(item, "depended_by"));
-        }
-        depsWrap.appendChild(grp);
+      for (const w of execState.allWorkers.slice(0, 5)) {
+        const fullName = cleanText(w.name || w.id || "worker");
+        const fullLabel = cleanText(w.label || "");
+        const displayLabel = fullLabel || fullName;
+        const tooltip =
+          fullLabel && fullLabel !== fullName ? `${fullName} · ${fullLabel}` : fullName;
+        listEl.appendChild(
+          buildSwarmWorkerRow({
+            statusKey: w._cls.key,
+            statusLabel: w._cls.label,
+            displayLabel,
+            workerName: fullName,
+            machineBadge: formatWorkerMachineBadge(w),
+            durText: formatWorkerDuration(w.elapsed_sec),
+            tooltip,
+          })
+        );
       }
 
-      if (depOnList.length > 0) {
-        const grp = document.createElement("div");
-        grp.className = "nb-dep-group";
-        grp.dataset.depGroup = "depends_on";
-        const dirLbl = document.createElement("span");
-        dirLbl.className = "nb-dep-dir";
-        dirLbl.textContent = "等待前置：";
-        grp.appendChild(dirLbl);
-        for (const item of depOnList) {
-          grp.appendChild(makeDepLink(item, "depends_on"));
-        }
-        depsWrap.appendChild(grp);
-      }
-
-      rowsWrap.appendChild(makeKvRow("依赖", depsWrap));
-      rowCount += 1;
+      rowsWrap.appendChild(listEl);
     }
 
-    // 8. Recent Main-Chat Activity Excerpts (`动态`)
-    if (recentEvents.length > 0) {
-      const eList = document.createElement("div");
-      eList.className = "nb-list";
-      const maxEv = isArchived ? 1 : 2;
-      recentEvents.slice(0, maxEv).forEach((evItem) => {
-        const sum = cleanText(evItem.summary || "");
-        if (!sum) return;
-        const line = document.createElement("div");
-        line.className = "nb-list-line";
-        line.textContent = sum;
-        eList.appendChild(line);
-      });
-      if (eList.childNodes.length > 0) {
-        rowsWrap.appendChild(makeKvRow("动态", eList));
-        rowCount += 1;
-      }
+    // 3. Optional 1-line Footer Chips (ONLY active timer or blocking dependency; omit otherwise)
+    const chipsWrap = document.createElement("div");
+    chipsWrap.className = "nb-chip-row";
+    chipsWrap.dataset.rowKind = "chips";
+
+    if (!isArchived && execState.timers.length > 0) {
+      const sortedTimers = [...execState.timers].sort(
+        (a, b) => (Number(a.countdown_sec) || 0) - (Number(b.countdown_sec) || 0)
+      );
+      const tm = sortedTimers[0];
+      const timerChip = document.createElement("span");
+      timerChip.className = "nb-chip nb-chip--timer mono";
+      timerChip.textContent = `定时 ${formatCompactDuration(tm.countdown_sec)}`;
+      const tmDetail = stripMarkdownToPlain(tm.text || tm.spec || "", 60);
+      timerChip.title = tmDetail ? `${tm.id || "定时"} · ${tmDetail}` : `${tm.id || "定时"}`;
+      chipsWrap.appendChild(timerChip);
     }
 
-    if (rowCount === 0) {
-      const fallback = isArchived
-        ? "该话题已归档，点击右下角可在主对话中快速定位。"
-        : "暂无额外脉络记录，点击右下角可直达主对话。";
-      rowsWrap.appendChild(makeKvRow("动态", fallback));
-      rowCount = 1;
-    }
+    const makeDepChip = (depItem, dir) => {
+      const bktNorm = depItem.bucket || "done";
+      const stateLbl = depBucketLabel(bktNorm);
+      const targetName = depItem.topic;
+      const shortName = stripMarkdownToPlain(targetName, 16);
+      const prefix = dir === "depends_on" ? "等: " : "阻塞: ";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "nb-chip nb-chip--dep nb-dep-link";
+      btn.dataset.depDir = dir;
+      btn.dataset.depBucket = bktNorm;
+      btn.dataset.depTarget = targetName;
+      const reasonPart = depItem.reason ? ` · ${stripMarkdownToPlain(depItem.reason, 48)}` : "";
+      btn.title = `点击跳转「${targetName}」(${stateLbl})${reasonPart}`;
 
-    // Option B Card Header: plain non-interactive flex container with sibling <button> controls
-    const headerRow = document.createElement("div");
-    headerRow.className = "nb-header-btn";
+      const dot = document.createElement("span");
+      dot.className = `status-dot status-dot--${bktNorm} nb-dep-dot`;
+      dot.setAttribute("aria-hidden", "true");
 
-    const headerTrigger = document.createElement("button");
-    headerTrigger.type = "button";
-    headerTrigger.className = "nb-header-trigger";
-    headerTrigger.title = "点击收起话题本";
-    if (typeof onCollapse === "function") {
-      headerTrigger.addEventListener("click", (ev) => {
+      const lbl = document.createElement("span");
+      lbl.className = "nb-dep-name";
+      lbl.textContent = `${prefix}${shortName}`;
+
+      btn.append(dot, lbl);
+      btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        onCollapse();
+        jumpToTopicByName(targetName, { pulse: true });
       });
+      return btn;
+    };
+
+    for (const item of execState.depOnList.slice(0, 2)) {
+      chipsWrap.appendChild(makeDepChip(item, "depends_on"));
+    }
+    for (const item of execState.activeDepByList.slice(0, 2)) {
+      chipsWrap.appendChild(makeDepChip(item, "depended_by"));
     }
 
-    const headRow = document.createElement("span");
-    headRow.className = "nb-head";
-
-    const idLabel = document.createElement("span");
-    idLabel.className = "nb-id-label mono";
-    idLabel.textContent = displayId ? `${displayId}  ·  话题本` : "话题本";
-
-    const isJustReflowed =
-      state.recentFlowMeta &&
-      state.recentFlowMeta.from === "done" &&
-      state.recentFlowMeta.to === "running" &&
-      bkt === "running" &&
-      normKey(state.recentFlowMeta.title) === normKey(titleText);
-
-    const badge = document.createElement("span");
-    badge.className = `nb-badge nb-badge--${isJustReflowed ? "pending" : bkt}`;
-    badge.textContent = isJustReflowed
-      ? "刚自已完成回流"
-      : isArchived
-        ? "已归档"
-        : bkt === "pending"
-          ? "待拍板"
-          : bkt === "running"
-            ? "工作中"
-            : "已完成";
-
-    headRow.append(idLabel, badge);
-
-    const titleEl = document.createElement("span");
-    titleEl.className = "nb-title";
-    titleEl.textContent = titleText;
-
-    const subEl = document.createElement("span");
-    subEl.className = "nb-subtitle";
-    subEl.textContent = isJustReflowed
-      ? `已展开 · 自「已完成」转回 · ${rowCount} 条核心脉络`
-      : `已展开 · ${rowCount} 条核心脉络`;
-
-    headerTrigger.append(headRow, titleEl, subEl);
-    headerRow.appendChild(headerTrigger);
-
-    if (!isArchived && bkt === "done" && !hasActiveDependents(topicObj)) {
-      const archBtn = document.createElement("button");
-      archBtn.type = "button";
-      archBtn.className = "topic-archive-btn topic-archive-btn--nb";
-      archBtn.title = "归档话题";
-      archBtn.setAttribute("aria-label", "归档此话题");
-      archBtn.textContent = "×";
-      archBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        archiveTopicLocally(topicObj);
-      });
-      headerRow.appendChild(archBtn);
+    if (chipsWrap.children.length > 0) {
+      rowsWrap.appendChild(chipsWrap);
     }
-
-    card.appendChild(headerRow);
-
-    const divider = document.createElement("hr");
-    divider.className = "nb-divider";
-    card.appendChild(divider);
 
     card.appendChild(rowsWrap);
-
-    // Option B Card Footer: Left Update Time + Right Clean Cobalt "打开对话 ›"
-    const footer = document.createElement("div");
-    footer.className = "nb-footer";
-
-    const updatedEl = document.createElement("span");
-    updatedEl.className = "nb-updated";
-    updatedEl.textContent = formatUpdatedFooter(topicObj.last_at_ts);
-
-    const footerActions = document.createElement("span");
-    footerActions.className = "nb-footer-actions";
-
-    if (isArchived && topicObj && topicObj._locally_archived) {
-      const restoreBtn = document.createElement("button");
-      restoreBtn.type = "button";
-      restoreBtn.className = "topic-restore-btn topic-restore-btn--nb";
-      restoreBtn.textContent = "恢复";
-      restoreBtn.title = "恢复到已完成";
-      restoreBtn.setAttribute("aria-label", "恢复此话题");
-      restoreBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        restoreTopicLocally(topicObj);
-      });
-      footerActions.appendChild(restoreBtn);
-    }
-
-    const locateBtn = document.createElement("button");
-    locateBtn.type = "button";
-    locateBtn.className = "nb-locate-btn";
-    locateBtn.textContent = "打开对话 ›";
-    locateBtn.title = "在主对话中聚焦此话题流";
-    locateBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      locateTopicInParent(topicObj, isArchived, locateBtn);
-    });
-    footerActions.appendChild(locateBtn);
-
-    footer.append(updatedEl, footerActions);
-    card.appendChild(footer);
-
     return card;
   }
 
@@ -3027,6 +3593,14 @@
       targetEl.classList.remove("is-focus-pulse");
       state.focusPulseTimer = null;
     }, 1050);
+  }
+
+  function isForestRowExpandable(forest, rowId) {
+    if (!forest || !rowId || !forest.rowByTopic || !forest.rowByTopic.has(rowId)) return false;
+    const row = forest.rowByTopic.get(rowId);
+    const ups = [...(forest.upstreamMap.get(rowId) || [])];
+    const downs = [...(forest.downstreamMap.get(rowId) || [])];
+    return collectTopicExecutionState(row.topic, ups, downs, false).expandable;
   }
 
   function jumpToTopicByName(nameOrId, opts) {
@@ -3057,8 +3631,16 @@
 
     if (targetId) {
       const matchedRow = state.forest.rowByTopic.get(targetId);
-      state.pinnedTopic = targetId;
-      state.pinnedTopicTitle = matchedRow ? matchedRow.title : null;
+      const canExpandTarget = isForestRowExpandable(state.forest, targetId);
+      if (canExpandTarget) {
+        state.pinnedTopic = targetId;
+        state.pinnedTopicTitle = matchedRow ? matchedRow.title : null;
+      } else {
+        // Never pin a non-expandable topic: doing so would permanently dim all other rows
+        // with no [⌄] toggle button to clear it. Scroll and pulse cleanly instead.
+        state.pinnedTopic = null;
+        state.pinnedTopicTitle = null;
+      }
       updatePipeHighlightAndGeometry();
       const targetEl = dom.pipeNodes
         ? (typeof dom.pipeNodes.querySelector === "function"
@@ -3072,14 +3654,14 @@
         if (typeof targetEl.scrollIntoView === "function") {
           targetEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
         }
-        if (withPulse) {
+        if (withPulse || !canExpandTarget) {
           triggerFocusPulse(targetEl);
         }
       }
       return true;
     }
 
-    // Fallback: check archived topics and open archive drawer + expand matching archived notebook
+    // Fallback: check archived topics and open reverse-chronological archive drawer + scroll/pulse
     const allTopics = (state.effectiveSnapshot && state.effectiveSnapshot.topics) || [];
     const archMatch = allTopics.find((t) => {
       if (!t || Physics.normalizeItemBucket(t) !== "archived") return false;
@@ -3088,9 +3670,11 @@
     });
     if (archMatch) {
       const archId = String(archMatch.id || archMatch.topic || archMatch.title);
+      state.pinnedTopic = null;
+      state.pinnedTopicTitle = null;
       state.archiveExpanded = true;
-      state.expandedArchivedTopic = archId;
       renderArchiveList(allTopics, state.liveCounts.archived);
+      updatePipeHighlightAndGeometry();
       const archEl = dom.archiveList
         ? Array.from(dom.archiveList.querySelectorAll(".archive-entry")).find(
             (el) => el.dataset && el.dataset.topic === archId
@@ -3535,10 +4119,19 @@
         parts.push("待拍板");
       }
     } else if (bkt === "running") {
+      const routerCue = topic.router_busy ? cleanText(topic.router_busy_cue || "Collie 处理中") : "";
       if (workers.length > 0) {
         const maxElapsed = Math.max(...workers.map((w) => Number(w.elapsed_sec) || 0));
         const dur = maxElapsed > 0 ? ` ${formatCompactDuration(maxElapsed)}` : "";
-        parts.push(`${workers.length} 运行${dur}`);
+        const workerPart = `${workers.length} 运行${dur}`;
+        parts.push(routerCue ? `${routerCue} · ${workerPart}` : workerPart);
+      } else if (routerCue) {
+        const busySec =
+          Number(topic.router_busy_elapsed_sec) ||
+          Number(topic.router_busy_since_sec) ||
+          0;
+        const busyDur = busySec > 0 ? ` ${formatCompactDuration(busySec)}` : "";
+        parts.push(`${routerCue}${busyDur}`);
       } else {
         parts.push("工作中");
       }
@@ -3619,9 +4212,20 @@
       state.pinnedTopic = remapped;
       if (!remapped) state.pinnedTopicTitle = null;
     }
+    if (state.pinnedTopic && !isForestRowExpandable(forest, state.pinnedTopic)) {
+      state.pinnedTopic = null;
+      state.pinnedTopicTitle = null;
+    }
     if (!state.pinnedTopic && state.autoExpandFirstPending && forest.rows.length > 0) {
-      state.pinnedTopic = forest.rows[0].id;
-      state.pinnedTopicTitle = forest.rows[0].title;
+      const firstExpRow = forest.rows.find((r) => {
+        const ups = [...(forest.upstreamMap.get(r.id) || [])];
+        const downs = [...(forest.downstreamMap.get(r.id) || [])];
+        return collectTopicExecutionState(r.topic, ups, downs, false).expandable;
+      });
+      if (firstExpRow) {
+        state.pinnedTopic = firstExpRow.id;
+        state.pinnedTopicTitle = firstExpRow.title;
+      }
       state.autoExpandFirstPending = false;
     }
     if (state.hoveredTopic && !forest.rowByTopic.has(state.hoveredTopic)) {
@@ -3645,7 +4249,10 @@
         const upstreams = [...(forest.upstreamMap.get(row.id) || [])];
         const downstreams = [...(forest.downstreamMap.get(row.id) || [])];
         const metaText = formatCollapsedMeta(row.topic, upstreams.length, downstreams.length);
-        const isExpanded = state.pinnedTopic === row.id;
+        const execState = collectTopicExecutionState(row.topic, upstreams, downstreams, false);
+        const hasExpand = execState.expandable;
+        const canArchive = row.bucket === "done" && !hasActiveDependents(row.topic);
+        const isExpanded = hasExpand && state.pinnedTopic === row.id;
 
         const activeDeps =
           row.bucket === "done" && Array.isArray(row.topic.depended_by_active)
@@ -3658,22 +4265,40 @@
         nodeEl.dataset.topic = row.id;
         nodeEl.dataset.depth = String(row.depth);
         nodeEl.dataset.bucket = row.bucket;
+        nodeEl.dataset.expandable = hasExpand ? "true" : "false";
         if (activeDeps.length > 0) {
           nodeEl.dataset.depPinned = "true";
         }
         nodeEl.style.setProperty("--depth", String(row.depth));
         nodeEl.setAttribute("role", "treeitem");
-        nodeEl.setAttribute("aria-expanded", String(isExpanded));
+        if (hasExpand) {
+          nodeEl.setAttribute("aria-expanded", String(isExpanded));
+        }
 
-        // Option B Collapsed Warm White Card: plain flex container + sibling <button> controls
+        // Warm White Row Card: plain flex container + sibling <button> controls
+        // Sibling 1: main topic row button -> immediately opens right-side Collie native topic drawer
+        // Sibling 2 (only when topic has workers/router_busy/timers/deps): 24x24 vector chevron <button>
+        // Sibling 3 (done & not active-dep pinned): hover/focus-revealed manual archive `×` button
         const rowWrap = document.createElement("div");
         rowWrap.className = "pipe-row";
+        if (hasExpand) {
+          rowWrap.classList.add("has-expand");
+        }
+        if (canArchive) {
+          rowWrap.classList.add("has-archive");
+        }
+        if (state.lastLocatedTopicId && state.lastLocatedTopicId === row.id) {
+          rowWrap.classList.add("is-active-topic");
+        }
 
         const triggerBtn = document.createElement("button");
         triggerBtn.type = "button";
         triggerBtn.className = "pipe-row-trigger";
-        triggerBtn.title = depTooltip ? `${row.title} · ${depTooltip}` : `${row.title} · 点击展开话题本`;
-        triggerBtn.setAttribute("aria-expanded", String(isExpanded));
+        triggerBtn.dataset.locateFeedback = "row";
+        triggerBtn.dataset.topicId = row.id;
+        triggerBtn.title = depTooltip
+          ? `${row.title} · ${depTooltip} · 点击打开右侧对话`
+          : `${row.title} · 点击打开右侧对话`;
 
         const rowMain = document.createElement("span");
         rowMain.className = "pipe-row-main";
@@ -3691,18 +4316,27 @@
 
         rowTop.append(dot, title);
 
+        if (row.bucket === "done" && row.topic && row.topic.unread === true) {
+          const unreadBadge = document.createElement("span");
+          unreadBadge.className = "unread-badge";
+          unreadBadge.textContent = "未读";
+          unreadBadge.title = "有未读的 Collie 新回复";
+          rowTop.appendChild(unreadBadge);
+        }
+
+        const locateHint = document.createElement("span");
+        locateHint.className = "row-locate-hint";
+        locateHint.setAttribute("aria-live", "polite");
+        locateHint.hidden = true;
+        rowTop.appendChild(locateHint);
+
         const metaEl = document.createElement("span");
         metaEl.className = "pipe-row-meta mono";
         metaEl.textContent = metaText;
 
         rowMain.append(rowTop, metaEl);
-
-        const chevron = document.createElement("span");
-        chevron.className = "pipe-chevron";
-        chevron.setAttribute("aria-hidden", "true");
-        chevron.textContent = "›";
-
         triggerBtn.appendChild(rowMain);
+
         if (activeDeps.length > 0) {
           const depBadge = document.createElement("span");
           depBadge.className = "dep-active-badge";
@@ -3710,11 +4344,58 @@
           depBadge.textContent = `被 ${activeDeps.length} 活跃依赖`;
           depBadge.title = depTooltip;
           triggerBtn.appendChild(depBadge);
+        } else if (row.bucket === "done" && row.topic && row.topic.pinned_by_active_dep === true) {
+          const depBadge = document.createElement("span");
+          depBadge.className = "dep-active-badge";
+          depBadge.dataset.depTone = "running";
+          depBadge.textContent = "被活跃依赖";
+          depBadge.title = "被活跃任务依赖，自动保留不归档";
+          triggerBtn.appendChild(depBadge);
         }
-        triggerBtn.appendChild(chevron);
+
+        triggerBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          locateTopicInParent(row.topic, false, triggerBtn, {
+            feedbackEl: rowWrap,
+            topicId: row.id,
+          });
+        });
         rowWrap.appendChild(triggerBtn);
 
-        if (row.bucket === "done" && !hasActiveDependents(row.topic)) {
+        const expandSelf = () => {
+          state.pinnedTopic = row.id;
+          state.pinnedTopicTitle = row.title;
+          updatePipeHighlightAndGeometry();
+        };
+        const collapseSelf = () => {
+          if (state.pinnedTopic === row.id) {
+            state.pinnedTopic = null;
+            state.pinnedTopicTitle = null;
+            updatePipeHighlightAndGeometry();
+          }
+        };
+
+        if (hasExpand) {
+          const expandBtn = document.createElement("button");
+          expandBtn.type = "button";
+          expandBtn.className = "pipe-expand-btn";
+          expandBtn.setAttribute("aria-expanded", String(isExpanded));
+          const expandLbl = isExpanded ? "收起 Subagent 状态" : "展开 Subagent 状态";
+          expandBtn.title = expandLbl;
+          expandBtn.setAttribute("aria-label", expandLbl);
+          expandBtn.appendChild(createExpandChevronSvg());
+          expandBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (state.pinnedTopic === row.id) {
+              collapseSelf();
+            } else {
+              expandSelf();
+            }
+          });
+          rowWrap.appendChild(expandBtn);
+        }
+
+        if (canArchive) {
           const archBtn = document.createElement("button");
           archBtn.type = "button";
           archBtn.className = "topic-archive-btn";
@@ -3728,23 +4409,6 @@
           rowWrap.appendChild(archBtn);
         }
 
-        const collapseSelf = () => {
-          if (state.pinnedTopic === row.id) {
-            state.pinnedTopic = null;
-            state.pinnedTopicTitle = null;
-            updatePipeHighlightAndGeometry();
-          }
-        };
-
-        const notebookEl = buildTopicNotebookElement(
-          row.topic,
-          upstreams,
-          downstreams,
-          false,
-          collapseSelf
-        );
-        notebookEl.hidden = !isExpanded;
-
         nodeEl.addEventListener("mouseenter", () => {
           if (state.hoveredTopic !== row.id) {
             state.hoveredTopic = row.id;
@@ -3757,14 +4421,24 @@
             updatePipeHighlightAndGeometry();
           }
         });
-        const expandSelf = () => {
-          state.pinnedTopic = row.id;
-          state.pinnedTopicTitle = row.title;
-          updatePipeHighlightAndGeometry();
-        };
-        triggerBtn.addEventListener("click", expandSelf);
 
-        nodeEl.append(rowWrap, notebookEl);
+        if (hasExpand) {
+          const notebookEl = buildTopicNotebookElement(
+            row.topic,
+            upstreams,
+            downstreams,
+            false,
+            execState
+          );
+          if (notebookEl) {
+            notebookEl.hidden = !isExpanded;
+            nodeEl.append(rowWrap, notebookEl);
+          } else {
+            nodeEl.append(rowWrap);
+          }
+        } else {
+          nodeEl.append(rowWrap);
+        }
         frag.appendChild(nodeEl);
       }
 
@@ -3785,16 +4459,22 @@
     const nodeEls = dom.pipeNodes.querySelectorAll(".pipe-node");
     for (const el of nodeEls) {
       const id = el.dataset.topic || "";
-      const isSelected = state.pinnedTopic === id;
+      const isExpandable = el.dataset.expandable === "true";
+      const isSelected = isExpandable && state.pinnedTopic === id;
       const inChain = chainNodes.has(id);
 
       el.classList.toggle("is-selected", isSelected);
       el.classList.toggle("is-dimmed", Boolean(state.pinnedTopic) && !inChain);
-      el.setAttribute("aria-expanded", String(isSelected));
+      if (isExpandable) {
+        el.setAttribute("aria-expanded", String(isSelected));
+      }
 
-      const rowBtn = el.querySelector(".pipe-row-trigger");
-      if (rowBtn) {
-        rowBtn.setAttribute("aria-expanded", String(isSelected));
+      const expandBtn = el.querySelector(".pipe-expand-btn");
+      if (expandBtn) {
+        expandBtn.setAttribute("aria-expanded", String(isSelected));
+        const expandLbl = isSelected ? "收起 Subagent 状态" : "展开 Subagent 状态";
+        expandBtn.title = expandLbl;
+        expandBtn.setAttribute("aria-label", expandLbl);
       }
 
       const nbEl = el.querySelector(".topic-notebook");
@@ -3868,7 +4548,27 @@
   }
 
   function renderArchiveList(allTopics, reportedArchivedCount) {
-    const archivedTopics = allTopics.filter((t) => t && Physics.normalizeItemBucket(t) === "archived");
+    const archivedSortTs = (t) => {
+      if (!t || typeof t !== "object") return 0;
+      const direct = Number(t.last_at_ts || t._last_at || 0);
+      if (Number.isFinite(direct) && direct > 0) return direct;
+      const rawIso = String(t.updated_at || t.last_activity_at || "").trim();
+      if (rawIso) {
+        const parsed = Date.parse(rawIso);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed / 1000;
+      }
+      return 0;
+    };
+    const archivedTopics = allTopics
+      .filter((t) => t && Physics.normalizeItemBucket(t) === "archived")
+      .slice()
+      .sort((a, b) => {
+        const dt = archivedSortTs(b) - archivedSortTs(a);
+        if (dt !== 0) return dt;
+        return String(a.title || a.topic || a.id || "").localeCompare(
+          String(b.title || b.topic || b.id || "")
+        );
+      });
     const archivedCount = Math.max(archivedTopics.length, Number(reportedArchivedCount) || 0);
     if (dom.countArchived) dom.countArchived.textContent = String(archivedCount);
 
@@ -3876,25 +4576,28 @@
     for (const t of archivedTopics) {
       const tid = String(t.id || t.topic || t.title);
       const titleText = t.title || t.topic || tid;
-      const isExp = state.expandedArchivedTopic === tid;
 
       const wrap = document.createElement("div");
       wrap.className = "archive-entry";
       wrap.dataset.topic = tid;
+      wrap.dataset.expandable = "false";
       if (t._locally_archived) {
         wrap.dataset.localArchived = "true";
       }
-      wrap.classList.toggle("is-expanded", isExp);
       wrap.setAttribute("role", "listitem");
 
       const rowWrap = document.createElement("div");
       rowWrap.className = "archive-row";
+      if (state.lastLocatedTopicId && state.lastLocatedTopicId === tid) {
+        rowWrap.classList.add("is-active-topic");
+      }
 
       const triggerBtn = document.createElement("button");
       triggerBtn.type = "button";
       triggerBtn.className = "archive-row-trigger";
-      triggerBtn.title = `${titleText} · 点击展开归档话题本`;
-      triggerBtn.setAttribute("aria-expanded", String(isExp));
+      triggerBtn.dataset.locateFeedback = "row";
+      triggerBtn.dataset.topicId = tid;
+      triggerBtn.title = `${titleText} · 点击打开右侧对话`;
 
       const left = document.createElement("span");
       left.className = "archive-row-left";
@@ -3907,14 +4610,20 @@
       title.className = "archive-item-title";
       title.textContent = titleText;
 
-      left.append(dot, title);
+      const locateHint = document.createElement("span");
+      locateHint.className = "row-locate-hint";
+      locateHint.setAttribute("aria-live", "polite");
+      locateHint.hidden = true;
 
-      const chev = document.createElement("span");
-      chev.className = "pipe-chevron";
-      chev.setAttribute("aria-hidden", "true");
-      chev.textContent = "›";
-
-      triggerBtn.append(left, chev);
+      left.append(dot, title, locateHint);
+      triggerBtn.appendChild(left);
+      triggerBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        locateTopicInParent(t, true, triggerBtn, {
+          feedbackEl: rowWrap,
+          topicId: tid,
+        });
+      });
       rowWrap.appendChild(triggerBtn);
 
       if (t._locally_archived) {
@@ -3931,23 +4640,7 @@
         rowWrap.appendChild(restoreBtn);
       }
 
-      const collapseArch = () => {
-        if (state.expandedArchivedTopic === tid) {
-          state.expandedArchivedTopic = null;
-          renderArchiveList(allTopics, reportedArchivedCount);
-        }
-      };
-
-      const nbEl = buildTopicNotebookElement(t, [], [], true, collapseArch);
-      nbEl.hidden = !isExp;
-
-      const expandArch = () => {
-        state.expandedArchivedTopic = tid;
-        renderArchiveList(allTopics, reportedArchivedCount);
-      };
-      triggerBtn.addEventListener("click", expandArch);
-
-      wrap.append(rowWrap, nbEl);
+      wrap.append(rowWrap);
       frag.appendChild(wrap);
     }
     if (dom.archiveList) {
@@ -4247,8 +4940,15 @@
     } else if (expandFirst) {
       state.autoExpandFirstPending = true;
       if (state.forest.rows.length > 0) {
-        state.pinnedTopic = state.forest.rows[0].id;
-        state.pinnedTopicTitle = state.forest.rows[0].title;
+        const firstExpRow = state.forest.rows.find((r) => {
+          const ups = [...(state.forest.upstreamMap.get(r.id) || [])];
+          const downs = [...(state.forest.downstreamMap.get(r.id) || [])];
+          return collectTopicExecutionState(r.topic, ups, downs, false).expandable;
+        });
+        if (firstExpRow) {
+          state.pinnedTopic = firstExpRow.id;
+          state.pinnedTopicTitle = firstExpRow.title;
+        }
         state.autoExpandFirstPending = false;
         updatePipeHighlightAndGeometry();
       }
@@ -4446,8 +5146,10 @@
       const msg = ev && ev.data;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "task-radar-set-theme" && VALID_THEMES.has(msg.theme)) {
+        state.hasInjectParent = true;
         applyTheme(msg.theme, false);
       } else if (msg.type === "task-radar-expanded") {
+        state.hasInjectParent = true;
         forceCanvasRepaint();
         if (typeof window.requestAnimationFrame === "function" && !state.reducedMotion) {
           window.requestAnimationFrame(() => {
@@ -4455,13 +5157,20 @@
           });
         }
       } else if (msg.type === "task-radar-snapshot" && msg.snapshot) {
+        state.hasInjectParent = true;
         setConnStatus("live");
         applyBackendSnapshot(msg.snapshot);
       } else if (msg.type === "task-radar-request-counts") {
+        state.hasInjectParent = true;
         notifyParentCounts();
+      } else if (msg.type === "task-radar-locate-result") {
+        state.hasInjectParent = true;
+        settleLocateRequest(String(msg.requestId || ""), msg);
       } else if (msg.type === "task-radar-set-tab") {
+        state.hasInjectParent = true;
         setBucketTab(msg.tab || null);
       } else if (msg.type === "task-radar-expand-topic" && msg.topic) {
+        state.hasInjectParent = true;
         jumpToTopicByName(msg.topic);
       }
     });
@@ -4480,6 +5189,9 @@
     enrichSnapshotDependencies,
     toggleDepDoneFilter,
     jumpToTopicByName,
+    locateTopicInDocument,
+    locateTopicInParent,
+    showLocateButtonFeedback,
     getLocalArchiveKey,
     readLocalArchivedMap,
     archiveTopicLocally,

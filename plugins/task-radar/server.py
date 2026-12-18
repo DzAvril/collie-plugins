@@ -11,8 +11,9 @@ Pure Python standard library only (`ThreadingHTTPServer`, runs cleanly under `py
   - `/_task_radar/sidebar.html`
   - `/_task_radar/static/*` (and `/_task_radar/<asset>` for relative sidebar assets)
 - Transparently reverse-proxies all other requests (HTTP + zero-buffered SSE + WebSocket/Upgrade)
-  to `upstream_url` (default `http://127.0.0.1:7788`, native Collie Hub) with automatic
-  failover to `fallback_upstream_url` (default `http://127.0.0.1:7788`).
+  to `upstream_url` (default `"auto"`, automatically chaining with any verified running loopback
+  Collie UI proxy plugin and falling back to `fallback_upstream_url` `http://127.0.0.1:7788`,
+  with loop protection via `X-Task-Radar-Hop` and `X-Task-Radar-Origin`).
 - Injects a single `<script src="/_task_radar/static/inject.js" defer></script>` before `</body>`
   ONLY on root HTML responses (`/` or `/index.html`, `200`, `text/html`, without `?native=1`).
 - Supports `--start-service`, `--stop-service`, `--restart-service`, and `--serve`
@@ -37,10 +38,11 @@ import sys
 import threading
 import time
 import uuid
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 # Support `python3 -I` isolated mode where script directory is omitted from sys.path
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -50,13 +52,29 @@ if str(_SCRIPT_DIR) not in sys.path:
 import collector  # noqa: E402
 import runtime_probe  # noqa: E402
 
-__version__ = "0.9.5"
+__version__ = "0.9.6"
 PLUGIN_VERSION = __version__
 PLUGIN_ID = "task-radar"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 17799
+AUTO_UPSTREAM_VALUE = "auto"
 DEFAULT_UPSTREAM_URL = "http://127.0.0.1:7788"
 DEFAULT_FALLBACK_UPSTREAM_URL = "http://127.0.0.1:7788"
+
+LOOP_HOP_HEADER = "X-Task-Radar-Hop"
+LOOP_ORIGIN_HEADER = "X-Task-Radar-Origin"
+SELF_MARKER_HEADER = "X-Task-Radar-Self"
+MAX_PROXY_HOPS = 2
+HARD_LOOP_ABORT_HOPS = 4
+AUTO_PROBE_TIMEOUT_SEC = 0.45
+AUTO_DISCOVERY_BUDGET_SEC = 2.0
+AUTO_PROBE_MAX_BYTES = 262144
+_COLLIE_HUB_SHELL_PATTERNS = (
+    re.compile(rb'id=["\']side-full["\']', re.IGNORECASE),
+    re.compile(rb'id=["\']nav-collie["\']', re.IGNORECASE),
+    re.compile(rb'id=["\']nav-auto["\']', re.IGNORECASE),
+    re.compile(rb'id=["\']side-plugins["\']', re.IGNORECASE),
+)
 
 DEFAULT_ACTIVE_INTERVAL = 1.5
 DEFAULT_IDLE_INTERVAL = 5.0
@@ -184,30 +202,453 @@ def _resolve_int(cfg: Dict[str, Any], key: str, default: int, lo: int, hi: int) 
         return default
 
 
+def is_auto_upstream(raw_url: Optional[str]) -> bool:
+    """Return True when `upstream_url` explicitly requests automatic loopback chaining."""
+    if raw_url is None:
+        return False
+    s = str(raw_url).strip().lower()
+    return s == "" or s == AUTO_UPSTREAM_VALUE
+
+
+def validate_strict_loopback_http_url(raw_url: Any) -> Optional[Tuple[str, int, str]]:
+    """Strictly validate an `http://` loopback-only URL without falling back to any default.
+
+    Returns `(norm_host, port, normalized_url)` ONLY for valid `http://` URLs targeting
+    `127.0.0.1`, `localhost`, or `[::1]` with no embedded credentials; returns `None` otherwise.
+    """
+    if not isinstance(raw_url, str):
+        return None
+    raw = raw_url.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port if parsed.port is not None else 80
+    except ValueError:
+        return None
+    if scheme != "http" or host not in LOOPBACK_HOSTS:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    norm_host = "127.0.0.1" if host == "localhost" else host
+    url_host = f"[{norm_host}]" if ":" in norm_host else norm_host
+    return norm_host, port, f"http://{url_host}:{port}"
+
+
 def parse_loopback_upstream(
     raw_url: Optional[str],
     default_url: str = DEFAULT_UPSTREAM_URL,
 ) -> Tuple[str, int, str]:
     """Parse and sanitize a loopback-only HTTP upstream URL (strips credentials/query/fragment)."""
     raw = (raw_url or default_url or "").strip()
+    validated = validate_strict_loopback_http_url(raw)
+    if validated is not None:
+        return validated
+    parsed_def = urlsplit(default_url)
+    def_host = (parsed_def.hostname or "127.0.0.1").lower()
+    def_port = parsed_def.port or 7788
+    def_url_host = f"[{def_host}]" if ":" in def_host else def_host
+    return def_host, def_port, f"http://{def_url_host}:{def_port}"
+
+
+def _is_within_dir(path: Path, root: Path) -> bool:
     try:
-        parsed = urlsplit(raw)
-        scheme = (parsed.scheme or "http").lower()
-        host = (parsed.hostname or "").lower()
-        port = parsed.port or (443 if scheme == "https" else 80)
-    except ValueError:
-        parsed_def = urlsplit(default_url)
-        def_host = (parsed_def.hostname or "127.0.0.1").lower()
-        def_port = parsed_def.port or 7788
-        return def_host, def_port, f"http://{def_host}:{def_port}"
-    if scheme != "http" or host not in LOOPBACK_HOSTS or not (1 <= port <= 65535):
-        parsed_def = urlsplit(default_url)
-        def_host = (parsed_def.hostname or "127.0.0.1").lower()
-        def_port = parsed_def.port or 7788
-        return def_host, def_port, f"http://{def_host}:{def_port}"
-    norm_host = "127.0.0.1" if host == "localhost" else host
-    url_host = f"[{norm_host}]" if ":" in norm_host else norm_host
-    return norm_host, port, f"http://{url_host}:{port}"
+        resolved = path.resolve()
+        resolved_root = root.resolve()
+        return resolved == resolved_root or str(resolved).startswith(str(resolved_root) + os.sep)
+    except OSError:
+        return False
+
+
+def _read_json_file_inside(path: Path, root: Path) -> Optional[Dict[str, Any]]:
+    if not _is_within_dir(path, root) or not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8")
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _read_collie_addr_port(collie_dir: Path) -> Optional[int]:
+    """Read native Collie Hub loopback port from `${COLLIE_DIR}/addr` if present."""
+    addr_file = collie_dir / "addr"
+    if not _is_within_dir(addr_file, collie_dir) or not addr_file.is_file():
+        return None
+    try:
+        raw = addr_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    candidate = raw if "://" in raw else f"http://{raw}"
+    parsed = validate_strict_loopback_http_url(candidate)
+    return parsed[1] if parsed is not None else None
+
+
+def _read_collie_plugin_discovery_state(collie_dir: Path) -> Tuple[str, Set[str]]:
+    """Read Collie's `default_web_plugin` and disabled plugin IDs strictly read-only.
+
+    Inspects `${COLLIE_DIR}/herd.db` (`kv.settings`, opened with `mode=ro` + `PRAGMA query_only=ON`)
+    first, then falls back to optional `${COLLIE_DIR}/plugins-state.json` / `${COLLIE_DIR}/config.json`.
+    """
+    default_web = ""
+    disabled: Set[str] = set()
+
+    db_path = collie_dir / "herd.db"
+    if _is_within_dir(db_path, collie_dir) and db_path.is_file():
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            uri = f"file:{quote(str(db_path.resolve()), safe='/')}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 500")
+            row = conn.execute("SELECT v FROM kv WHERE k = 'settings'").fetchone()
+            if row and row[0]:
+                settings = json.loads(row[0])
+                if isinstance(settings, dict):
+                    dw = str(settings.get("default_web_plugin") or settings.get("default_web") or "").strip()
+                    if dw:
+                        default_web = dw
+                    raw_dis = settings.get("disabled_plugins")
+                    if isinstance(raw_dis, list):
+                        for item in raw_dis:
+                            s = str(item or "").strip()
+                            if s:
+                                disabled.add(s)
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    for state_name in ("plugins-state.json", "config.json"):
+        st = _read_json_file_inside(collie_dir / state_name, collie_dir)
+        if not st:
+            continue
+        if not default_web:
+            dw = str(st.get("default_web_plugin") or st.get("default_web") or "").strip()
+            if dw:
+                default_web = dw
+        raw_dis = st.get("disabled") or st.get("disabled_plugins")
+        if isinstance(raw_dis, list):
+            for item in raw_dis:
+                s = str(item or "").strip()
+                if s:
+                    disabled.add(s)
+        plugins_map = st.get("plugins") if isinstance(st.get("plugins"), dict) else st
+        if isinstance(plugins_map, dict):
+            for pid, pinfo in plugins_map.items():
+                if not isinstance(pid, str) or not isinstance(pinfo, dict):
+                    continue
+                if pinfo.get("enabled") is False or pinfo.get("disabled") is True:
+                    disabled.add(pid.strip())
+
+    return default_web, disabled
+
+
+def _extract_loopback_port_url(raw_port: Any) -> Optional[str]:
+    if isinstance(raw_port, bool):
+        return None
+    try:
+        p = int(raw_port)
+    except (ValueError, TypeError):
+        return None
+    if 1024 <= p <= 65535:
+        return f"http://127.0.0.1:{p}"
+    return None
+
+
+def _resolve_plugin_config_path(
+    collie_dir: Path,
+    plugin_id: str,
+    raw_config_file: Any,
+) -> Optional[Path]:
+    default_cfg = collie_dir / plugin_id / "config.json"
+    if isinstance(raw_config_file, str) and raw_config_file.strip():
+        expanded = raw_config_file.strip()
+        expanded = expanded.replace("${COLLIE_DIR}", str(collie_dir)).replace("${COLLIE_HOME}", str(collie_dir))
+        if expanded.startswith("~/.collie/"):
+            expanded = str(collie_dir / expanded[len("~/.collie/") :])
+        cand = Path(expanded)
+        if cand.is_absolute() and _is_within_dir(cand, collie_dir):
+            return cand
+    return default_cfg if _is_within_dir(default_cfg, collie_dir) else None
+
+
+def _collect_plugin_loopback_candidates(
+    collie_dir: Path,
+    plugin_id: str,
+    manifest: Dict[str, Any],
+) -> List[Tuple[str, int, str]]:
+    """Collect strict loopback HTTP candidate URLs for a service plugin in priority order."""
+    raw_candidates: List[str] = []
+
+    # 1. Live runtime metadata (`<collie_dir>/<id>/runtime.json`)
+    rt = _read_json_file_inside(collie_dir / plugin_id / "runtime.json", collie_dir)
+    if rt:
+        if isinstance(rt.get("web_url"), str):
+            raw_candidates.append(rt["web_url"])
+        for pkey in ("port", "listen_port"):
+            u = _extract_loopback_port_url(rt.get(pkey))
+            if u:
+                raw_candidates.append(u)
+
+    # 2. Plugin config file (`<collie_dir>/<id>/config.json` or manifest `config_file`)
+    cfg_path = _resolve_plugin_config_path(collie_dir, plugin_id, manifest.get("config_file"))
+    cfg = _read_json_file_inside(cfg_path, collie_dir) if cfg_path is not None else None
+    if cfg:
+        if isinstance(cfg.get("web_url"), str):
+            raw_candidates.append(cfg["web_url"])
+        for pkey in ("listen_port", "port"):
+            u = _extract_loopback_port_url(cfg.get(pkey))
+            if u:
+                raw_candidates.append(u)
+
+    # 3. Manifest static `web_url`
+    if isinstance(manifest.get("web_url"), str):
+        raw_candidates.append(manifest["web_url"])
+
+    # 4. Manifest `config_schema` default `listen_port` / `port`
+    schema = manifest.get("config_schema")
+    if isinstance(schema, list):
+        for entry in schema:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("key") or "").strip() in ("listen_port", "port"):
+                u = _extract_loopback_port_url(entry.get("default"))
+                if u:
+                    raw_candidates.append(u)
+
+    out: List[Tuple[str, int, str]] = []
+    seen: Set[Tuple[str, int]] = set()
+    for raw in raw_candidates:
+        validated = validate_strict_loopback_http_url(raw)
+        if validated is None:
+            continue
+        key = (validated[0], validated[1])
+        if key not in seen:
+            seen.add(key)
+            out.append(validated)
+    return out
+
+
+def _is_collie_hub_ui_html(body: bytes) -> bool:
+    """Return True iff HTML carries Collie Hub root shell markers and no task-radar self marker."""
+    if not body or INJECT_SCRIPT_BASE.encode("utf-8") in body:
+        return False
+    return any(pat.search(body) is not None for pat in _COLLIE_HUB_SHELL_PATTERNS)
+
+
+def probe_collie_ui_proxy(
+    host: str,
+    port: int,
+    *,
+    instance_id: str = "",
+    timeout: float = AUTO_PROBE_TIMEOUT_SEC,
+) -> bool:
+    """Safely probe a loopback HTTP candidate to verify it serves the Collie Hub UI shell.
+
+    Uses a bounded read-only `GET /` (timeout <= 0.5s) with `X-Task-Radar-Hop: 1` loop guard.
+    Rejects non-loopback hosts, unreachable ports, non-200/non-HTML responses, standalone
+    non-Collie dashboard apps, and any response carrying `X-Task-Radar-Self` or self script tags.
+    """
+    norm_host = (host or "").strip().lower()
+    if norm_host not in LOOPBACK_HOSTS or not (1 <= port <= 65535):
+        return False
+    probe_timeout = max(0.05, min(float(timeout), 0.5))
+    deadline = time.monotonic() + probe_timeout
+    conn: Optional[http.client.HTTPConnection] = None
+    try:
+        conn = http.client.HTTPConnection(norm_host, port, timeout=probe_timeout)
+        headers: Dict[str, str] = {
+            "Host": _format_host_header(norm_host, port),
+            "Accept": "text/html",
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+            LOOP_HOP_HEADER: "1",
+        }
+        if instance_id:
+            headers[LOOP_ORIGIN_HEADER] = _sanitize_header_text(instance_id)
+        conn.request("GET", "/", headers=headers)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        if conn.sock is not None:
+            conn.sock.settimeout(rem)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return False
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        if "text/html" not in ctype:
+            return False
+        if (resp.getheader(SELF_MARKER_HEADER) or "").strip():
+            return False
+        chunks: List[bytes] = []
+        total_read = 0
+        while total_read < AUTO_PROBE_MAX_BYTES:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            if conn.sock is not None:
+                conn.sock.settimeout(rem)
+            chunk = resp.read1(min(16384, AUTO_PROBE_MAX_BYTES - total_read))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total_read += len(chunk)
+        raw = b"".join(chunks)
+        ce = (resp.getheader("Content-Encoding") or "").lower()
+        if "gzip" in ce and raw:
+            try:
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                raw = decomp.decompress(raw, AUTO_PROBE_MAX_BYTES * 2)
+            except Exception:
+                return False
+        return _is_collie_hub_ui_html(raw)
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def discover_collie_ui_proxy(
+    collie_dir: Path,
+    *,
+    listen_port: int,
+    fallback_port: int,
+    instance_id: str = "",
+    probe_timeout: float = AUTO_PROBE_TIMEOUT_SEC,
+) -> Optional[Tuple[Tuple[str, int, str], str]]:
+    """Discover a running peer loopback Collie UI reverse-proxy plugin under `${COLLIE_DIR}/plugins/`.
+
+    Checks Collie's configured `default_web_plugin` first (when != `task-radar`), then other
+    enabled `kind == "service"` plugins. Strictly enforces loopback-only URLs, skips
+    `listen_port` and `fallback_port` (native Hub), and verifies each candidate with a short
+    read-only HTML shell probe so standalone dashboard plugins are never chained.
+    """
+    plugins_root = collie_dir / "plugins"
+    if not _is_within_dir(plugins_root, collie_dir) or not plugins_root.is_dir():
+        return None
+
+    excluded_ports: Set[int] = {listen_port, fallback_port}
+    addr_port = _read_collie_addr_port(collie_dir)
+    if addr_port is not None:
+        excluded_ports.add(addr_port)
+
+    default_web, disabled_ids = _read_collie_plugin_discovery_state(collie_dir)
+
+    discovered_entries: List[Tuple[str, Dict[str, Any]]] = []
+    try:
+        children = sorted(plugins_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+
+    for pdir in children:
+        if not pdir.is_dir() or not _is_within_dir(pdir, collie_dir):
+            continue
+        if pdir.name == PLUGIN_ID:
+            continue
+        if (pdir / ".disabled").exists() or (pdir / "disabled").exists():
+            continue
+        manifest = _read_json_file_inside(pdir / "plugin.json", collie_dir)
+        if not manifest:
+            continue
+        plugin_id = str(manifest.get("id") or pdir.name).strip()
+        if not plugin_id or plugin_id == PLUGIN_ID or plugin_id in disabled_ids:
+            continue
+        if str(manifest.get("kind") or "").strip().lower() != "service":
+            continue
+        if manifest.get("enabled") is False or manifest.get("disabled") is True:
+            continue
+        meta = _read_json_file_inside(pdir / ".meta.json", collie_dir)
+        if meta and (meta.get("enabled") is False or meta.get("disabled") is True):
+            continue
+        discovered_entries.append((plugin_id, manifest))
+
+    if default_web and default_web != PLUGIN_ID:
+        discovered_entries.sort(key=lambda item: (0 if item[0] == default_web else 1, item[0]))
+
+    probed: Set[Tuple[str, int]] = set()
+    deadline = time.monotonic() + AUTO_DISCOVERY_BUDGET_SEC
+    for plugin_id, manifest in discovered_entries:
+        candidates = _collect_plugin_loopback_candidates(collie_dir, plugin_id, manifest)
+        for host, port, norm_url in candidates:
+            if port in excluded_ports:
+                continue
+            key = (host, port)
+            if key in probed:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                return None
+            probed.add(key)
+            if probe_collie_ui_proxy(
+                host,
+                port,
+                instance_id=instance_id,
+                timeout=min(probe_timeout, remaining),
+            ):
+                return (host, port, norm_url), plugin_id
+    return None
+
+
+def _inspect_loop_headers(headers: Any, self_instance_id: str) -> Tuple[bool, int, List[str]]:
+    """Inspect inbound `X-Task-Radar-Hop` and `X-Task-Radar-Origin` for proxy loop detection."""
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        hop_values = list(get_all(LOOP_HOP_HEADER) or [])
+        origin_values = list(get_all(LOOP_ORIGIN_HEADER) or [])
+    else:
+        raw_hop = headers.get(LOOP_HOP_HEADER)
+        raw_orig = headers.get(LOOP_ORIGIN_HEADER)
+        hop_values = [raw_hop] if raw_hop is not None else []
+        origin_values = [raw_orig] if raw_orig is not None else []
+
+    hop = 0
+    for raw in hop_values:
+        for tok in str(raw or "").split(","):
+            s = tok.strip()
+            if not s:
+                continue
+            if s.isdigit():
+                hop = max(hop, min(int(s), 100))
+            else:
+                hop = max(hop, MAX_PROXY_HOPS)
+
+    origins: List[str] = []
+    for raw in origin_values:
+        for tok in str(raw or "").split(","):
+            s = _sanitize_header_text(tok).strip()
+            if s and s not in origins:
+                origins.append(s)
+
+    origin_loop = bool(self_instance_id) and (self_instance_id in origins)
+    loop_detected = origin_loop or (hop >= MAX_PROXY_HOPS)
+    return loop_detected, hop, origins
+
+
+def _next_origin_header(inbound_origins: List[str], self_instance_id: str) -> str:
+    clean: List[str] = []
+    for tok in inbound_origins[-3:]:
+        s = _sanitize_header_text(tok).strip()
+        if s and s not in clean:
+            clean.append(s)
+    if self_instance_id and self_instance_id not in clean:
+        clean.append(self_instance_id)
+    return ",".join(clean)
 
 
 def _format_host_header(host: str, port: int) -> str:
@@ -371,6 +812,8 @@ def _build_upstream_headers(
     up_origin: str,
     is_websocket: bool = False,
     force_identity: bool = False,
+    hop_count: Optional[int] = None,
+    origin_value: Optional[str] = None,
 ) -> List[Tuple[str, str]]:
     """Build normalized, hop-by-hop-clean upstream request headers shared by HTTP and WebSocket."""
     extra_hop: Set[str] = set()
@@ -386,6 +829,7 @@ def _build_upstream_headers(
             if tok:
                 extra_hop.add(tok)
 
+    loop_hdrs_lower = {LOOP_HOP_HEADER.lower(), LOOP_ORIGIN_HEADER.lower()}
     merged: Dict[str, Tuple[str, str]] = {}
     for k, v in headers.items():
         clean_k = _sanitize_header_text(str(k)).strip()
@@ -393,7 +837,7 @@ def _build_upstream_headers(
         if not clean_k:
             continue
         kl = clean_k.lower()
-        if kl == "host" or kl in STRIP_FORWARD_HEADERS:
+        if kl == "host" or kl in STRIP_FORWARD_HEADERS or kl in loop_hdrs_lower:
             continue
         if is_websocket and kl.startswith("sec-websocket-"):
             pass
@@ -415,6 +859,11 @@ def _build_upstream_headers(
         if is_websocket and kl in ("connection", "upgrade"):
             continue
         out.append((orig_k, val))
+
+    if hop_count is not None:
+        out.append((LOOP_HOP_HEADER, str(max(1, int(hop_count)))))
+    if origin_value:
+        out.append((LOOP_ORIGIN_HEADER, _sanitize_header_text(origin_value)))
 
     if is_websocket:
         out.append(("Connection", "Upgrade"))
@@ -527,6 +976,8 @@ def _empty_degraded_snapshot() -> Dict[str, Any]:
         },
         "pulse": {
             "running_workers_count": 0,
+            "running_tasks_count": 0,
+            "router_busy_count": 0,
             "longest_running_sec": 0,
             "blocked_count": 0,
             "next_timer": None,
@@ -617,7 +1068,7 @@ class TaskRadarServer(ThreadingHTTPServer):
         self._sse_clients = 0
         self._sse_seq = 0
 
-        self.proxy_enabled = bool(upstream_url or fallback_upstream_url)
+        self.proxy_enabled = (upstream_url is not None) or (fallback_upstream_url is not None)
         self._raw_upstream_url = upstream_url
         self._raw_fallback_upstream_url = fallback_upstream_url
         self.explicit_cors_ports: Tuple[int, ...] = _parse_allowed_origin_ports(
@@ -628,20 +1079,47 @@ class TaskRadarServer(ThreadingHTTPServer):
 
         targets: List[Tuple[str, int, str]] = []
         seen: Set[Tuple[str, int]] = set()
+        self.upstream_mode: str = "standalone"
+        self.fallback_target: Optional[Tuple[str, int, str]] = None
+        self.auto_discovered_plugin: Optional[str] = None
+
         if self.proxy_enabled:
-            if upstream_url:
-                u = parse_loopback_upstream(upstream_url, DEFAULT_UPSTREAM_URL)
-                if u[1] != self.bound_port and (u[0], u[1]) not in seen:
-                    targets.append(u)
-                    seen.add((u[0], u[1]))
-            if fallback_upstream_url:
+            if is_auto_upstream(upstream_url) or (upstream_url is None and fallback_upstream_url is not None):
+                self.upstream_mode = "auto"
                 fb = parse_loopback_upstream(fallback_upstream_url, DEFAULT_FALLBACK_UPSTREAM_URL)
-                if fb[1] != self.bound_port and (fb[0], fb[1]) not in seen:
-                    targets.append(fb)
-                    seen.add((fb[0], fb[1]))
+                self.fallback_target = fb if fb[1] != self.bound_port else None
+                discovered = discover_collie_ui_proxy(
+                    self.collie_dir,
+                    listen_port=self.bound_port,
+                    fallback_port=fb[1],
+                    instance_id=self.instance_id,
+                )
+                if discovered is not None:
+                    peer_target, peer_plugin_id = discovered
+                    if peer_target[1] != self.bound_port:
+                        targets.append(peer_target)
+                        seen.add((peer_target[0], peer_target[1]))
+                        self.auto_discovered_plugin = peer_plugin_id
+                if self.fallback_target is not None and (self.fallback_target[0], self.fallback_target[1]) not in seen:
+                    targets.append(self.fallback_target)
+                    seen.add((self.fallback_target[0], self.fallback_target[1]))
+            else:
+                self.upstream_mode = "explicit"
+                if upstream_url:
+                    u = parse_loopback_upstream(upstream_url, DEFAULT_UPSTREAM_URL)
+                    if u[1] != self.bound_port and (u[0], u[1]) not in seen:
+                        targets.append(u)
+                        seen.add((u[0], u[1]))
+                if fallback_upstream_url:
+                    fb = parse_loopback_upstream(fallback_upstream_url, DEFAULT_FALLBACK_UPSTREAM_URL)
+                    self.fallback_target = fb if fb[1] != self.bound_port else None
+                    if self.fallback_target is not None and (fb[0], fb[1]) not in seen:
+                        targets.append(fb)
+                        seen.add((fb[0], fb[1]))
+
         self.upstream_targets: List[Tuple[str, int, str]] = targets
         self.upstream_url: str = targets[0][2] if targets else ""
-        self.fallback_upstream_url: str = targets[1][2] if len(targets) > 1 else ""
+        self.fallback_upstream_url: str = self.fallback_target[2] if self.fallback_target is not None else ""
         self.allowed_origin_ports: Set[int] = (
             {self.bound_port} | {t[1] for t in targets} | set(self.explicit_cors_ports)
         )
@@ -802,7 +1280,7 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
 
     def _health_payload(self) -> Dict[str, Any]:
         srv = self.server
-        return {
+        payload: Dict[str, Any] = {
             "ok": True,
             "plugin": PLUGIN_ID,
             "version": __version__,
@@ -814,10 +1292,12 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
             "uptime_sec": max(0, int(time.time() - srv.started_at)),
             "read_only": True,
             "proxy_mode": srv.proxy_enabled,
+            "upstream_mode": srv.upstream_mode,
             "upstream": srv.upstream_url,
             "fallback_upstream": srv.fallback_upstream_url,
             "sse_clients": srv.sse_client_count(),
         }
+        return payload
 
     def _handle_sse(self) -> None:
         srv = self.server
@@ -917,7 +1397,11 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
 
         sub = path[len(INTERNAL_PREFIX) :] or "/"
         if sub in ("/health", "/api/health"):
-            self._send_json(200, self._health_payload())
+            self._send_json(
+                200,
+                self._health_payload(),
+                extra_headers=[(SELF_MARKER_HEADER, self.server.instance_id)],
+            )
             return True
 
         if sub == "/api/snapshot":
@@ -958,7 +1442,11 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
         path = parsed.path or "/"
 
         if path == "/api/health":
-            self._send_json(200, self._health_payload())
+            self._send_json(
+                200,
+                self._health_payload(),
+                extra_headers=[(SELF_MARKER_HEADER, self.server.instance_id)],
+            )
             return
 
         if path == "/api/snapshot":
@@ -1136,16 +1624,40 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
             return rebuilt, True
         return self.path, path == "/manifest.webmanifest"
 
+    def _select_upstream_targets(self) -> Tuple[List[Tuple[str, int, str]], int, str, bool]:
+        """Select upstream targets while enforcing `X-Task-Radar-Hop` / `X-Task-Radar-Origin` loop protection.
+
+        When a proxy loop is detected (`X-Task-Radar-Origin` matches our own `instance_id` or
+        `X-Task-Radar-Hop >= 2`), immediately bypasses the primary upstream and routes directly
+        to `fallback_upstream_url`.
+        """
+        loop_detected, inbound_hop, inbound_origins = _inspect_loop_headers(
+            self.headers, self.server.instance_id
+        )
+        out_hop = inbound_hop + 1
+        out_origin = _next_origin_header(inbound_origins, self.server.instance_id)
+        if inbound_hop >= HARD_LOOP_ABORT_HOPS:
+            return [], out_hop, out_origin, True
+        if loop_detected:
+            fb = self.server.fallback_target
+            if fb is not None:
+                return [fb], out_hop, out_origin, True
+            return [], out_hop, out_origin, True
+        return list(self.server.upstream_targets), out_hop, out_origin, False
+
     def _handle_websocket_tunnel(self) -> None:
         if "\r" in self.path or "\n" in self.path:
             self.close_connection = True
             self._send_json(400, {"error": "invalid_path"})
             return
 
-        targets = self.server.upstream_targets
+        targets, out_hop, out_origin, loop_detected = self._select_upstream_targets()
         if not targets:
             self.close_connection = True
-            self._send_json(502, {"error": "no_upstream_configured"})
+            if loop_detected:
+                self._send_json(508, {"error": "proxy_loop_detected"})
+            else:
+                self._send_json(502, {"error": "no_upstream_configured"})
             return
 
         up_sock: Optional[socket.socket] = None
@@ -1178,6 +1690,8 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
                 up_origin=up_origin,
                 is_websocket=True,
                 force_identity=False,
+                hop_count=out_hop,
+                origin_value=out_origin,
             )
             lines = [f"{self.command} {self.path} HTTP/1.1\r\n"]
             for k, v in fwd_list:
@@ -1229,8 +1743,10 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
         Once `conn.connect()` succeeds, NEVER fails over or replays the request (especially
         non-idempotent mutating methods POST/PUT/DELETE/PATCH) to a fallback upstream.
         """
-        targets = self.server.upstream_targets
+        targets, out_hop, out_origin, loop_detected = self._select_upstream_targets()
         req_path = upstream_path if upstream_path is not None else self.path
+        if not targets:
+            return None, None, None, "proxy_loop_detected" if loop_detected else "no_upstream_configured"
         last_err = "no_upstream_configured"
 
         connected_conn: Optional[http.client.HTTPConnection] = None
@@ -1272,6 +1788,8 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
             up_origin=up_origin,
             is_websocket=False,
             force_identity=force_identity,
+            hop_count=out_hop,
+            origin_value=out_origin,
         )
         fwd_headers: Dict[str, str] = dict(fwd_list)
         if body or method.upper() in NON_IDEMPOTENT_METHODS:
@@ -1352,13 +1870,16 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
             upstream_path=upstream_path,
         )
         if conn is None or resp is None:
-            self._send_json(
-                502,
-                {
-                    "error": "upstream_unavailable",
-                    "detail": f"Cannot reach Collie upstream ({err_detail})",
-                },
-            )
+            if err_detail == "proxy_loop_detected":
+                self._send_json(508, {"error": "proxy_loop_detected"})
+            else:
+                self._send_json(
+                    502,
+                    {
+                        "error": "upstream_unavailable",
+                        "detail": f"Cannot reach Collie upstream ({err_detail})",
+                    },
+                )
             return
 
         try:
@@ -1435,12 +1956,14 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
                         "date",
                         "cache-control",
                         "pragma",
+                        SELF_MARKER_HEADER.lower(),
                     ):
                         continue
                     self.send_header(k, v)
                 self.send_header("Content-Length", str(len(injected)))
                 self.send_header("Cache-Control", STATIC_NO_STORE_CACHE_CONTROL)
                 self.send_header("Pragma", "no-cache")
+                self.send_header(SELF_MARKER_HEADER, self.server.instance_id)
                 self.end_headers()
                 self.wfile.write(injected)
                 self.wfile.flush()
@@ -1567,9 +2090,11 @@ class TaskRadarHandler(BaseHTTPRequestHandler):
             self.send_response(resp.status, resp.reason)
             for k, v in resp.getheaders():
                 kl = k.lower()
-                if kl in resp_hop or kl in ("server", "date"):
+                if kl in resp_hop or kl in ("server", "date", SELF_MARKER_HEADER.lower()):
                     continue
                 self.send_header(k, v)
+            if self._is_main_html_path() and "text/html" in resp_ct:
+                self.send_header(SELF_MARKER_HEADER, self.server.instance_id)
 
             if has_no_body:
                 if cl_hdr is None and resp.status not in (204, 304) and method != "HEAD":
@@ -1692,10 +2217,18 @@ def serve_foreground(
     lb_days = lookback_days if lookback_days is not None else _resolve_int(
         cfg, "lookback_days", DEFAULT_LOOKBACK_DAYS, 1, 90
     )
-    _, _, up_url = parse_loopback_upstream(
-        upstream_url if upstream_url is not None else str(cfg.get("upstream_url") or DEFAULT_UPSTREAM_URL),
-        DEFAULT_UPSTREAM_URL,
-    )
+    if upstream_url is not None:
+        raw_up = str(upstream_url).strip()
+    elif "upstream_url" in cfg:
+        raw_up = str(cfg.get("upstream_url") if cfg.get("upstream_url") is not None else "").strip()
+    else:
+        raw_up = AUTO_UPSTREAM_VALUE
+
+    if is_auto_upstream(raw_up):
+        up_arg = AUTO_UPSTREAM_VALUE
+    else:
+        _, _, up_arg = parse_loopback_upstream(raw_up, DEFAULT_UPSTREAM_URL)
+
     _, _, fb_url = parse_loopback_upstream(
         fallback_upstream_url
         if fallback_upstream_url is not None
@@ -1726,7 +2259,7 @@ def serve_foreground(
         active_interval=act_iv,
         idle_interval=idle_iv,
         lookback_days=lb_days,
-        upstream_url=up_url,
+        upstream_url=up_arg,
         fallback_upstream_url=fb_url,
         allowed_origin_ports=cors_ports,
     )
@@ -1742,6 +2275,7 @@ def serve_foreground(
                 "pid": my_pid,
                 "port": server.bound_port,
                 "instance_id": instance_id,
+                "upstream_mode": server.upstream_mode,
                 "upstream_url": server.upstream_url,
                 "fallback_upstream_url": server.fallback_upstream_url,
                 "started_at": server.started_at,
@@ -1753,7 +2287,8 @@ def serve_foreground(
     )
     _log(
         f"serving proxy on http://{DEFAULT_HOST}:{server.bound_port}/ -> "
-        f"{server.upstream_url} (fallback {server.fallback_upstream_url}, pid={my_pid})",
+        f"{server.upstream_url} [mode={server.upstream_mode}] "
+        f"(fallback {server.fallback_upstream_url}, pid={my_pid})",
         data_dir,
     )
 
@@ -1842,10 +2377,11 @@ def start_service(home: Optional[Path] = None, port_override: Optional[int] = No
             return 1
         ok, hdata = _probe_health(port, timeout=0.5)
         if ok and int(hdata.get("pid") or 0) == proc.pid:
+            mode_tag = f" [{hdata.get('upstream_mode')}]" if hdata.get("upstream_mode") else ""
             _log(f"start_service ok (pid={proc.pid}, port={port})", data_dir)
             print(
                 f"Started task-radar proxy service (PID={proc.pid}, "
-                f"http://{DEFAULT_HOST}:{port}/ -> {hdata.get('upstream') or DEFAULT_UPSTREAM_URL})"
+                f"http://{DEFAULT_HOST}:{port}/ -> {hdata.get('upstream') or DEFAULT_UPSTREAM_URL}{mode_tag})"
             )
             return 0
         time.sleep(0.12)
@@ -1920,7 +2456,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--port", type=int, default=None, help="Loopback listen port on 127.0.0.1")
     parser.add_argument("--data-dir", type=str, default=None, help="Runtime data directory (daemon.pid / runtime.json / log)")
     parser.add_argument("--collie-dir", type=str, default=None, help="Read-only Collie data directory (default ~/.collie)")
-    parser.add_argument("--upstream", type=str, default=None, help="Primary loopback upstream URL (default http://127.0.0.1:7788)")
+    parser.add_argument("--upstream", type=str, default=None, help="Primary loopback upstream URL or 'auto' (default 'auto')")
     parser.add_argument("--fallback-upstream", type=str, default=None, help="Fallback loopback upstream URL (default http://127.0.0.1:7788)")
     args = parser.parse_args(argv)
 

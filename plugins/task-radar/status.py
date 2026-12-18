@@ -125,7 +125,9 @@ def main() -> int:
                 uptime_sec = 0
             sse_clients = int(health_data.get("sse_clients") or 0)
             upstream = str(health_data.get("upstream") or runtime_meta.get("upstream_url") or "").strip()
-            chain_hint = f" -> {upstream}" if upstream else ""
+            upstream_mode = str(health_data.get("upstream_mode") or runtime_meta.get("upstream_mode") or "").strip()
+            mode_suffix = f" [{upstream_mode}]" if upstream_mode else ""
+            chain_hint = f" -> {upstream}{mode_suffix}" if upstream else ""
             payload: Dict[str, Any] = {
                 "state": "running",
                 "summary": f"Running on {web_url}{chain_hint} (SSE {sse_clients}, ?native=1 bypass)",
@@ -133,6 +135,10 @@ def main() -> int:
                 "pid": hpid,
                 "version": version,
             }
+            if upstream:
+                payload["upstream"] = upstream
+            if upstream_mode:
+                payload["upstream_mode"] = upstream_mode
             if uptime_sec > 0:
                 payload["uptime_sec"] = uptime_sec
             return _emit(payload, 0)

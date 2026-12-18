@@ -1,6 +1,6 @@
 {
   "listen_port": 17799,
-  "upstream_url": "http://127.0.0.1:7788",
+  "upstream_url": "auto",
   "fallback_upstream_url": "http://127.0.0.1:7788",
   "lookback_days": 7,
   "sse_active_interval_sec": 1.5,

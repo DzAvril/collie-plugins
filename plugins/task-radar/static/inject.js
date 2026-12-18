@@ -1,5 +1,5 @@
 /**
- * task-radar v0.9.5 · Collie Live Left-Sidebar Zero-Destruction Mutual-Fold Injector
+ * task-radar v0.9.6 · Collie Live Left-Sidebar Zero-Destruction Mutual-Fold Injector
  *
  * Verified against live Collie Hub DOM (`http://127.0.0.1:7788/`):
  *   aside.side > #side-full
@@ -32,7 +32,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, () => {
   "use strict";
 
-  const PLUGIN_VERSION = "0.9.5";
+  const PLUGIN_VERSION = "0.9.6";
   const VERSION = PLUGIN_VERSION;
   const LOCAL_ARCHIVE_STORAGE_KEY = "taskRadar.archivedTopics.v1";
   const LOCAL_ARCHIVE_TTL_MS = 30 * 86400 * 1000;
@@ -244,6 +244,7 @@
       if (!item || typeof item !== "object") continue;
       const bkt = String(item.bucket || "").toLowerCase();
       if (bkt !== "done" && bkt !== "done_unarchived") continue;
+      if (item.pinned_by_active_dep) continue;
       const k = _normMatchKey(item.title || item.topic || "") || _cleanText(item.id || "");
       const rec =
         k &&
@@ -335,10 +336,136 @@
     }
   }
 
+  function _getRowAttr(el, dataKey, attrName) {
+    if (!el) return "";
+    const dsVal = el.dataset && dataKey ? el.dataset[dataKey] : "";
+    if (dsVal) return _cleanText(dsVal);
+    if (typeof el.getAttribute === "function" && attrName) {
+      return _cleanText(el.getAttribute(attrName) || "");
+    }
+    return "";
+  }
+
+  function _isNavCollieActive(el) {
+    if (!el) return false;
+    const aria = typeof el.getAttribute === "function" ? _cleanText(el.getAttribute("aria-current") || "") : "";
+    return aria === "page" || _hasClass(el, "on") || _hasClass(el, "active");
+  }
+
+  function _isInsideInertSubtree(el) {
+    let cur = el;
+    while (cur) {
+      if (cur.inert === true) return true;
+      if (typeof cur.hasAttribute === "function" && cur.hasAttribute("inert")) return true;
+      cur = cur.parentElement || null;
+    }
+    return false;
+  }
+
+  function _matchCollieThreadRow(rows, rootId, idCandidates, normTitle) {
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+
+    const extractIds = (r) => ({
+      pick: _getRowAttr(r, "thPick", "data-th-pick"),
+      threadRoot: _getRowAttr(r, "threadRoot", "data-thread-root"),
+      rootAttr: _getRowAttr(r, "rootId", "data-root-id"),
+      latest: _getRowAttr(r, "thLatest", "data-th-latest"),
+      focus: _getRowAttr(r, "thFocus", "data-th-focus"),
+      dataId: _getRowAttr(r, "id", "data-id"),
+    });
+
+    // Pass 1a: Exact rootId match against primary thread root attributes
+    if (rootId) {
+      for (const r of rows) {
+        const ids = extractIds(r);
+        if (
+          ids.pick === rootId ||
+          ids.threadRoot === rootId ||
+          ids.rootAttr === rootId ||
+          ids.dataId === rootId
+        ) {
+          return { row: r, ids };
+        }
+      }
+    }
+
+    // Pass 1b: Exact match of any candidate ID (rootId / latest entryId / pending entryId)
+    if (idCandidates.length > 0) {
+      const idSet = new Set(idCandidates);
+      for (const r of rows) {
+        const ids = extractIds(r);
+        if (
+          (ids.pick && idSet.has(ids.pick)) ||
+          (ids.latest && idSet.has(ids.latest)) ||
+          (ids.focus && idSet.has(ids.focus)) ||
+          (ids.threadRoot && idSet.has(ids.threadRoot)) ||
+          (ids.rootAttr && idSet.has(ids.rootAttr)) ||
+          (ids.dataId && idSet.has(ids.dataId))
+        ) {
+          return { row: r, ids };
+        }
+      }
+    }
+
+    // Pass 2: Exact normalized title match against data-th-topic, child .th-pop-title (text / title), or row title attr
+    if (normTitle) {
+      for (const r of rows) {
+        const thTopic = _getRowAttr(r, "thTopic", "data-th-topic");
+        const titleEl = _queryOne(r, ".th-pop-title");
+        const titleElText = _cleanText(titleEl ? titleEl.textContent : "");
+        const titleElAttr =
+          titleEl && typeof titleEl.getAttribute === "function"
+            ? _cleanText(titleEl.getAttribute("title") || "")
+            : "";
+        const rowTitleAttr =
+          typeof r.getAttribute === "function" ? _cleanText(r.getAttribute("title") || "") : "";
+        const rowTitleBase = rowTitleAttr ? _cleanText(rowTitleAttr.split(" · ")[0]) : "";
+
+        const titleCandidates = [thTopic, titleElText, titleElAttr, rowTitleAttr, rowTitleBase];
+        for (const cand of titleCandidates) {
+          if (cand && _normMatchKey(cand) === normTitle) {
+            return { row: r, ids: extractIds(r) };
+          }
+        }
+      }
+
+      // Pass 3: Bounded prefix match when .th-pop-title is visibly ellipsized
+      if (normTitle.length >= 4) {
+        for (const r of rows) {
+          const titleEl = _queryOne(r, ".th-pop-title");
+          const rawTitle = _cleanText(titleEl ? titleEl.textContent : "");
+          if (rawTitle && (rawTitle.endsWith("…") || rawTitle.endsWith("..."))) {
+            const stripped = rawTitle.replace(/(?:…|\.{3})+$/, "");
+            const normPrefix = _normMatchKey(stripped);
+            if (normPrefix.length >= 4 && normTitle.startsWith(normPrefix)) {
+              return { row: r, ids: extractIds(r) };
+            }
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function _resolveThreadClickTarget(row) {
+    if (!row) return null;
+    const tag = String(row.tagName || "").toUpperCase();
+    if (
+      tag === "BUTTON" ||
+      _hasClass(row, "th-pop-item") ||
+      Boolean(_getRowAttr(row, "thPick", "data-th-pick"))
+    ) {
+      return row;
+    }
+    return _queryOne(row, "button.th-pop-item, button[data-th-pick], .th-pop-item") || row;
+  }
+
   /**
    * Locate a topic in the Collie main chat via zero-destruction native interaction:
-   * 1. Scroll to newest matching main-chat message (`[data-id]`, `[data-entry-id]`).
-   * 2. Fallback to `#collie-threads-list` item or `#nav-collie`.
+   * 1. Prefer clicking the matching `#collie-threads-list .th-pop-item` button (opens Collie's native thread drawer).
+   * 2. Fallback to scrolling `.msg[data-id]` / `.event[data-id]` / `[data-entry-id]` into view.
+   * 3. Fallback to clicking `#nav-collie` only if not already on the main chat view.
    */
   function locateTopicInMainChat(doc, win, payload) {
     if (!doc || !payload || typeof payload !== "object") {
@@ -347,17 +474,92 @@
     const topic = _cleanText(payload.topic || "");
     const rootId = _cleanText(payload.rootId || payload.root_id || "");
     const entryId = _cleanText(payload.entryId || payload.entry_id || "");
+    const pendingEntryId = _cleanText(payload.pendingEntryId || payload.pending_entry_id || "");
     const normTitle = _normMatchKey(topic);
+    const idCandidates = [];
+    for (const cid of [rootId, entryId, pendingEntryId]) {
+      if (cid && !idCandidates.includes(cid)) idCandidates.push(cid);
+    }
 
-    // Tier 1: Scroll main-chat message matching entryId or rootId directly into view
-    const targetIds = [entryId, rootId].filter(Boolean);
-    for (const tid of targetIds) {
+    const navCollie =
+      typeof doc.getElementById === "function" ? doc.getElementById("nav-collie") : null;
+    let navSwitched = false;
+    const ensureNavCollieActive = () => {
+      if (navCollie && !_isNavCollieActive(navCollie) && typeof navCollie.click === "function") {
+        navCollie.click();
+        navSwitched = true;
+      }
+    };
+
+    const collectThreadRows = () => {
+      const listEl =
+        typeof doc.getElementById === "function" ? doc.getElementById("collie-threads-list") : null;
+      if (!listEl) return { listEl: null, rows: [] };
+      const rawRows = _queryAll(
+        listEl,
+        ".th-pop-item[data-th-pick], .th-pop-item, [data-th-pick], [data-thread-root], [data-root-id]"
+      );
+      const seen = new Set();
+      const rows = [];
+      for (const r of rawRows) {
+        if (r && !seen.has(r)) {
+          seen.add(r);
+          rows.push(r);
+        }
+      }
+      return { listEl, rows };
+    };
+
+    // Tier 1 (Primary): Native `#collie-threads-list .th-pop-item` click -> opens Collie thread drawer
+    let { listEl: threadsList, rows } = collectThreadRows();
+    if (rows.length === 0 && navCollie && !_isNavCollieActive(navCollie)) {
+      ensureNavCollieActive();
+      ({ listEl: threadsList, rows } = collectThreadRows());
+    }
+    if (threadsList && rows.length > 0) {
+      let matched = _matchCollieThreadRow(rows, rootId, idCandidates, normTitle);
+      if (matched && matched.row) {
+        if (navCollie && !_isNavCollieActive(navCollie)) {
+          ensureNavCollieActive();
+          const refreshed = collectThreadRows();
+          if (refreshed.listEl && refreshed.rows.length > 0) {
+            threadsList = refreshed.listEl;
+            matched = _matchCollieThreadRow(refreshed.rows, rootId, idCandidates, normTitle) || matched;
+          }
+        }
+        if (_isInsideInertSubtree(matched.row)) {
+          const inactiveToggle = _queryOne(
+            threadsList,
+            '[data-th-inactive-toggle][aria-expanded="false"]'
+          );
+          if (inactiveToggle && typeof inactiveToggle.click === "function") {
+            inactiveToggle.click();
+          }
+        }
+        const clickTarget = _resolveThreadClickTarget(matched.row);
+        if (clickTarget && typeof clickTarget.click === "function") {
+          clickTarget.click();
+          return {
+            ok: true,
+            method: "collie-thread-item",
+            topic,
+            rootId: matched.ids.pick || matched.ids.threadRoot || matched.ids.rootAttr || rootId,
+            entryId: entryId || matched.ids.latest || matched.ids.focus || "",
+          };
+        }
+      }
+    }
+
+    // Tier 2 (Fallback): Scroll matching main-chat message/event element into view
+    for (const tid of idCandidates) {
       const escapedTid = _cssEscape(tid);
       const candidates = [
         ..._queryAll(doc, `.msg[data-id="${escapedTid}"]`),
+        ..._queryAll(doc, `.event[data-id="${escapedTid}"]`),
         ..._queryAll(doc, `[data-entry-id="${escapedTid}"]`),
       ];
       if (candidates.length > 0) {
+        ensureNavCollieActive();
         const msgEl = candidates[candidates.length - 1];
         if (typeof msgEl.scrollIntoView === "function") {
           msgEl.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -367,36 +569,11 @@
       }
     }
 
-    // Tier 2: Native `#collie-threads-list` fallback
-    const threadsList =
-      typeof doc.getElementById === "function" ? doc.getElementById("collie-threads-list") : null;
-    if (threadsList) {
-      const rows = _queryAll(threadsList, ".th-pop-item[data-th-pick], [data-thread-root], [data-root-id], .th-pop-item");
-      const matchedRow = rows.find((r) => {
-        const rid =
-          (r.dataset && (r.dataset.thPick || r.dataset.threadRoot || r.dataset.rootId || r.dataset.id)) ||
-          (typeof r.getAttribute === "function" &&
-            (r.getAttribute("data-th-pick") ||
-              r.getAttribute("data-thread-root") ||
-              r.getAttribute("data-root-id"))) ||
-          "";
-        if (rootId && _cleanText(rid) === rootId) return true;
-        if (normTitle && _normMatchKey(_cleanText(r.textContent || "")) === normTitle) return true;
-        return false;
-      });
-      if (matchedRow) {
-        const clickTarget = _queryOne(matchedRow, "button") || matchedRow;
-        if (typeof clickTarget.click === "function") {
-          clickTarget.click();
-          return { ok: true, method: "collie-thread-item", topic };
-        }
-      }
+    // Tier 3 (Last-resort fallback): Switch to `#nav-collie` only when leaving another view
+    if (navSwitched) {
+      return { ok: true, method: "nav-collie", topic };
     }
-
-    // Tier 3: Ensure main chat route (`#nav-collie`) is active
-    const navCollie =
-      typeof doc.getElementById === "function" ? doc.getElementById("nav-collie") : null;
-    if (navCollie && typeof navCollie.click === "function") {
+    if (navCollie && !_isNavCollieActive(navCollie) && typeof navCollie.click === "function") {
       navCollie.click();
       return { ok: true, method: "nav-collie", topic };
     }
@@ -785,7 +962,12 @@
           applyCounts(msg.counts);
         } else if (msg.type === "task-radar-locate-topic") {
           const res = locateTopicInMainChat(doc, win, msg);
-          postToIframe(Object.assign({ type: "task-radar-locate-result" }, res));
+          postToIframe(
+            Object.assign(
+              { type: "task-radar-locate-result", requestId: String(msg.requestId || "") },
+              res
+            )
+          );
         }
       });
     }

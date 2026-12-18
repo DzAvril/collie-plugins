@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "id": "task-radar",
-  "name": "Flock Overview (Task Radar)",
-  "subtitle": "Loopback reverse proxy and collapsible left-sidebar meadow overview, runtime pulse strip, and topic notebooks",
-  "description": "Loopback-only (127.0.0.1:17799) transparent reverse proxy and collapsible left-sidebar situation radar for Collie Hub. Forwards HTTP/SSE/WebSocket traffic with pre-connect failover and ?native=1 bypass, while reading herd.db strictly read-only (mode=ro + PRAGMA query_only=ON) to render an ink-line herding meadow, runtime pulse strip, and topic notebooks.",
+  "name": "牧群总览",
+  "subtitle": "左侧可折叠墨线牧场态势栏：一眼看清待拍板、Swarm 实时战况与全局脉搏",
+  "description": "零依赖、纯只读的 Collie 左侧态势总览插件：以极简墨线牧场画布（1:1 云朵小羊 + 边牧实时赶羊跃栏）呈现待拍板、工作中与已完成三态全局；自带实时运行脉搏条（在跑数、下个定时、今日战果），点击话题一步直达右侧对话，展开即可透视 Subagent/Swarm 实时执行态与节点耗时；支持零配置自动串联同机其他 UI 反代插件（装完即共存），严格只读 herd.db、零数据外传、支持 ?native=1 随时回退原生。",
   "kind": "service",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "min_collie_version": "0.4.4",
   "author": "LuckyCM",
   "license": "MIT",
@@ -47,8 +47,8 @@
       "key": "upstream_url",
       "label": "Primary upstream URL",
       "type": "string",
-      "default": "http://127.0.0.1:7788",
-      "help": "Loopback-only HTTP upstream URL (default local Collie Hub http://127.0.0.1:7788); restart service after changing."
+      "default": "auto",
+      "help": "Use \"auto\" (default) to automatically chain with any running loopback Collie UI proxy plugin and fall back to http://127.0.0.1:7788, or set an explicit loopback HTTP URL; restart service after changing."
     },
     {
       "key": "fallback_upstream_url",
