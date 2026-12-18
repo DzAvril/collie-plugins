@@ -76,7 +76,6 @@ test("pending classifier: --check goes to review note, never steals attention co
     },
     stateSnap: { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] },
     quotaSnap: { token_usage: { today_tokens: 48_204_912, week_tokens: 1_284_000_000 } },
-    usageRank: { available: false, reason: "offline" },
   });
 
   assert.equal(model.counts.working, 2);
@@ -167,15 +166,17 @@ test("Topic-first architecture: 1 Sheep = 1 Active Topic, zero grass signposts, 
   assert.equal(lay1.sheepNodes[0].topic.entries.length, 2);
 
   // 14 topics -> top 8–10 active/recent topics on meadow as sheep; remaining older topics archived into barnTopics!
+  const baseNow14 = Date.now();
   const topics14 = Array.from({ length: 14 }, (_, i) => ({
     topic: `话题-${i}`,
     root_id: `root-${i}`,
     preview: `进展 ${i}`,
-    latest_at: new Date(Date.now() - i * 3600_000).toISOString(),
+    latest_at: new Date(baseNow14 - i * 3600_000).toISOString(),
     has_waiting_timer: i === 2,
-    waiting_timer_next_run: i === 2 ? new Date(Date.now() + 900_000).toISOString() : null,
+    waiting_timer_next_run: i === 2 ? new Date(baseNow14 + 900_000).toISOString() : null,
   }));
   const model14 = store.computePastureModel({
+    nowMs: baseNow14,
     superSnap: {
       router: { alive: true, status: "working" },
       topics: topics14,
@@ -2325,3 +2326,116 @@ test("R19: Configurable auto-pen idle threshold (hour+day presets, unlimited cus
     "Decision option buttons must allow multi-line wrapping with generous padding, auto height & rounded-rectangle radius"
   );
 });
+
+test("PR #4 review fixes: renameTopic protocol, WebP-only sprites, embed back-link, opt-in geo & zero unlisted plugins", async () => {
+  const staticDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../static");
+  const pluginDir = path.resolve(staticDir, "..");
+
+  // 1. renameTopic matches Collie v0.4.14 DisallowUnknownFields():
+  //    - First submit sends { from, to, reject_merge: true } (never undeclared `merge`)
+  //    - Confirmed merge sends { from, to } (omits reject_merge & never sends `merge: true`)
+  const seenCalls = [];
+  const origFetch = globalThis.fetch;
+  try {
+    let nextStatus = 200;
+    let nextBody = { ok: true };
+    globalThis.fetch = async (url, init) => {
+      seenCalls.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : null });
+      return {
+        ok: nextStatus >= 200 && nextStatus < 300,
+        status: nextStatus,
+        headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "application/json" : null) },
+        json: async () => nextBody,
+        text: async () => JSON.stringify(nextBody),
+      };
+    };
+
+    const trustedEv = { isTrusted: true };
+
+    // Untrusted event must be rejected before calling fetch
+    await assert.rejects(
+      () => actions.renameTopic({ isTrusted: false }, "旧话题", "新话题"),
+      /仅接受页面真实点击/
+    );
+    assert.equal(seenCalls.length, 0);
+
+    // First submit: sends reject_merge: true
+    await actions.renameTopic(trustedEv, "旧话题", "新话题");
+    assert.equal(seenCalls.length, 1);
+    assert.equal(seenCalls[0].url, "../../api/super/topics/organize");
+    assert.equal(seenCalls[0].method, "POST");
+    assert.deepEqual(seenCalls[0].body, { from: "旧话题", to: "新话题", reject_merge: true });
+    assert.equal("merge" in seenCalls[0].body, false);
+
+    // Server returns 409 when target topic already exists -> propagates status 409 without sending undeclared merge field
+    nextStatus = 409;
+    nextBody = { error: "topic already exists" };
+    await assert.rejects(
+      () => actions.renameTopic(trustedEv, "旧话题", "已有话题", { confirmMerge: false }),
+      (err) => err && err.status === 409
+    );
+    assert.equal(seenCalls.length, 2);
+    assert.deepEqual(seenCalls[1].body, { from: "旧话题", to: "已有话题", reject_merge: true });
+
+    // Confirmed merge: sends { from, to } ONLY (no reject_merge, no undeclared merge)
+    nextStatus = 200;
+    nextBody = { ok: true, merged: true };
+    const mergedRes = await actions.renameTopic(trustedEv, "旧话题", "已有话题", { confirmMerge: true });
+    assert.equal(mergedRes.ok, true);
+    assert.equal(seenCalls.length, 3);
+    assert.deepEqual(seenCalls[2].body, { from: "旧话题", to: "已有话题" });
+    assert.equal("reject_merge" in seenCalls[2].body, false);
+    assert.equal("merge" in seenCalls[2].body, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 2. WebP-only sprite assets: zero PNGs in CORE_SPRITE_PATHS, BACKDROP_PATHS, COAT_SPRITES, or on disk
+  for (const [k, rel] of Object.entries({ ...sprites.BACKDROP_PATHS, ...sprites.CORE_SPRITE_PATHS })) {
+    assert.ok(rel.endsWith(".webp"), `Sprite ${k} must use WebP (${rel})`);
+    const full = path.resolve(staticDir, rel);
+    assert.ok(fs.existsSync(full), `Sprite file missing on disk: ${rel}`);
+  }
+  for (const [coatId, cfg] of Object.entries(sprites.COAT_SPRITES)) {
+    for (const [pose, rel] of Object.entries(cfg.sprites || {})) {
+      assert.ok(rel.endsWith(".webp"), `Coat ${coatId}.${pose} must use WebP (${rel})`);
+      assert.ok(fs.existsSync(path.resolve(staticDir, rel)), `Coat sprite missing: ${rel}`);
+    }
+  }
+  const spriteFilesOnDisk = fs.readdirSync(path.join(staticDir, "assets", "sprites"));
+  assert.equal(
+    spriteFilesOnDisk.filter((f) => f.endsWith(".png")).length,
+    0,
+    "All redundant/unused PNG sprite files must be removed"
+  );
+
+  // 3. Embedded iframe sidebar hides `.back-link` under [data-embed="1"]
+  const cssSrc = fs.readFileSync(path.join(staticDir, "style.css"), "utf8");
+  assert.match(cssSrc, /\[data-embed="1"\]\s+\.back-link\s*\{\s*display:\s*none;\s*\}/);
+
+  // 4. Initial page load never auto-prompts browser geolocation (allowGeo opt-in only)
+  const appSrc = fs.readFileSync(path.join(staticDir, "app.js"), "utf8");
+  assert.ok(appSrc.includes("cfg.allowGeo === true"), "Browser geolocation must be strictly opt-in");
+  assert.doesNotMatch(
+    appSrc,
+    /setTimeout\(\(\)\s*=>\s*\{\s*fetchLiveEnvironment\(\{[^}]*allowGeo:\s*true/s,
+    "Initial load must not pass allowGeo: true"
+  );
+
+  // 5. Zero hardcoded references to unlisted/non-public local plugins or providers
+  const filesToAudit = [
+    path.join(pluginDir, "plugin.json"),
+    path.join(pluginDir, "service.py"),
+    path.join(pluginDir, "server.py"),
+    path.join(staticDir, "store.js"),
+    path.join(staticDir, "sprites.js"),
+    path.join(staticDir, "drawer.js"),
+  ];
+  const forbidden = /(usage-rank|usage_rank|7796|llmproxy|topic-usage|\btraex\b)/i;
+  for (const fp of filesToAudit) {
+    const content = fs.readFileSync(fp, "utf8");
+    const m = content.match(forbidden);
+    assert.equal(m, null, `Found forbidden unlisted plugin/provider reference ${m?.[0]} in ${path.basename(fp)}`);
+  }
+});
+

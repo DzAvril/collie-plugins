@@ -1,4 +1,4 @@
-"""Unit tests for collie-pasture backend: lifecycle, loopback-only, read-only, proxy_guard, usage-rank fallback & strict validate."""
+"""Unit tests for collie-pasture backend: lifecycle, loopback-only, read-only, weather HTTPS/SSRF guards & strict validate."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,8 @@ import tempfile
 import threading
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -22,63 +25,10 @@ import service  # noqa: E402
 import weather_env  # noqa: E402
 
 
-class TestSanitizeAndFallback(unittest.TestCase):
-    def test_sanitize_usage_rank_strips_private_fields(self) -> None:
-        raw = {
-            "generated_at": "2026-12-17T18:00:00+08:00",
-            "config": {"server_url": "http://secret.internal", "has_token": True, "user_id": "u_secret"},
-            "daily_14": [
-                {
-                    "date": "2026-12-17",
-                    "label": "12/17",
-                    "weekday": "周四",
-                    "turns": 120,
-                    "peak": 4,
-                    "hours": 3.5,
-                    "completed_tasks": 12,
-                    "input_tokens": 1_200_000,
-                    "output_tokens": 300_000,
-                    "cache_read_tokens": 8_500_000,
-                }
-            ],
-            "windows": {
-                "week": {
-                    "input_tokens": 10_000_000,
-                    "output_tokens": 2_000_000,
-                    "cache_read_tokens": 100_000_000,
-                    "total_tokens": 112_000_000,
-                    "turns": 900,
-                    "peak": 6,
-                    "worker_ok_pct": 94.5,
-                    "worker_p50_sec": 42.3,
-                    "rhythm": {"hourly_turns": [1, 2, 3], "peak_hour": 16, "peak_window": "15:00 — 19:00"},
-                    "models": [{"name": "claude-sonnet-4", "pct": 75, "turns": 500, "input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 200}],
-                    "engines": [{"key": "claude", "name": "Claude", "pct": 60, "turns": 400}],
-                },
-                "14d": {"total_tokens": 220_000_000},
-            },
-        }
-        out = server.sanitize_usage_rank(raw)
-        self.assertTrue(out["available"])
-        self.assertNotIn("config", out)
-        self.assertNotIn("server_url", json.dumps(out))
-        self.assertEqual(out["today"]["total_tokens"], 10_000_000)
-        self.assertEqual(len(out["hourly_turns"]), 24)
-        self.assertEqual(out["hourly_turns"][:3], [1, 2, 3])
-        self.assertEqual(out["week"]["worker_ok_pct"], 94.5)
-
-    def test_fetch_local_usage_rank_graceful_degrade(self) -> None:
-        self.assertEqual(server.fetch_local_usage_rank(0)["available"], False)
-        # Unused loopback port must return offline without raising
-        res = server.fetch_local_usage_rank(65431, timeout=0.2)
-        self.assertFalse(res["available"])
-        self.assertEqual(res["reason"], "offline")
-
-
 class TestHTTPServerSecurity(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-test-"))
-        self.config = dict(service.DEFAULTS, port=0, usage_rank_port=0)
+        self.config = dict(service.DEFAULTS, port=0)
         self.instance_id = "a" * 64
         self.app = server.Application(self.tmp, self.config, self.instance_id)
         self.httpd = server.PastureServer(("127.0.0.1", 0), self.app)
@@ -101,18 +51,32 @@ class TestHTTPServerSecurity(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_static_index_and_csp_hash_only_when_proxied(self) -> None:
+    def test_static_index_csp_uses_strict_self_without_hardcoded_hub_hash(self) -> None:
+        self.assertFalse(hasattr(server, "HUB_SCRIPT_HASH"), "HUB_SCRIPT_HASH must not be hardcoded")
         st, hdrs, body = self._req("GET", "/")
         self.assertEqual(st, 200)
         self.assertIn("青青草原", body.decode("utf-8"))
-        self.assertNotIn(server.HUB_SCRIPT_HASH, hdrs.get("Content-Security-Policy", ""))
+        self.assertIn("script-src 'self';", hdrs.get("Content-Security-Policy", ""))
 
         st2, hdrs2, _ = self._req("GET", "/", {"X-Forwarded-Prefix": server.PREFIX})
         self.assertEqual(st2, 200)
-        self.assertIn(server.HUB_SCRIPT_HASH, hdrs2.get("Content-Security-Policy", ""))
+        self.assertIn("script-src 'self';", hdrs2.get("Content-Security-Policy", ""))
 
-    def test_all_meadow_assets_served_cleanly(self) -> None:
+        # Optional validated env override works ONLY when proxied and rejects invalid values
+        valid_hash = "'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='"
+        with mock.patch.dict(os.environ, {"COLLIE_PASTURE_HUB_SCRIPT_HASH": valid_hash}):
+            _, hdrs_direct, _ = self._req("GET", "/")
+            self.assertNotIn(valid_hash, hdrs_direct.get("Content-Security-Policy", ""))
+            _, hdrs_proxied, _ = self._req("GET", "/", {"X-Forwarded-Prefix": server.PREFIX})
+            self.assertIn(valid_hash, hdrs_proxied.get("Content-Security-Policy", ""))
+
+        with mock.patch.dict(os.environ, {"COLLIE_PASTURE_HUB_SCRIPT_HASH": "'unsafe-inline'"}):
+            _, hdrs_bad, _ = self._req("GET", "/", {"X-Forwarded-Prefix": server.PREFIX})
+            self.assertNotIn("unsafe-inline", hdrs_bad.get("Content-Security-Policy", ""))
+
+    def test_all_meadow_assets_served_cleanly_and_webp_only_sprites(self) -> None:
         for asset_path, (_, expected_mime) in server.ASSETS.items():
+            self.assertFalse(asset_path.endswith(".png"), f"Redundant PNG asset still registered: {asset_path}")
             st, hdrs, body = self._req("GET", asset_path)
             self.assertEqual(st, 200, f"Asset {asset_path} returned {st}")
             self.assertGreater(len(body), 0, f"Asset {asset_path} is empty")
@@ -142,12 +106,12 @@ class TestHTTPServerSecurity(unittest.TestCase):
         self.assertEqual(st, 403)
         st2, _, _ = self._req(
             "GET",
-            "/api/usage-rank",
+            "/api/environment",
             {"X-Collie-Pasture": "1", "X-Forwarded-Prefix": server.PREFIX},
         )
         self.assertEqual(st2, 403)
 
-    def test_api_succeeds_when_proxy_guard_verifies_hub(self) -> None:
+    def test_api_succeeds_when_proxy_guard_verifies_hub_and_usage_rank_removed(self) -> None:
         with mock.patch("proxy_guard.trusted_hub", return_value=True):
             st, _, body = self._req(
                 "GET",
@@ -156,16 +120,15 @@ class TestHTTPServerSecurity(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             cfg = json.loads(body)
-            self.assertEqual(cfg["default_view"], "topic")
+            self.assertEqual(cfg, {"default_view": "topic"})
 
-            st2, _, body2 = self._req(
+            # Unlisted local usage-rank proxy endpoint must no longer exist
+            st2, _, _ = self._req(
                 "GET",
                 "/api/usage-rank",
                 {"X-Collie-Pasture": "1", "X-Forwarded-Prefix": server.PREFIX},
             )
-            self.assertEqual(st2, 200)
-            ur = json.loads(body2)
-            self.assertFalse(ur["available"])
+            self.assertEqual(st2, 404)
 
     def test_static_etag_304_and_gzip_compression(self) -> None:
         st, hdrs, raw = self._req("GET", "/renderer.js")
@@ -248,6 +211,40 @@ class TestLifecycleAndStrictValidate(unittest.TestCase):
         with self.assertRaises(service.ServiceError):
             service.load_config(self.tmp)
 
+    def test_uninstall_cleans_runtime_and_preserves_or_purges_prefs(self) -> None:
+        service.initialize(self.tmp)
+        data_dir = service.data_root(self.tmp)
+        (data_dir / "location.json").write_text('{"pinned":null}\n', encoding="utf-8")
+        service.control(self.tmp, "start")
+        self.assertTrue((data_dir / "runtime.json").exists())
+
+        # Default uninstall stops service & removes ephemeral files while preserving config/location
+        service.uninstall(self.tmp, purge=False)
+        payload, code = service.status(self.tmp)
+        self.assertEqual(code, 3)
+        self.assertEqual(payload["state"], "stopped")
+        self.assertFalse((data_dir / "runtime.json").exists())
+        self.assertFalse((data_dir / "service.log").exists())
+        self.assertTrue((data_dir / "config.json").exists())
+        self.assertTrue((data_dir / "location.json").exists())
+
+        # Purge removes preferences & empty directory completely
+        service.uninstall(self.tmp, purge=True)
+        self.assertFalse(data_dir.exists())
+
+    def test_plugin_manifest_permissions_network_matches_weather_hosts(self) -> None:
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        declared = set(manifest.get("permissions", {}).get("network", []))
+        self.assertIn("127.0.0.1", declared)
+        weather_src = (ROOT / "weather_env.py").read_text(encoding="utf-8")
+        self.assertNotIn("http://", weather_src, "Plaintext http:// must not appear in weather_env.py")
+        hosts_in_code = set(re.findall(r"https://([a-z0-9.-]+)/", weather_src)) - {"github.com"}
+        self.assertTrue(hosts_in_code, "Expected HTTPS hosts in weather_env.py")
+        self.assertTrue(
+            hosts_in_code.issubset(declared),
+            f"Undeclared outbound hosts in permissions.network: {hosts_in_code - declared}",
+        )
+
     def test_plugin_manifest_validate_strict(self) -> None:
         collie_bin = Path.home() / ".local/bin/collie"
         if not collie_bin.exists():
@@ -303,6 +300,31 @@ class TestEnvironmentWeather(unittest.TestCase):
         self.assertEqual(night["period"], "night")
         self.assertFalse(night["is_day"])
 
+    def test_default_http_get_json_enforces_https_blocks_redirects_and_sets_repo_ua(self) -> None:
+        self.assertIn("https://github.com/lihuanyu0w0/collie-plugins", weather_env.USER_AGENT)
+        # Reject plaintext HTTP & non-HTTPS schemes before any network call
+        for bad_url in (
+            "http://ip-api.com/json/",
+            "http://127.0.0.1:7788/api/super",
+            "file:///etc/passwd",
+            "ftp://example.com/data.json",
+        ):
+            with self.assertRaises(ValueError, msg=f"Must reject {bad_url}"):
+                weather_env._default_http_get_json(bad_url, timeout=0.5)
+
+        # Redirect handler must unconditionally block 301/302/307/308 (prevents MITM/SSRF loopback pivots)
+        handler = weather_env._NoRedirectHandler()
+        req = urllib.request.Request("https://api.open-meteo.com/v1/forecast")
+        for code, newurl in (
+            (301, "http://127.0.0.1:7788/api/super"),
+            (302, "http://169.254.169.254/latest/meta-data/"),
+            (307, "https://127.0.0.1:7788/"),
+            (308, "https://evil.example/redirect"),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                handler.redirect_request(req, None, code, "Redirect", {}, newurl)
+            self.assertEqual(ctx.exception.code, code)
+
     def test_environment_service_ip_fallback_and_cache(self) -> None:
         calls: list[str] = []
         # 2026-12-18 14:00:00+08:00 -> UTC 06:00:00
@@ -311,17 +333,21 @@ class TestEnvironmentWeather(unittest.TestCase):
 
         def fake_get(url: str, timeout: float) -> dict:
             calls.append(url)
+            self.assertTrue(url.startswith("https://"), f"Non-HTTPS outbound URL: {url}")
+            self.assertNotIn("ip-api.com", url)
             if "ipwho.is" in url:
                 raise OSError("ipwho blocked")
-            if "ip-api.com" in url:
+            if "wttr.in" in url:
                 return {
-                    "status": "success",
-                    "country": "中国",
-                    "regionName": "北京",
-                    "city": "北京",
-                    "lat": 39.9042,
-                    "lon": 116.4074,
-                    "timezone": "Asia/Shanghai",
+                    "nearest_area": [
+                        {
+                            "areaName": [{"value": "北京"}],
+                            "region": [{"value": "北京"}],
+                            "country": [{"value": "中国"}],
+                            "latitude": "39.9042",
+                            "longitude": "116.4074",
+                        }
+                    ],
                 }
             if "open-meteo.com" in url:
                 return {
@@ -354,7 +380,7 @@ class TestEnvironmentWeather(unittest.TestCase):
         self.assertFalse(res1["degraded"])
         self.assertFalse(res1["cached"])
         self.assertEqual(res1["source"], "open-meteo")
-        self.assertEqual(res1["location_source"], "ip-api")
+        self.assertEqual(res1["location_source"], "wttr")
         self.assertEqual(res1["location"]["city"], "北京")
         self.assertEqual(res1["weather"]["condition"], "rain")
         self.assertEqual(res1["time"]["period"], "day")
@@ -404,7 +430,7 @@ class TestEnvironmentWeather(unittest.TestCase):
                 raise OSError("offline")
 
             env_svc = weather_env.EnvironmentService(http_get_json=fake_get)
-            app = server.Application(tmp, dict(service.DEFAULTS, port=0, usage_rank_port=0), "b" * 64, env_service=env_svc)
+            app = server.Application(tmp, dict(service.DEFAULTS, port=0), "b" * 64, env_service=env_svc)
             httpd = server.PastureServer(("127.0.0.1", 0), app)
             port = httpd.server_address[1]
             t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
@@ -467,15 +493,15 @@ class TestEnvironmentWeather(unittest.TestCase):
                         },
                         "daily": {"sunrise": ["2026-12-18T06:51"], "sunset": ["2026-12-18T17:02"]},
                     }
-                if "ip-api.com" in url:
+                if "ipwho.is" in url:
                     return {
-                        "status": "success",
+                        "success": True,
                         "country": "新加坡",
-                        "regionName": "新加坡",
+                        "region": "新加坡",
                         "city": "新加坡",
-                        "lat": 1.35,
-                        "lon": 103.82,
-                        "timezone": "Asia/Singapore",
+                        "latitude": 1.35,
+                        "longitude": 103.82,
+                        "timezone": {"id": "Asia/Singapore"},
                     }
                 raise OSError("unexpected/blocked")
 
@@ -534,12 +560,12 @@ class TestEnvironmentWeather(unittest.TestCase):
             self.assertEqual(env_browser["location"]["source"], "browser")
             self.assertFalse(env_browser["location"]["pinned"])
             self.assertEqual(env_browser["location"]["city"], "北京")
-            self.assertFalse(any("ip-api" in u for u in calls))
+            self.assertFalse(any("ipwho" in u for u in calls))
 
-            # Without pinned or browser coords, falls back to IP
+            # Without pinned or browser coords, falls back to IP (HTTPS ipwho.is)
             calls.clear()
             env_ip = svc3.get_environment(tz_hint="Asia/Shanghai")
-            self.assertEqual(env_ip["location_source"], "ip-api")
+            self.assertEqual(env_ip["location_source"], "ipwho")
             self.assertEqual(env_ip["location"]["source"], "ip")
             self.assertEqual(env_ip["location"]["city"], "新加坡")
         finally:
@@ -694,7 +720,7 @@ class TestEnvironmentWeather(unittest.TestCase):
 
             loc_file = service.data_root(tmp) / "location.json"
             env_svc = weather_env.EnvironmentService(http_get_json=fake_get, location_file=loc_file)
-            app = server.Application(tmp, dict(service.DEFAULTS, port=0, usage_rank_port=0), "c" * 64, env_service=env_svc)
+            app = server.Application(tmp, dict(service.DEFAULTS, port=0), "c" * 64, env_service=env_svc)
             httpd = server.PastureServer(("127.0.0.1", 0), app)
             port = httpd.server_address[1]
             t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)

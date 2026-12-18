@@ -143,7 +143,6 @@
     codex: { label: "Codex", color: "#3b8c66", short: "X" },
     agy: { label: "Antigravity", color: "#3d7cc4", short: "A" },
     cursor: { label: "Cursor", color: "#5c6bc0", short: "U" },
-    traex: { label: "TraeX", color: "#7a638f", short: "T" },
     other: { label: "Agent", color: "#6d767e", short: "G" },
   };
 
@@ -156,7 +155,6 @@
     if (k.includes("codex")) return "codex";
     if (k === "agy" || k.includes("antigravity") || k.includes("gemini")) return "agy";
     if (k.includes("cursor")) return "cursor";
-    if (k.includes("trae")) return "traex";
     return "other";
   }
 
@@ -312,8 +310,7 @@
       return { wins, w5h, w7d };
     };
 
-    const llmproxy = agents.find(a => String(a.kind || "").toLowerCase() === "llmproxy" && flatWindows(a).length > 0);
-    const chosen = llmproxy || agents.find(a => flatWindows(a).length > 0) || null;
+    const chosen = agents.find(a => flatWindows(a).length > 0) || null;
     if (!chosen) return { available: false, windows: [], agents };
 
     const { wins, w5h, w7d } = pickBest(chosen);
@@ -339,34 +336,28 @@
     };
   }
 
-  function extractTokenSummary(usageRank, quotaSnap) {
-    if (usageRank && usageRank.available) {
-      const today = usageRank.today || {};
-      const week = usageRank.week || {};
-      return {
-        source: "usage-rank",
-        todayTokens: Number(today.total_tokens || 0),
-        todayInput: Number(today.input_tokens || 0),
-        todayOutput: Number(today.output_tokens || 0),
-        todayCache: Number(today.cache_read_tokens || 0),
-        todayPeak: Number(today.peak || 0),
-        todayTurns: Number(today.turns || 0),
-        weekTokens: Number(week.total_tokens || 0),
-        weekInput: Number(week.input_tokens || 0),
-        weekOutput: Number(week.output_tokens || 0),
-        weekCache: Number(week.cache_read_tokens || 0),
-        weekPeak: Number(week.peak || 0),
-        workerOkPct: week.worker_ok_pct,
-        workerP50Sec: week.worker_p50_sec,
-        hourlyTurns: list(usageRank.hourly_turns),
-        peakHour: usageRank.peak_hour,
-        peakWindow: usageRank.peak_window || "",
-        models: list(usageRank.models),
-        engines: list(usageRank.engines),
-        daily14: list(usageRank.daily_14),
-      };
-    }
+  function extractTokenSummary(quotaSnap, entries, nowMs) {
     const tu = quotaSnap?.token_usage || {};
+    const hourlyTurns = new Array(24).fill(0);
+    const now = Number(nowMs || Date.now());
+    const cutoff = now - DAY_MS;
+    for (const e of list(entries)) {
+      const ts = Date.parse(e?.at || "");
+      if (!Number.isFinite(ts) || ts < cutoff || ts > now + 60000) continue;
+      const hr = new Date(ts).getHours();
+      if (hr >= 0 && hr < 24) hourlyTurns[hr]++;
+    }
+    let peakHour = null;
+    let peakCount = 0;
+    for (let h = 0; h < 24; h++) {
+      if (hourlyTurns[h] > peakCount) {
+        peakCount = hourlyTurns[h];
+        peakHour = h;
+      }
+    }
+    const peakWindow = peakHour !== null
+      ? `${String(peakHour).padStart(2, "0")}:00 — ${String((peakHour + 1) % 24).padStart(2, "0")}:00`
+      : "";
     return {
       source: (tu.today_tokens || tu.week_tokens) ? "hub-quota" : "none",
       todayTokens: Number(tu.today_tokens || 0),
@@ -374,8 +365,9 @@
       weekTokens: Number(tu.week_tokens || 0),
       weekInput: 0, weekOutput: 0, weekCache: 0, weekPeak: 0,
       workerOkPct: null, workerP50Sec: null,
-      hourlyTurns: new Array(24).fill(0),
-      peakHour: null, peakWindow: "",
+      hourlyTurns,
+      peakHour,
+      peakWindow,
       models: [], engines: [], daily14: [],
     };
   }
@@ -393,15 +385,13 @@
   }
 
   /**
-   * Compute full normalized pasture domain model from super + state + quota + usageRank + topicUsage + identity.
+   * Compute full normalized pasture domain model from native Collie Hub super + state + quota + timers + identity.
    */
   function computePastureModel({
     superSnap,
     stateSnap,
     quotaSnap,
     timersSnap,
-    usageRank,
-    topicUsage,
     identitySnap,
     resolvedCardIds,
     manualPenTopics,
@@ -671,7 +661,7 @@
           agents: [],
           attentionCards: [],
           reviewCards: [],
-          usage: (topicUsage && meta?.root_id && topicUsage[meta.root_id]) || null,
+          usage: meta?.usage || null,
           isFreePasture: key === "__free__",
         });
       }
@@ -1023,7 +1013,7 @@
       reviewCards,
       counts,
       quota: extractPrimaryQuota(quotaSnap),
-      tokens: extractTokenSummary(usageRank, quotaSnap),
+      tokens: extractTokenSummary(quotaSnap, superData.entries, now),
       follow: superData.follow || null,
       recentEntries: list(superData.entries).slice(-8).reverse(),
       tasksSig: superData.tasks_sig || "",
@@ -1139,11 +1129,8 @@
       stateSnap: null,
       quotaSnap: null,
       timersSnap: null,
-      usageRank: null,
       identitySnap: null,
-      topicUsage: {},
-      topicUsageEnabled: false,
-      config: { default_view: "topic", usage_rank_enabled: true },
+      config: { default_view: "topic" },
       model: null,
       lastLayoutSig: "",
     };
@@ -1181,8 +1168,6 @@
     }
 
     let es = null;
-    let topicUsageTimer = null;
-    let usageRankTimer = null;
     let autoPenTimer = null;
     let initialGraceTimer = null;
     let lastIdentityFetchAt = 0;
@@ -1390,8 +1375,6 @@
         stateSnap: state.stateSnap,
         quotaSnap: state.quotaSnap,
         timersSnap: state.timersSnap,
-        usageRank: state.usageRank,
-        topicUsage: state.topicUsage,
         identitySnap: state.identitySnap,
         resolvedCardIds: activeResolvedSet(),
         manualPenTopics,
@@ -1482,8 +1465,6 @@
           stateSnap: state.stateSnap,
           quotaSnap: state.quotaSnap,
           timersSnap: state.timersSnap,
-          usageRank: state.usageRank,
-          topicUsage: state.topicUsage,
           identitySnap: state.identitySnap,
           resolvedCardIds: activeResolvedSet(),
           manualPenTopics,
@@ -1545,44 +1526,6 @@
           }
         }
       } catch (_) { /* older hub or direct loopback falls back to "Collie" */ }
-    }
-
-    async function loadUsageRank(force) {
-      if (!state.config.usage_rank_enabled) return;
-      try {
-        const url = force ? "./api/usage-rank?refresh=1" : "./api/usage-rank";
-        state.usageRank = await fetchJson(url, { "X-Collie-Pasture": "1" });
-        recompute("usage-rank");
-      } catch (_) {
-        state.usageRank = { available: false, reason: "unavailable" };
-      }
-    }
-
-    async function probeTopicUsage() {
-      try {
-        const data = await fetchJson("../../api/super/plugins");
-        const plugins = list(data?.plugins || data);
-        const found = plugins.find(p => p.id === "topic-usage" && (p.state === "connected" || p.state === "running"));
-        state.topicUsageEnabled = Boolean(found);
-        if (state.topicUsageEnabled) fetchTopicUsageSummary();
-      } catch (_) {
-        state.topicUsageEnabled = false;
-      }
-    }
-
-    async function fetchTopicUsageSummary() {
-      if (!state.topicUsageEnabled || !state.model || document.hidden) return;
-      const ids = state.model.pens.map(p => p.rootId).filter(Boolean).slice(0, 16);
-      if (!ids.length) return;
-      try {
-        const qs = ids.map(id => `topic_id=${encodeURIComponent(id)}`).join("&");
-        const res = await fetchJson(`../../plugins/topic-usage/usage?view=summary&lang=zh&${qs}`);
-        const items = res?.topics || res?.items || {};
-        if (items && typeof items === "object") {
-          state.topicUsage = items;
-          recompute("topic-usage");
-        }
-      } catch (_) { /* silently degrade */ }
     }
 
     async function loadTimers(force) {
@@ -1691,13 +1634,6 @@
       recompute("init");
       connect();
       loadIdentity(true);
-      loadUsageRank(false);
-      usageRankTimer = setInterval(() => {
-        if (!document.hidden) loadUsageRank(false);
-      }, 60000);
-      topicUsageTimer = setInterval(() => {
-        if (!document.hidden && state.topicUsageEnabled) fetchTopicUsageSummary();
-      }, 15000);
       autoPenTimer = setInterval(() => {
         if (!document.hidden && autoPenIdleMs > 0) recompute("auto-pen-tick");
       }, 30000);
@@ -1727,8 +1663,6 @@
 
     function stop() {
       if (es) es.close();
-      if (usageRankTimer) clearInterval(usageRankTimer);
-      if (topicUsageTimer) clearInterval(topicUsageTimer);
       if (autoPenTimer) clearInterval(autoPenTimer);
     }
 
@@ -1738,7 +1672,6 @@
       start,
       stop,
       loadTimers,
-      loadUsageRank,
       loadIdentity,
       markCardResolved,
       getResolvedChoice,

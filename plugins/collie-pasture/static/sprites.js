@@ -11,30 +11,13 @@
     "sheep-sheet": "./assets/sprites/sheep-sheet.webp",
     "collie-sheet": "./assets/sprites/collie-sheet.webp",
     "husky-sheet": "./assets/sprites/husky-sheet.webp",
-    "collie-stand": "./assets/sprites/collie-stand.png",
-    "collie-run": "./assets/sprites/collie-run.png",
     "collie-sleep": "./assets/sprites/collie-sleep.webp",
     "sheep-graze": "./assets/sprites/sheep-graze.webp",
-    "sheep-walk": "./assets/sprites/sheep-walk.png",
     "sheep-lie": "./assets/sprites/sheep-lie.webp",
     "sheep-rest": "./assets/sprites/sheep-rest.webp",
     "mailbox-down": "./assets/sprites/mailbox-down.webp",
     "mailbox-up": "./assets/sprites/mailbox-up.webp",
-    "signpost": "./assets/sprites/signpost.png",
     "windmill-blades": "./assets/sprites/windmill-blades.webp",
-  };
-
-  const FALLBACK_SPRITE_PATHS = {
-    "sheep-sheet": "./assets/sprites/sheep-sheet.png",
-    "collie-sheet": "./assets/sprites/collie-sheet.png",
-    "husky-sheet": "./assets/sprites/husky-sheet.png",
-    "collie-sleep": "./assets/sprites/collie-sleep.png",
-    "sheep-graze": "./assets/sprites/sheep-graze.png",
-    "sheep-lie": "./assets/sprites/sheep-lie.png",
-    "sheep-rest": "./assets/sprites/sheep-rest.png",
-    "mailbox-down": "./assets/sprites/mailbox-down.png",
-    "mailbox-up": "./assets/sprites/mailbox-up.png",
-    "windmill-blades": "./assets/sprites/windmill-blades.png",
   };
 
   const FIRST_PAINT_SPRITES = [
@@ -49,8 +32,8 @@
 
   /**
    * 6-coat Router pet skin table mapped directly from localStorage['collie.coat'].
-   * - border-collie (classic/default) uses hand-painted 2x4 collie-sheet.png directly.
-   * - husky uses hand-painted 2x4 husky-sheet.png directly.
+   * - border-collie (classic/default) uses hand-painted 2x4 collie-sheet.webp directly.
+   * - husky uses hand-painted 2x4 husky-sheet.webp directly.
    * - Other 4 coats are baked ONCE into offscreen canvases from these 2 hand-painted sheets
    *   (zero per-frame ctx.filter, strict 60fps!).
    */
@@ -64,9 +47,8 @@
       filter: "none",
       ready: true,
       sprites: {
-        stand: "./assets/sprites/collie-stand.png",
-        run: "./assets/sprites/collie-run.png",
-        sleep: "./assets/sprites/collie-sleep.png",
+        sheet: "./assets/sprites/collie-sheet.webp",
+        sleep: "./assets/sprites/collie-sleep.webp",
       },
     },
     shiba: {
@@ -78,9 +60,8 @@
       filter: "sepia(0.72) saturate(2.15) hue-rotate(-18deg) brightness(1.08) contrast(1.04)",
       ready: true,
       sprites: {
-        stand: "./assets/sprites/collie-stand.png",
-        run: "./assets/sprites/collie-run.png",
-        sleep: "./assets/sprites/collie-sleep.png",
+        sheet: "./assets/sprites/husky-sheet.webp",
+        sleep: "./assets/sprites/collie-sleep.webp",
       },
     },
     husky: {
@@ -92,9 +73,8 @@
       filter: "none",
       ready: true,
       sprites: {
-        stand: "./assets/sprites/husky-sheet.png",
-        run: "./assets/sprites/husky-sheet.png",
-        sleep: "./assets/sprites/collie-sleep.png",
+        sheet: "./assets/sprites/husky-sheet.webp",
+        sleep: "./assets/sprites/collie-sleep.webp",
       },
     },
     "russian-blue": {
@@ -106,9 +86,8 @@
       filter: "saturate(0.85) hue-rotate(178deg) brightness(1.04) contrast(1.05)",
       ready: true,
       sprites: {
-        stand: "./assets/sprites/collie-stand.png",
-        run: "./assets/sprites/collie-run.png",
-        sleep: "./assets/sprites/collie-sleep.png",
+        sheet: "./assets/sprites/husky-sheet.webp",
+        sleep: "./assets/sprites/collie-sleep.webp",
       },
     },
     ragdoll: {
@@ -120,9 +99,8 @@
       filter: "sepia(0.28) brightness(1.24) contrast(0.88) saturate(0.95)",
       ready: true,
       sprites: {
-        stand: "./assets/sprites/collie-stand.png",
-        run: "./assets/sprites/collie-run.png",
-        sleep: "./assets/sprites/collie-sleep.png",
+        sheet: "./assets/sprites/collie-sheet.webp",
+        sleep: "./assets/sprites/collie-sleep.webp",
       },
     },
     "black-cat": {
@@ -134,9 +112,8 @@
       filter: "brightness(0.84) contrast(1.26) saturate(0.82)",
       ready: true,
       sprites: {
-        stand: "./assets/sprites/collie-stand.png",
-        run: "./assets/sprites/collie-run.png",
-        sleep: "./assets/sprites/collie-sleep.png",
+        sheet: "./assets/sprites/collie-sheet.webp",
+        sleep: "./assets/sprites/collie-sleep.webp",
       },
     },
   };
@@ -146,7 +123,6 @@
     codex: { fill: "#368a63", shade: "#226144", hi: "#62b58e" },
     agy: { fill: "#3a78c2", shade: "#25548f", hi: "#6fa6e6" },
     cursor: { fill: "#5a69bd", shade: "#3d488f", hi: "#8795e0" },
-    traex: { fill: "#7a6191", shade: "#56406b", hi: "#a38ab8" },
     other: { fill: "#69737a", shade: "#495157", hi: "#919ba3" },
   };
 
@@ -158,14 +134,10 @@
    */
   const SPRITE_META = {
     "sheep-graze": { anchorX: 0.48, anchorY: 0.92, baseHeight: 92, neck: { x: 0.72, y: 0.56, w: 0.14, h: 0.11, rot: 0.42 } },
-    "sheep-walk": { anchorX: 0.48, anchorY: 0.92, baseHeight: 98, neck: { x: 0.75, y: 0.39, w: 0.14, h: 0.10, rot: 0.28 } },
     "sheep-rest": { anchorX: 0.48, anchorY: 0.88, baseHeight: 74, neck: { x: 0.74, y: 0.52, w: 0.14, h: 0.12, rot: 0.30 } },
-    "collie-stand": { anchorX: 0.50, anchorY: 0.92, baseHeight: 118, neck: { x: 0.71, y: 0.43, w: 0.15, h: 0.08, rot: 0.36 } },
-    "collie-run": { anchorX: 0.50, anchorY: 0.90, baseHeight: 102, neck: { x: 0.72, y: 0.46, w: 0.13, h: 0.09, rot: 0.34 } },
     "collie-sleep": { anchorX: 0.50, anchorY: 0.88, baseHeight: 72, neck: { x: 0.66, y: 0.48, w: 0.14, h: 0.09, rot: 0.22 } },
     "mailbox-down": { anchorX: 0.52, anchorY: 0.96, baseHeight: 122 },
     "mailbox-up": { anchorX: 0.52, anchorY: 0.96, baseHeight: 138 },
-    "signpost": { anchorX: 0.45, anchorY: 0.95, baseHeight: 112 },
     "windmill-blades": { anchorX: 0.50, anchorY: 0.50, baseHeight: 236 },
   };
 
@@ -237,7 +209,6 @@
       totalCount++;
       const img = new Image();
       img.decoding = "async";
-      let triedFallback = false;
       img.onload = () => {
         loadedCount++;
         for (const bk of Array.from(bakedCache.keys())) {
@@ -260,11 +231,6 @@
         }
       };
       img.onerror = () => {
-        if (!triedFallback && FALLBACK_SPRITE_PATHS[key] && img.src !== FALLBACK_SPRITE_PATHS[key]) {
-          triedFallback = true;
-          img.src = FALLBACK_SPRITE_PATHS[key];
-          return;
-        }
         loadedCount++;
         if (typeof onUpdate === "function") onUpdate(key, null);
       };
@@ -360,11 +326,11 @@
 
     function getPetSprite(coatKey, pose) {
       const cfg = getCoatConfig(coatKey);
-      const normPose = pose === "run" || pose === "sleep" ? pose : "stand";
-      const metaKey = `collie-${normPose}`;
+      const isSleep = pose === "sleep";
+      const key = isSleep ? "collie-sleep" : (cfg.sheetKey || "collie-sheet");
       return {
-        img: getImage(metaKey),
-        meta: SPRITE_META[metaKey],
+        img: getImage(key),
+        meta: SPRITE_META[isSleep ? "collie-sleep" : "sheep-rest"],
         coat: cfg,
         filter: cfg.filter || "none",
         isFallback: cfg.id !== "border-collie" && cfg.id !== "husky",

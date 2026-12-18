@@ -1264,7 +1264,7 @@
         pinnedLocation = null;
         pinnedLocationSource = "none";
         clearCitySearch();
-        const env = await fetchLiveEnvironment({ force: true, allowGeo: true, checkPinned: false, notify: false });
+        const env = await fetchLiveEnvironment({ force: true, allowGeo: false, checkPinned: false, notify: false });
         const city = env?.location?.city || "自动定位";
         showToast(`已恢复自动定位：${city}`);
         return true;
@@ -1441,7 +1441,8 @@
           await fetchPinnedLocation();
         }
         let coords = null;
-        if (cfg.allowGeo !== false && !pinnedLocation) {
+        // Opt-in browser geolocation ONLY when explicitly triggered by user clicking the locate button
+        if (cfg.allowGeo === true && !pinnedLocation) {
           coords = await probeBrowserCoords(force ? 3500 : 2200, force);
         }
         const params = new URLSearchParams();
@@ -1615,9 +1616,9 @@
       }
     }, 15 * 60 * 1000);
 
-    // Kick off non-blocking environment fetch right after initial frame
+    // Kick off non-blocking environment fetch right after initial frame (never auto-prompts browser geolocation)
     setTimeout(() => {
-      fetchLiveEnvironment({ force: false, allowGeo: true, notify: false });
+      fetchLiveEnvironment({ force: false, allowGeo: false, notify: false });
     }, 120);
 
     $("view-topic").addEventListener("click", () => setViewMode("topic"));

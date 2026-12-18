@@ -3,7 +3,7 @@
   "id": "collie-pasture",
   "name": "青青草原",
   "subtitle": "单机 Agent 可视化态势与交互草原",
-  "description": "纯单机版 Collie Topic-first 可视化交互草原：2.5D 写实开阔草原上每只羊代表一个活跃话题，支持随实时定位与天气自动变换草原气候氛围、四向真实迈步与贴地阴影、底层 Agent 退居折叠执行详情、点击就近悬浮弹窗直接回复与原地拍板。浏览与控制不唤醒 Router，零社交零外发上报。",
+  "description": "纯单机版 Collie Topic-first 2.5D 可视化交互草原（Linux only）：2.5D 写实开阔草原上每只羊代表一个活跃话题，支持随实时天气与固定城市自动变换草原气候氛围、四向真实迈步与贴地阴影、底层 Agent 退居折叠执行详情、点击就近悬浮弹窗直接回复与原地拍板。浏览与控制不唤醒 Router，不上传对话与工作区数据；仅在启用动态天气或城市搜索时通过 HTTPS 访问公开天气与地理编码服务。",
   "author": "DzAvril",
   "license": "MIT",
   "version": "0.4.0",
@@ -22,12 +22,22 @@
   },
   "permissions": {
     "access": "read_write",
-    "write_confirmation": "owner_only"
+    "write_confirmation": "owner_only",
+    "network": [
+      "127.0.0.1",
+      "api.open-meteo.com",
+      "geocoding-api.open-meteo.com",
+      "ipwho.is",
+      "wttr.in",
+      "api.bigdatacloud.net",
+      "nominatim.openstreetmap.org"
+    ]
   },
   "install_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "init"],
   "start_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "start"],
   "stop_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "stop"],
   "restart_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "restart"],
+  "uninstall_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "uninstall"],
   "status_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/status.py"],
   "logs": {
     "type": "file",
@@ -54,15 +64,6 @@
         { "value": "topic", "label": "按话题分围栏（推荐）" },
         { "value": "machine", "label": "按机器分地形" }
       ]
-    },
-    {
-      "key": "usage_rank_port",
-      "label": "本机 usage-rank 只读端口（0 关闭复用）",
-      "type": "number",
-      "default": 7796,
-      "min": 0,
-      "max": 65535,
-      "help": "仅本机 127.0.0.1 只读拉取 team=0 单机复盘数据，不可用时自动降级。"
     }
   ]
 }

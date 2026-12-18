@@ -5,8 +5,6 @@ Responsibilities:
   2. Answer /health?challenge=... HMAC probes for fail-closed status.py.
   3. Serve proxy_guard-verified plugin endpoints:
      - GET /api/config (plugin view preferences)
-     - GET /api/usage-rank (read-only local 127.0.0.1 usage-rank?team=0 proxy with
-       60s TTL cache, 1.5s timeout, sanitized single-user fields, graceful fallback).
      - GET /api/environment (and /api/weather alias): pinned > browser > IP weather/solar data.
      - GET /api/city-search: city search via Open-Meteo Geocoding + built-in fallback table.
      - GET/POST/DELETE /api/location: plugin-local pinned city persistence (location.json).
@@ -23,15 +21,11 @@ import contextlib
 import gzip
 import hashlib
 import hmac
-import http.client
 import ipaddress
 import json
 import os
 import re
-import socket
-import sys
 import threading
-import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,8 +37,18 @@ import weather_env
 
 STATIC = Path(__file__).resolve().with_name("static")
 PREFIX = "/plugins/collie-pasture"
-# Exact SHA-256 of the URL-rewriting script injected by Collie Hub proxy for /plugins/collie-pasture.
-HUB_SCRIPT_HASH = "'sha256-gnQHPKhsLo+O09enOE28qkcpj90uTzEhpvTnzk6b4KY='"
+# Collie Pasture uses exclusively relative URLs (./ and ../../api/), so strict `script-src 'self'`
+# works across Collie Hub versions without hardcoding a brittle proxy-shim SHA-256 hash.
+# Operators who also wish to allowlist a specific Hub inline shim may set COLLIE_PASTURE_HUB_SCRIPT_HASH.
+_CSP_HASH_RE = re.compile(r"^'sha(?:256|384|512)-[A-Za-z0-9+/=]{32,128}'$")
+
+
+def _optional_hub_script_hash() -> str | None:
+    raw = os.environ.get("COLLIE_PASTURE_HUB_SCRIPT_HASH", "").strip()
+    if raw and _CSP_HASH_RE.fullmatch(raw):
+        return raw
+    return None
+
 
 ASSETS: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html"),
@@ -75,29 +79,12 @@ ASSETS: dict[str, tuple[str, str]] = {
     "/assets/sprites/mailbox-down.webp": ("assets/sprites/mailbox-down.webp", "image/webp"),
     "/assets/sprites/mailbox-up.webp": ("assets/sprites/mailbox-up.webp", "image/webp"),
     "/assets/sprites/windmill-blades.webp": ("assets/sprites/windmill-blades.webp", "image/webp"),
-    "/assets/sprites/collie-stand.png": ("assets/sprites/collie-stand.png", "image/png"),
-    "/assets/sprites/collie-run.png": ("assets/sprites/collie-run.png", "image/png"),
-    "/assets/sprites/collie-sleep.png": ("assets/sprites/collie-sleep.png", "image/png"),
-    "/assets/sprites/sheep-graze.png": ("assets/sprites/sheep-graze.png", "image/png"),
-    "/assets/sprites/sheep-walk.png": ("assets/sprites/sheep-walk.png", "image/png"),
-    "/assets/sprites/sheep-rest.png": ("assets/sprites/sheep-rest.png", "image/png"),
-    "/assets/sprites/sheep-lie.png": ("assets/sprites/sheep-lie.png", "image/png"),
-    "/assets/sprites/sheep-sheet.png": ("assets/sprites/sheep-sheet.png", "image/png"),
-    "/assets/sprites/collie-sheet.png": ("assets/sprites/collie-sheet.png", "image/png"),
-    "/assets/sprites/husky-sheet.png": ("assets/sprites/husky-sheet.png", "image/png"),
-    "/assets/sprites/mailbox-down.png": ("assets/sprites/mailbox-down.png", "image/png"),
-    "/assets/sprites/mailbox-up.png": ("assets/sprites/mailbox-up.png", "image/png"),
-    "/assets/sprites/signpost.png": ("assets/sprites/signpost.png", "image/png"),
-    "/assets/sprites/windmill-blades.png": ("assets/sprites/windmill-blades.png", "image/png"),
     "/audio/sheep-baa.mp3": ("audio/sheep-baa.mp3", "audio/mpeg"),
     "/audio/dog-bark.mp3": ("audio/dog-bark.mp3", "audio/mpeg"),
     "/audio/whistle.mp3": ("audio/whistle.mp3", "audio/mpeg"),
 }
 
 COMPRESSIBLE_PREFIXES = ("text/", "image/svg+xml", "application/json")
-USAGE_RANK_CACHE_TTL = 60.0
-USAGE_RANK_TIMEOUT = 1.5
-USAGE_RANK_MAX_BYTES = 2 * 1024 * 1024
 LOCATION_BODY_MAX_BYTES = 16 * 1024
 
 
@@ -241,153 +228,23 @@ class RequestError(Exception):
         super().__init__(message)
 
 
-def sanitize_usage_rank(raw: dict) -> dict:
-    """Extract only single-user, non-sensitive telemetry from usage-rank?team=0."""
-    if not isinstance(raw, dict):
-        return {"available": False, "reason": "invalid_payload"}
-
-    windows = raw.get("windows") if isinstance(raw.get("windows"), dict) else {}
-    week = windows.get("week") if isinstance(windows.get("week"), dict) else {}
-    win14 = windows.get("14d") if isinstance(windows.get("14d"), dict) else {}
-    daily_raw = raw.get("daily_14") if isinstance(raw.get("daily_14"), list) else []
-
-    daily_14 = []
-    for item in daily_raw[-14:]:
-        if not isinstance(item, dict):
-            continue
-        inp = int(item.get("input_tokens") or 0)
-        out = int(item.get("output_tokens") or 0)
-        cache = int(item.get("cache_read_tokens") or 0)
-        daily_14.append({
-            "date": str(item.get("date") or "")[:16],
-            "label": str(item.get("label") or "")[:16],
-            "weekday": str(item.get("weekday") or "")[:8],
-            "turns": int(item.get("turns") or 0),
-            "peak": int(item.get("peak") or 0),
-            "hours": round(float(item.get("hours") or 0.0), 1),
-            "completed_tasks": int(item.get("completed_tasks") or 0),
-            "input_tokens": inp,
-            "output_tokens": out,
-            "cache_read_tokens": cache,
-            "total_tokens": inp + out + cache,
-        })
-
-    today_row = daily_14[-1] if daily_14 else {}
-    rhythm = week.get("rhythm") if isinstance(week.get("rhythm"), dict) else {}
-    hourly_src = rhythm.get("hourly_turns") if isinstance(rhythm.get("hourly_turns"), list) else week.get("hourly_turns")
-    hourly_turns = [int(x or 0) for x in (hourly_src or [])[:24]]
-    while len(hourly_turns) < 24:
-        hourly_turns.append(0)
-
-    models = []
-    for m in (week.get("models") or [])[:8]:
-        if not isinstance(m, dict):
-            continue
-        models.append({
-            "name": str(m.get("name") or "")[:64],
-            "pct": int(m.get("pct") or 0),
-            "exact_pct": round(float(m.get("exact_pct") or m.get("pct") or 0), 1),
-            "turns": int(m.get("turns") or 0),
-            "input_tokens": int(m.get("input_tokens") or 0),
-            "output_tokens": int(m.get("output_tokens") or 0),
-            "cache_read_tokens": int(m.get("cache_read_tokens") or 0),
-            "p50_sec": round(float(m["p50_sec"]), 1) if m.get("p50_sec") is not None else None,
-        })
-
-    engines = []
-    for e in (week.get("engines") or [])[:8]:
-        if not isinstance(e, dict):
-            continue
-        engines.append({
-            "key": str(e.get("key") or "")[:32],
-            "name": str(e.get("name") or "")[:48],
-            "pct": int(e.get("pct") or 0),
-            "turns": int(e.get("turns") or 0),
-            "input_tokens": int(e.get("input_tokens") or 0),
-            "output_tokens": int(e.get("output_tokens") or 0),
-            "cache_read_tokens": int(e.get("cache_read_tokens") or 0),
-            "active_hours": round(float(e.get("active_hours") or 0.0), 1),
-        })
-
-    def _window_summary(w: dict) -> dict:
-        inp = int(w.get("input_tokens") or 0)
-        out = int(w.get("output_tokens") or 0)
-        cache = int(w.get("cache_read_tokens") or 0)
-        total = int(w.get("total_tokens") or (inp + out + cache))
-        return {
-            "input_tokens": inp,
-            "output_tokens": out,
-            "cache_read_tokens": cache,
-            "total_tokens": total,
-            "turns": int(w.get("turns") or 0),
-            "peak": int(w.get("peak") or 0),
-            "worker_ok_pct": round(float(w["worker_ok_pct"]), 1) if w.get("worker_ok_pct") is not None else None,
-            "worker_p50_sec": round(float(w["worker_p50_sec"]), 1) if w.get("worker_p50_sec") is not None else None,
-            "completed_tasks": int(w.get("completed_tasks") or 0),
-            "active_days": int(w.get("active_days") or 0),
-        }
-
-    return {
-        "available": True,
-        "generated_at": str(raw.get("generated_at") or "")[:40],
-        "today": today_row,
-        "week": _window_summary(week),
-        "days14": _window_summary(win14),
-        "hourly_turns": hourly_turns,
-        "peak_hour": rhythm.get("peak_hour"),
-        "peak_window": str(rhythm.get("peak_window") or "")[:32],
-        "models": models,
-        "engines": engines,
-        "daily_14": daily_14,
-    }
-
-
-def fetch_local_usage_rank(port: int, timeout: float = USAGE_RANK_TIMEOUT) -> dict:
-    """Fetch local 127.0.0.1 usage-rank dashboard with team=0 (strictly loopback, read-only)."""
-    if type(port) is not int or not 1024 <= port <= 65535:
-        return {"available": False, "reason": "disabled"}
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-    try:
-        conn.request("GET", "/api/dashboard?team=0", headers={"Accept": "application/json"})
-        resp = conn.getresponse()
-        if resp.status != 200:
-            return {"available": False, "reason": f"http_{resp.status}"}
-        body = resp.read(USAGE_RANK_MAX_BYTES + 1)
-        if len(body) > USAGE_RANK_MAX_BYTES:
-            return {"available": False, "reason": "payload_too_large"}
-        data = json.loads(body.decode("utf-8"))
-        return sanitize_usage_rank(data)
-    except (OSError, ValueError, TimeoutError, http.client.HTTPException):
-        return {"available": False, "reason": "offline"}
-    finally:
-        conn.close()
-
-
 class Application:
     def __init__(
         self,
         root: Path,
         config: dict,
         instance_id: str,
-        fetcher: Callable[[int], dict] | None = None,
         env_service: weather_env.EnvironmentService | None = None,
     ):
         self.root = root
         self.config = config
         self.instance_id = instance_id
-        self._fetcher = fetcher or fetch_local_usage_rank
         if env_service is not None:
             self.env_service = env_service
         else:
             self.env_service = weather_env.EnvironmentService(
                 location_file=service.data_root(root) / "location.json",
             )
-        self._cache_lock = threading.Lock()
-        self._fetch_lock = threading.Lock()
-        self._usage_cache: dict | None = None
-        self._usage_json: bytes | None = None
-        self._usage_etag: str = ""
-        self._usage_cached_at: float = 0.0
         self.static_cache = _StaticAssetCache(STATIC)
         cfg_obj = self.public_config()
         self._config_json: bytes = json.dumps(cfg_obj, separators=(",", ":")).encode("ascii")
@@ -396,40 +253,10 @@ class Application:
     def public_config(self) -> dict:
         return {
             "default_view": self.config.get("default_view", "topic"),
-            "usage_rank_enabled": bool(self.config.get("usage_rank_port", 0)),
         }
 
     def get_config_encoded(self) -> tuple[bytes, str]:
         return self._config_json, self._config_etag
-
-    def get_usage_rank(self, *, force: bool = False) -> dict:
-        data, _, _ = self.get_usage_rank_encoded(force=force)
-        return data
-
-    def get_usage_rank_encoded(self, *, force: bool = False) -> tuple[dict, bytes, str]:
-        port = self.config.get("usage_rank_port", 0)
-        if not port:
-            res = {"available": False, "reason": "disabled"}
-            raw = b'{"available":false,"reason":"disabled"}'
-            return res, raw, '"disabled"'
-        now = time.monotonic()
-        with self._cache_lock:
-            if not force and self._usage_cache is not None and self._usage_json is not None and (now - self._usage_cached_at) < USAGE_RANK_CACHE_TTL:
-                return self._usage_cache, self._usage_json, self._usage_etag
-        with self._fetch_lock:
-            now = time.monotonic()
-            with self._cache_lock:
-                if not force and self._usage_cache is not None and self._usage_json is not None and (now - self._usage_cached_at) < USAGE_RANK_CACHE_TTL:
-                    return self._usage_cache, self._usage_json, self._usage_etag
-            result = self._fetcher(port)
-            encoded = json.dumps(result, separators=(",", ":")).encode("ascii")
-            etag = f'"{hashlib.sha256(encoded).hexdigest()[:16]}"'
-            with self._cache_lock:
-                self._usage_cache = result
-                self._usage_json = encoded
-                self._usage_etag = etag
-                self._usage_cached_at = time.monotonic()
-            return result, encoded, etag
 
     def get_environment_encoded(
         self,
@@ -527,7 +354,9 @@ class PastureHandler(BaseHTTPRequestHandler):
     def _headers(self, status: int, kind: str, size: int | None, extra: dict | None = None, *, cache_control: str = "no-store") -> None:
         scripts = "'self'"
         if kind.startswith("text/html") and self.headers.get_all("X-Forwarded-Prefix") == [PREFIX]:
-            scripts += " " + HUB_SCRIPT_HASH
+            opt_hash = _optional_hub_script_hash()
+            if opt_hash:
+                scripts += " " + opt_hash
         self.send_response(status)
         if kind:
             self.send_header("Content-Type", kind)
@@ -643,12 +472,6 @@ class PastureHandler(BaseHTTPRequestHandler):
                 if path == "/api/config":
                     self._require_hub_proxy()
                     body, etag = app.get_config_encoded()
-                    self.send_encoded_json(body, etag)
-                    return
-                if path == "/api/usage-rank":
-                    self._require_hub_proxy()
-                    force = query.get("refresh") == "1"
-                    _, body, etag = app.get_usage_rank_encoded(force=force)
                     self.send_encoded_json(body, etag)
                     return
                 if path in ("/api/environment", "/api/weather"):

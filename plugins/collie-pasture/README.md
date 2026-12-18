@@ -1,10 +1,12 @@
 # Collie Pasture / 青青草原 (`collie-pasture`)
 
-Standalone, zero-external-dependency Topic-first 2.5D interactive meadow plugin for [Collie](https://github.com/lihuanyu0w0/collie).
+> **Platform support:** **Linux only** (relies on Linux `pidfd` lifecycle control and `/proc` reverse-proxy verification; requires Collie `v0.4.14+` and Python `3.10+`).
 
-Each sheep on the sunlit 2.5D meadow represents an active Collie topic, while the Border Collie patrols the hub, the Windmill tracks scheduled timers, the Mailbox highlights pending decisions, the Barn (`羊圈`) archives idle topics, and the Silo summarizes local token usage & rolling quota.
+Standalone, zero-external-dependency Topic-first 2.5D interactive meadow plugin for [Collie](https://github.com/lihuanyu0w0/collie) on **Linux**.
 
-纯单机版 Collie Topic-first 2.5D 可视化交互草原插件：每只羊代表一个活跃话题，边牧居中巡场，风车承载定时任务，信箱提示待拍板决策，羊圈归档历史话题，谷仓与狗粮盆呈现单机 Token 复盘与滚动额度水位。浏览与控制不唤醒 Router，零社交、零外发遥测。
+Each sheep on the sunlit 2.5D meadow represents an active Collie topic, while the Border Collie patrols the hub, the Windmill tracks scheduled timers, the Mailbox highlights pending decisions, the Barn (`羊圈`) archives idle topics, and the Silo summarizes native Collie Hub token usage & rolling quota.
+
+纯单机版 Collie Topic-first 2.5D 可视化交互草原插件（仅支持 **Linux**）：每只羊代表一个活跃话题，边牧居中巡场，风车承载定时任务，信箱提示待拍板决策，羊圈归档历史话题，谷仓与狗粮盆呈现 Collie Hub 原生单机 Token 与滚动额度水位。浏览与控制不唤醒 Router，不上传对话、代码或工作区数据。
 
 ## Screenshots / 演示截图
 
@@ -22,21 +24,35 @@ Each sheep on the sunlit 2.5D meadow represents an active Collie topic, while th
   - 1 sheep = 1 active topic (parallel workers roll up cleanly with badge counts), with 4-direction walk cycles, ground shadows, and anti-overlap layout.
   - Press `V` (or toggle in the top bar) to switch between **Topic Flock** and **Machine Camps**.
 - **Real-Time Location & Dynamic Weather Atmosphere**:
-  - Automatically adapts sky, lighting, clouds, rain, snow, fog, thunder, and wind to your local time of day and weather (Open-Meteo / IP fallback).
+  - Automatically adapts sky, lighting, clouds, rain, snow, fog, thunder, and wind to your local time of day and weather via HTTPS public weather/geocoding APIs (gracefully falls back to local system clock offline).
   - Supports **Pinned City** search & server-side persistence (`location.json` in `${COLLIE_DIR}/collie-pasture/`, never committed), plus 9 one-click weather/time-of-day preview presets and an Eco Mode toggle.
+  - Browser geolocation (`navigator.geolocation`) is **never** prompted automatically on page load — it is only requested when you explicitly click the locate/refresh button in the weather popover.
 - **Widenable Topic Popover & In-Place Decisions**:
   - Click any sheep to open a nearby non-overlapping chat & decision popover with full GFM Markdown (tables, code blocks, callouts, image attachments), one-click **Widen / Restore** & edge drag-resize, auto-scroll to latest message, and multi-option decision approval cards.
 - **Configurable Auto-Pen Barn (`羊圈`)**:
   - Idle completed topics automatically return to the Barn after a configurable threshold (hours, days, or custom duration), while active/open-dialog topics are shielded; release any archived topic back to the meadow in one click.
 - **Native Appearance & Coat Sync**:
   - Syncs with Collie's light/dark theme and all 6 native coats (Border Collie, Shiba, Husky, Blue Cat, Ragdoll, Black Cat).
-- **Loopback-Only Security & Zero Router Wake**:
-  - Backend binds strictly to `127.0.0.1:<ephemeral-port>` with `proxy_guard` verification, never writes `herd.db`, and never wakes the Router during browsing.
+- **Loopback-Only Local Backend & Zero Router Wake**:
+  - Backend binds strictly to `127.0.0.1:<ephemeral-port>` with Linux `/proc` `proxy_guard` verification, never writes `herd.db`, and never wakes the Router during browsing.
   - All interactive mutations go through same-origin Collie Hub APIs (`../../api/...`) gated on real user clicks (`event.isTrusted`).
+
+## Network & Privacy / 网络与隐私说明
+
+All network hosts are explicitly declared in `plugin.json` (`permissions.network`):
+
+- **Local loopback (`127.0.0.1`)**: Local health probes and Collie Hub plugin cache refresh.
+- **Live weather & geocoding (HTTPS-only, redirects disabled, zero API keys)**:
+  - `api.open-meteo.com` & `wttr.in` — live weather and sunrise/sunset window for the active or pinned coordinates.
+  - `geocoding-api.open-meteo.com` — city search in the Pinned City picker (with built-in offline city fallback).
+  - `ipwho.is` & `wttr.in` — coarse IP geolocation fallback when no city is pinned and browser location is not used.
+  - `api.bigdatacloud.net` & `nominatim.openstreetmap.org` — reverse geocoding of rounded (2-decimal) coordinates only when you click the locate button.
+
+**What is never sent:** Collie conversations, topic titles, worker prompts/logs, workspace files, credentials, or usage telemetry are never transmitted outside your machine. Setting a **Pinned City** bypasses IP geolocation and reverse geocoding completely.
 
 ## Install / 安装
 
-Requires Collie `v0.4.14+` and Python `3.10+` (standard library only, zero pip/npm runtime dependencies).
+Requires **Linux**, Collie `v0.4.14+`, and Python `3.10+` (standard library only, zero pip/npm runtime dependencies).
 
 ```bash
 collie plugin add https://github.com/lihuanyu0w0/collie-plugins --id collie-pasture
@@ -51,6 +67,19 @@ collie plugin add ./plugins/collie-pasture
 ```
 
 Once started, open **青青草原** from the Collie sidebar or visit `/plugins/collie-pasture/` on your Collie Hub.
+
+## Uninstall / 卸载
+
+```bash
+collie plugin stop collie-pasture
+collie plugin rm collie-pasture
+```
+
+Uninstalling runs `service.py uninstall`, which stops any running backend process and removes ephemeral runtime files (`runtime.json`, `instance.lock`, `control.lock`, `service.log`). User preferences under `${COLLIE_DIR}/collie-pasture/` (default `~/.collie/collie-pasture/`, containing `config.json` and optional `location.json`) are preserved so reinstalls keep your settings; remove the directory manually if you want a full cleanup:
+
+```bash
+rm -rf "${COLLIE_DIR:-$HOME/.collie}/collie-pasture"
+```
 
 ## Keyboard Shortcuts / 快捷键
 
@@ -68,10 +97,10 @@ Once started, open **青青草原** from the Collie sidebar or visit `/plugins/c
 ## Development & Tests / 本地测试
 
 ```bash
-# Python backend & security tests
+# Python backend, weather security & proxy_guard tests
 python3 -m unittest discover -s plugins/collie-pasture/tests -v
 
-# Frontend store, layout, Markdown, popover & weather tests (Node 20+)
+# Frontend store, layout, Markdown, actions, popover & weather tests (Node 20+)
 node --test plugins/collie-pasture/tests/test_store.mjs
 
 # Strict manifest validation

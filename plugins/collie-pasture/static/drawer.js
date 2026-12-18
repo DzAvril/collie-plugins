@@ -2168,7 +2168,10 @@
                   if (!cev.isTrusted) return;
                   commitRename(cev, true);
                 });
-                mergeRow.append(confirmB);
+                const abortB = el("button", "btn sm", "取消");
+                abortB.type = "button";
+                abortB.addEventListener("click", () => { mergeRow.style.display = "none"; hint.textContent = ""; });
+                mergeRow.append(confirmB, abortB);
               } else {
                 hint.textContent = err.message || "重命名失败";
                 toast(err.message || "重命名失败", true);
@@ -3307,7 +3310,7 @@
         const emptyCard = el("div", "card");
         emptyCard.append(
           el("div", "card-head", "暂未接入滚动额度监控"),
-          el("div", "card-meta", "安装或启用 llmproxy-quota-monitor 插件后，狗粮盆（5h 短期额度）与麻布大粮袋（7d 长期额度）将自动展示双额度余量、三色告警与重置倒计时。")
+          el("div", "card-meta", "当 Collie Hub 配置了滚动额度快照后，狗粮盆（短期额度）与麻布大粮袋（长期额度）将自动展示双额度余量、三色告警与重置倒计时。")
         );
         bodyEl.appendChild(emptyCard);
         return;
@@ -3380,13 +3383,21 @@
       const reloadBtn = el("button", "btn sm");
       reloadBtn.append(labelWithIcon("refresh", "更新", 12));
       reloadBtn.type = "button";
-      reloadBtn.addEventListener("click", () => {
-        store.loadUsageRank(true);
-        toast("正在刷新谷仓收成数据");
+      reloadBtn.addEventListener("click", async (ev) => {
+        if (!ev.isTrusted) return;
+        reloadBtn.disabled = true;
+        try {
+          await actions.refreshQuota(ev);
+          toast("已触发 Collie Hub 统计刷新");
+        } catch (err) {
+          toast(err.message || "刷新冷却中或失败", true);
+        } finally {
+          reloadBtn.disabled = false;
+        }
       });
       setHeader(
         "谷仓 · 今日牧场收成账本",
-        t.source === "usage-rank" ? "数据源：本机 usage-rank (team=0 纯单机)" : "数据源：Collie Hub 原生统计",
+        "数据源：Collie Hub 原生统计",
         reloadBtn,
         "silo"
       );
@@ -3530,9 +3541,7 @@
         svg.appendChild(tx);
       }
       hCard.append(svg);
-      if (t.source !== "usage-rank") {
-        hCard.append(el("div", "card-meta", "本机未检测到 usage-rank，已降级为 Hub 原生统计；启动 usage-rank 可解锁完整 24h 与 14 天复盘。"));
-      }
+      hCard.append(el("div", "card-meta", "基于 Collie Hub 原生额度快照与近 24 小时会话消息统计。"));
       bodyEl.appendChild(hCard);
 
       // 4. Secondary 14-day trend & Model distribution collapsed by default (clean initial card with zero clipped bottom text!)

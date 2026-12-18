@@ -169,7 +169,7 @@
   }
 
   /**
-   * Draw a hand-painted Topic Sheep using the 2x4 sprite sheet (or sheep-rest.png when napping).
+   * Draw a hand-painted Topic Sheep using the 2x4 sprite sheet (or sheep-rest.webp when napping).
    * Row 0 = SE (mirror = SW), Row 1 = NE (mirror = NW). Pure drawImage, strict 60fps!
    */
   function drawTopicSheep(ctx, opts) {

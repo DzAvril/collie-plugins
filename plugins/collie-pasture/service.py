@@ -28,7 +28,6 @@ DEFAULTS = {
     "host": "127.0.0.1",
     "port": 0,
     "default_view": "topic",
-    "usage_rank_port": 7796,
 }
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -107,9 +106,6 @@ def load_config(collie_dir: Path) -> dict:
     port = config["port"]
     if type(port) is not int or (port != 0 and not 1024 <= port <= 65535):
         raise ServiceError("监听端口无效（需为 0 或 1024–65535）")
-    ur_port = config["usage_rank_port"]
-    if type(ur_port) is not int or (ur_port != 0 and not 1024 <= ur_port <= 65535):
-        raise ServiceError("usage-rank 端口无效（需为 0 或 1024–65535）")
     if config["default_view"] not in ("topic", "machine"):
         raise ServiceError("默认分区模式无效")
     return config
@@ -290,7 +286,11 @@ def hub_port(collie_dir: Path) -> int | None:
             if len(raw) > 256:
                 return None
             address = raw.strip()
-        match = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", address)
+        match = re.fullmatch(
+            r"(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|localhost)?:([0-9]{1,5})",
+            address,
+            re.I,
+        )
         if not match or not 1024 <= int(match[1]) <= 65535:
             return None
         return int(match[1])
@@ -435,10 +435,42 @@ def control(collie_dir: Path, action: str) -> None:
             _start(collie_dir)
 
 
+def uninstall(collie_dir: Path, *, purge: bool = False) -> None:
+    """Stop any running instance and clean ephemeral runtime files under ${COLLIE_DIR}/collie-pasture/."""
+    root = data_root(collie_dir)
+    if not root.exists():
+        return
+    with lock(collie_dir, "control.lock"):
+        _stop(collie_dir)
+        ephemeral = ("runtime.json", "instance.lock", "service.log")
+        targets = ephemeral + (("config.json", "location.json") if purge else ())
+        for name in targets:
+            path = root / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                path.unlink(missing_ok=True)
+    # Remove control.lock after releasing it, and remove the plugin data dir if empty
+    lock_path = root / "control.lock"
+    try:
+        info = lock_path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+            lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        root.rmdir()
+    except OSError:
+        pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Collie 青青草原")
-    parser.add_argument("action", choices=("init", "start", "stop", "restart", "status", "_serve"))
+    parser.add_argument("action", choices=("init", "start", "stop", "restart", "uninstall", "status", "_serve"))
     parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--purge", action="store_true", help="卸载时同时清理 config.json 与 location.json")
     args = parser.parse_args()
     collie_dir = (args.data_dir or collie_root()).resolve()
     try:
@@ -448,6 +480,8 @@ def main() -> int:
             return code
         if args.action == "init":
             initialize(collie_dir)
+        elif args.action == "uninstall":
+            uninstall(collie_dir, purge=args.purge)
         elif args.action == "_serve":
             serve_foreground(collie_dir)
         else:

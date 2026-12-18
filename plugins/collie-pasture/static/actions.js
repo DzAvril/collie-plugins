@@ -376,7 +376,10 @@
 
   /**
    * Rename (or confirmed-merge) a topic via Collie native POST /api/super/topics/organize.
-   * Handles HTTP 409 merge-confirmation gracefully if a newer Hub enforces server-side 409 merge guard.
+   * Collie v0.4.14+ decodes this endpoint with DisallowUnknownFields():
+   *   - Normal rename sends `{ from, to, reject_merge: true }` so accidental merges return 409.
+   *   - Confirmed merge (`opts.confirmMerge === true`) omits `reject_merge` (sends `{ from, to }` only,
+   *     never an undeclared `merge` field that would trigger HTTP 400).
    */
   async function renameTopic(event, fromTitle, toTitle, opts) {
     requireTrusted(event);
@@ -386,21 +389,10 @@
     if (!to) throw new Error("请输入新的话题名称");
     if (from === to) return { from, to, unchanged: true };
 
-    const body = { from, to };
-    try {
-      const res = await hubFetch("/super/topics/organize", { method: "POST", body });
-      return res.data;
-    } catch (err) {
-      if (err && err.status === 409 && opts && opts.confirmMerge) {
-        // Forward-compatible with PR #43 server-side 409 merge confirmation if installed on Hub
-        const res2 = await hubFetch("/super/topics/organize", {
-          method: "POST",
-          body: { from, to, merge: true },
-        });
-        return res2.data;
-      }
-      throw err;
-    }
+    const confirmMerge = Boolean(opts && opts.confirmMerge);
+    const body = confirmMerge ? { from, to } : { from, to, reject_merge: true };
+    const res = await hubFetch("/super/topics/organize", { method: "POST", body });
+    return res.data;
   }
 
   /** Sync Collie native coat preference via PATCH /api/ui-prefs (gracefully tolerates direct/offline mode). */

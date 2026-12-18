@@ -8,7 +8,7 @@ Data pipeline (zero API keys, short timeouts, 18-minute in-memory cache, gracefu
        Resolves city via coordinate-cached reverse geocoding:
        BigDataCloud (zh) -> Nominatim (zh-CN) -> built-in Haversine nearest city -> safe timezone fallback
        (never hard-mapping multi-city timezones like Asia/Shanghai to "上海").
-     - Priority 3 (ip): IP geolocation fallback: ipwho.is -> ip-api.com -> wttr.in.
+     - Priority 3 (ip): HTTPS-only IP geolocation fallback: ipwho.is -> wttr.in.
      - Priority 4 (local): System clock & timezone degraded fallback (never raises or blocks).
   2. City search:
      - Primary: Open-Meteo Geocoding API (language=zh, bounded timeout).
@@ -50,7 +50,7 @@ MAX_CACHE_ENTRIES = 16
 MAX_REVGEO_CACHE_ENTRIES = 64
 MAX_SEARCH_CACHE_ENTRIES = 64
 DEFAULT_NEAREST_RADIUS_KM = 120.0
-USER_AGENT = "collie-pasture/0.4"
+USER_AGENT = "collie-pasture/0.4 (+https://github.com/lihuanyu0w0/collie-plugins)"
 
 # Multi-city national timezones that must NEVER be hard-mapped to a single city name.
 MULTI_CITY_TIMEZONES = frozenset({
@@ -501,7 +501,7 @@ def _canonical_loc_source(location_source: str) -> str:
         return "pinned"
     if location_source == "browser":
         return "browser"
-    if location_source in ("ip", "ipwho", "ip-api", "wttr"):
+    if location_source in ("ip", "ipwho", "wttr"):
         return "ip"
     return "local"
 
@@ -525,7 +525,26 @@ def _resolve_local_datetime(
     return datetime.fromtimestamp(now_epoch).astimezone()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP 3xx redirects to prevent cross-scheme downgrade and loopback/SSRF pivots."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirects are disabled ({code})",
+            headers,
+            fp,
+        )
+
+
+_HTTPS_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def _default_http_get_json(url: str, timeout: float = HTTP_TIMEOUT_SEC) -> dict:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        raise ValueError("only HTTPS URLs are permitted")
     req = urllib.request.Request(
         url,
         headers={
@@ -534,7 +553,7 @@ def _default_http_get_json(url: str, timeout: float = HTTP_TIMEOUT_SEC) -> dict:
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _HTTPS_NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
         if getattr(resp, "status", 200) != 200:
             raise OSError(f"HTTP {resp.status}")
         body = resp.read(MAX_RESPONSE_BYTES + 1)
@@ -854,7 +873,7 @@ class EnvironmentService:
         return dict(payload)
 
     def _geolocate_ip(self) -> tuple[dict | None, dict | None]:
-        """Try ipwho.is -> ip-api.com -> wttr.in. Returns (location_info, optional_wttr_raw)."""
+        """Try HTTPS-only ipwho.is -> wttr.in. Returns (location_info, optional_wttr_raw)."""
         # Source 1: ipwho.is (HTTPS)
         d1 = self._safe_get("https://ipwho.is/")
         if d1 and d1.get("success") is True:
@@ -872,26 +891,10 @@ class EnvironmentService:
                     "timezone": str(tz_obj.get("id") or "")[:64],
                 }, None
 
-        # Source 2: ip-api.com (Chinese city labels, fast fallback)
-        d2 = self._safe_get("http://ip-api.com/json/?fields=status,country,regionName,city,lat,lon,timezone&lang=zh-CN")
-        if d2 and d2.get("status") == "success":
-            lat = _num(d2.get("lat"))
-            lon = _num(d2.get("lon"))
-            if lat is not None and lon is not None:
-                return {
-                    "location_source": "ip-api",
-                    "city": _normalize_city_name(d2.get("city")),
-                    "region": str(d2.get("regionName") or "")[:48],
-                    "country": str(d2.get("country") or "")[:48],
-                    "lat": round(lat, 2),
-                    "lon": round(lon, 2),
-                    "timezone": str(d2.get("timezone") or "")[:64],
-                }, None
-
-        # Source 3: wttr.in (provides both nearest_area and weather!)
-        d3 = self._safe_get("https://wttr.in/?format=j1")
-        if d3 and isinstance(d3.get("nearest_area"), list) and d3["nearest_area"]:
-            area = d3["nearest_area"][0]
+        # Source 2: wttr.in (HTTPS; provides both nearest_area and weather!)
+        d2 = self._safe_get("https://wttr.in/?format=j1")
+        if d2 and isinstance(d2.get("nearest_area"), list) and d2["nearest_area"]:
+            area = d2["nearest_area"][0]
             if isinstance(area, dict):
                 lat = _num(area.get("latitude"))
                 lon = _num(area.get("longitude"))
@@ -913,7 +916,7 @@ class EnvironmentService:
                         "lat": round(lat, 2),
                         "lon": round(lon, 2),
                         "timezone": "",
-                    }, d3
+                    }, d2
         return None, None
 
     def _fetch_open_meteo(self, lat: float, lon: float) -> dict | None:
