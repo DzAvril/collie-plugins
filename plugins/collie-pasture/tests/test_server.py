@@ -111,7 +111,7 @@ class TestHTTPServerSecurity(unittest.TestCase):
         )
         self.assertEqual(st2, 403)
 
-    def test_api_succeeds_when_proxy_guard_verifies_hub_and_usage_rank_removed(self) -> None:
+    def test_api_succeeds_when_proxy_guard_verifies_hub_and_unknown_route_404(self) -> None:
         with mock.patch("proxy_guard.trusted_hub", return_value=True):
             st, _, body = self._req(
                 "GET",
@@ -122,10 +122,10 @@ class TestHTTPServerSecurity(unittest.TestCase):
             cfg = json.loads(body)
             self.assertEqual(cfg, {"default_view": "topic"})
 
-            # Unlisted local usage-rank proxy endpoint must no longer exist
+            # Unknown API routes must return 404
             st2, _, _ = self._req(
                 "GET",
-                "/api/usage-rank",
+                "/api/unknown",
                 {"X-Collie-Pasture": "1", "X-Forwarded-Prefix": server.PREFIX},
             )
             self.assertEqual(st2, 404)

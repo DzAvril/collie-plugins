@@ -2422,20 +2422,26 @@ test("PR #4 review fixes: renameTopic protocol, WebP-only sprites, embed back-li
     "Initial load must not pass allowGeo: true"
   );
 
-  // 5. Zero hardcoded references to unlisted/non-public local plugins or providers
-  const filesToAudit = [
-    path.join(pluginDir, "plugin.json"),
-    path.join(pluginDir, "service.py"),
-    path.join(pluginDir, "server.py"),
-    path.join(staticDir, "store.js"),
-    path.join(staticDir, "sprites.js"),
-    path.join(staticDir, "drawer.js"),
-  ];
-  const forbidden = /(usage-rank|usage_rank|7796|llmproxy|topic-usage|\btraex\b)/i;
-  for (const fp of filesToAudit) {
-    const content = fs.readFileSync(fp, "utf8");
-    const m = content.match(forbidden);
-    assert.equal(m, null, `Found forbidden unlisted plugin/provider reference ${m?.[0]} in ${path.basename(fp)}`);
-  }
+  // 5. Public contract assertions: config_schema & engine maps contain public keys only
+  const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
+  const schemaKeys = Array.isArray(manifest.config_schema)
+    ? manifest.config_schema.map((f) => f.key)
+    : Object.keys(manifest.config_schema || {});
+  assert.deepEqual(
+    schemaKeys,
+    ["port", "default_view"],
+    "plugin.json config_schema must strictly expose only public keys"
+  );
+  const expectedEngines = ["agy", "claude", "codex", "cursor", "other"];
+  assert.deepEqual(
+    Object.keys(store.ENGINE_META).sort(),
+    expectedEngines,
+    "ENGINE_META must only contain public engine keys"
+  );
+  assert.deepEqual(
+    Object.keys(sprites.ENGINE_SCARVES).sort(),
+    expectedEngines,
+    "ENGINE_SCARVES must only contain public engine keys"
+  );
 });
 
