@@ -1,0 +1,3851 @@
+/* 6-Layer Living 2.5D Meadow Canvas Renderer:
+   L1: 1920x1080 Day/Night WebP Backdrop (smooth crossfade)
+   L2: Pluggable WeatherEngine Atmosphere (tint, sunbeams, wind, vignette)
+   L3: Aligned Landmarks (windmill hub blades, water trough quota, barn silo, shed archive, roadside mailbox)
+   L4: Y-Depth Sorted Entities (open-meadow topic signposts, live sheep + engine bandana + soft repulsion, 6-coat Router pet)
+   L5: Fixed 120-slot Object-Pool Particle Engine (dandelion/dust, fireflies, rain, grazing grass, whistle rings)
+   L6: Minimap & 4-Tier Adaptive FPS (60fps interactive / 22fps active / 0fps idle / background pause)
+*/
+(function (global) {
+  "use strict";
+
+  const MAX_PARTICLES = 120;
+  const MAX_DPR = 1.5;
+  const INPUT_COOLDOWN_MS = 450;
+
+  function isTextInputElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "INPUT") {
+      const t = String(el.type || "text").toLowerCase();
+      return t !== "button" && t !== "submit" && t !== "reset" && t !== "checkbox" && t !== "radio" && t !== "range" && t !== "color" && t !== "file";
+    }
+    return Boolean(el.isContentEditable);
+  }
+
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+
+  function truncate(str, maxLen) {
+    const s = String(str || "");
+    return s.length > maxLen ? s.slice(0, maxLen - 1) + "…" : s;
+  }
+
+  const FONT_SANS = '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", "WenQuanYi Micro Hei", -apple-system, BlinkMacSystemFont, "Segoe UI", "DejaVu Sans", sans-serif';
+  const FONT_MONO = '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace';
+
+  const VALID_FILTER_STATES = Object.freeze(new Set(["working", "scheduled", "attention", "idle"]));
+
+  function normalizeFilterState(nextFilter) {
+    return VALID_FILTER_STATES.has(nextFilter) ? nextFilter : null;
+  }
+
+  function normalizeSearchQuery(nextQuery) {
+    return String(nextQuery || "").trim().toLowerCase();
+  }
+
+  function matchesTopicFilterSpec(topic, filterState, searchQuery) {
+    if (!topic) return true;
+    const f = normalizeFilterState(filterState);
+    const q = normalizeSearchQuery(searchQuery);
+    if (f === "attention" && topic.state !== "attention" && Number(topic.attentionTotal || 0) === 0) return false;
+    if (f === "working" && topic.state !== "working" && Number(topic.workingCount || 0) === 0) return false;
+    if (f === "scheduled" && topic.state !== "scheduled" && !topic.hasWaitingTimer) return false;
+    if (f === "idle" && topic.state !== "idle") return false;
+    if (q) {
+      const hay = `${topic.title || ""} ${topic.preview || ""} ${topic.latestSummary || ""} ${topic.stateLabel || ""}`.toLowerCase();
+      if (hay.includes(q)) return true;
+      if (Array.isArray(topic.agents) && topic.agents.some((a) => `${a.label || ""} ${a.kind || ""} ${a.model || ""}`.toLowerCase().includes(q))) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Reconcile an active 4-state spotlight filter against live meadow topics.
+   * When an SSE state transition leaves 0 matching sheep on the meadow (e.g. last working sheep finishes -> idle),
+   * automatically clear the filter so the entire flock never gets stranded at 0.24 opacity!
+   */
+  function reconcileSpotlightFilter(activeFilter, meadowTopics) {
+    const f = normalizeFilterState(activeFilter);
+    const topics = Array.isArray(meadowTopics) ? meadowTopics : [];
+    if (!f) return { filter: null, cleared: false, matchCount: topics.length };
+    let matchCount = 0;
+    for (let i = 0; i < topics.length; i++) {
+      if (matchesTopicFilterSpec(topics[i], f, "")) matchCount++;
+    }
+    if (topics.length > 0 && matchCount === 0) {
+      return { filter: null, cleared: true, matchCount: 0 };
+    }
+    return { filter: f, cleared: false, matchCount };
+  }
+
+  /**
+   * Declarative sheep alpha calculator (1 = normal, 0.22 = actively dragged ghost on grass, 0.24 = non-matching spotlight filter).
+   */
+  function computeSheepRenderAlpha({ isBeingDragged, matched } = {}) {
+    if (isBeingDragged) return 0.22;
+    if (matched === false) return 0.24;
+    return 1;
+  }
+
+  /**
+   * Detect lost mouseup (e.g. released outside browser window/iframe) on the next mousemove.
+   */
+  function shouldCancelDragOnMouseMove(hasDrag, mouseEvent) {
+    return Boolean(hasDrag && mouseEvent && typeof mouseEvent.buttons === "number" && (mouseEvent.buttons & 1) === 0);
+  }
+
+  function createRenderer({ canvas, minimapCanvas, minimapWrap, onHover, onClick, onDoubleClick, onStats, onWeatherChange, onCelebrate, onDropTopicToBarn }) {
+    const ctx = canvas.getContext("2d");
+    const miniCtx = minimapCanvas ? minimapCanvas.getContext("2d") : null;
+
+    const CameraMod = global.ColliePastureCamera;
+    const WeatherMod = global.ColliePastureWeather;
+    const SpritesMod = global.ColliePastureSprites;
+    const CreaturesMod = global.ColliePastureCreatures;
+    const LayoutMod = global.ColliePastureLayout;
+
+    const camera = CameraMod.createCamera({ worldW: LayoutMod.WORLD_W, worldH: LayoutMod.WORLD_H });
+    const weather = WeatherMod.createWeatherEngine("auto");
+
+    let theme = "light";
+    let coat = "border-collie";
+    let effectsEnabled = true;
+    let labelsHidden = false;
+    let model = null;
+    let layout = null;
+    let viewMode = "topic";
+    let filterState = null;
+    let searchQuery = "";
+    let selectedTarget = null;
+    let hoveredTarget = null;
+    const PINNED_OVERLAYS_KEY = "collie.pasture.pinnedOverlays";
+    const pinnedOverlays = { silo: false, trough: false };
+    try {
+      if (typeof localStorage !== "undefined") {
+        const savedPins = JSON.parse(localStorage.getItem(PINNED_OVERLAYS_KEY) || "null");
+        if (savedPins && typeof savedPins === "object") {
+          pinnedOverlays.silo = Boolean(savedPins.silo);
+          pinnedOverlays.trough = Boolean(savedPins.trough);
+        }
+      }
+    } catch (_) {}
+    let siloOverlayHoverUntil = 0;
+    let troughOverlayHoverUntil = 0;
+    let overlayGraceTimer = 0;
+    const SHEEP_DRAG_THRESHOLD_PX = 8;
+    let sheepDrag = null; // { key, title, sn, startClientX, startClientY, currX, currY, active, overBarn }
+    const lastRenderedSheepStates = new Map(); // topic.key -> { key, state, opacity, opacityCss, matched, isBeingDragged }
+
+    function savePinnedOverlays() {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(PINNED_OVERLAYS_KEY, JSON.stringify({
+            silo: Boolean(pinnedOverlays.silo),
+            trough: Boolean(pinnedOverlays.trough),
+          }));
+        }
+      } catch (_) {}
+    }
+
+    function setOverlayPinned(kind, next) {
+      if (kind !== "silo" && kind !== "trough") return false;
+      pinnedOverlays[kind] = Boolean(next);
+      savePinnedOverlays();
+      renderOnce();
+      return pinnedOverlays[kind];
+    }
+
+    function toggleOverlayPinned(kind) {
+      if (kind !== "silo" && kind !== "trough") return false;
+      return setOverlayPinned(kind, !pinnedOverlays[kind]);
+    }
+
+    function scheduleOverlayGraceRedraw() {
+      if (overlayGraceTimer) clearTimeout(overlayGraceTimer);
+      overlayGraceTimer = setTimeout(() => {
+        overlayGraceTimer = 0;
+        renderOnce();
+      }, 280);
+    }
+
+    let viewW = 1280, viewH = 720, dpr = 1;
+
+    // Entity dynamic motion states (all in 1920x1080 world coordinates, keyed by Topic key)
+    const sheepMotion = new Map(); // topic.key -> { x, y, tx, ty, vx, vy, dir, gaitPhase, pauseTimer, behavior, phase }
+    const knownTopicKeys = new Set();
+    let newestTopicKey = null;
+    let newestTopicUntil = 0;
+
+    const collie = {
+      x: LayoutMod.PATROL_WAYPOINTS[0].x,
+      y: LayoutMod.PATROL_WAYPOINTS[0].y,
+      tx: LayoutMod.PATROL_WAYPOINTS[0].x,
+      ty: LayoutMod.PATROL_WAYPOINTS[0].y,
+      vx: 0,
+      vy: 0,
+      dir: "SE",
+      gaitPhase: 0,
+      patrolIdx: 0,
+      patrolPause: 2.2,
+      visitIdx: 0,
+      visitTimer: 6.5,
+      moving: false,
+    };
+
+    // Fixed object pool for particles (0 per-frame GC allocation)
+    const particles = Array.from({ length: MAX_PARTICLES }, () => ({
+      active: false,
+      kind: "dandelion",
+      x: 0, y: 0, vx: 0, vy: 0,
+      life: 0, maxLife: 1,
+      r: 2, phase: 0,
+      color: "#fff8d6",
+    }));
+
+    // 4-tier adaptive FPS + zero-latency input guardrail + offscreen caches (world + screen + plaques + pills + minimap)
+    let rafId = 0;
+    let lastFrameAt = 0;
+    let animClock = 0;
+    let windmillAngle = 0.35;
+    let highFpsUntil = 0;
+    let currentTier = "0fps";
+    let lastReportedZoom = -1;
+    let lastReportedTier = "";
+    const hitItems = []; // pooled, cleared per frame via .length = 0
+
+    let typingCooldownUntil = 0;
+    let inputResumeTimer = 0;
+
+    const WORLD_CACHE_W = 1344;
+    const WORLD_CACHE_H = 756;
+    const worldBackdropCache = typeof document !== "undefined" ? document.createElement("canvas") : null;
+    const worldBackdropCacheCtx = worldBackdropCache ? worldBackdropCache.getContext("2d") : null;
+    if (worldBackdropCache) {
+      worldBackdropCache.width = WORLD_CACHE_W;
+      worldBackdropCache.height = WORLD_CACHE_H;
+    }
+    let worldBackdropCacheKey = "";
+
+    const backdropCache = typeof document !== "undefined" ? document.createElement("canvas") : null;
+    const backdropCacheCtx = backdropCache ? backdropCache.getContext("2d") : null;
+    let backdropCacheKey = "";
+    let backdropImgRev = 0;
+    let backdropCacheBuilds = 0;
+    let backdropCacheHits = 0;
+    let backdropCacheInvalidations = 0;
+
+    // Pre-baked offscreen minimap background cache + 8fps redraw throttle
+    const minimapBgCache = typeof document !== "undefined" ? document.createElement("canvas") : null;
+    const minimapBgCtx = minimapBgCache ? minimapBgCache.getContext("2d") : null;
+    let minimapBgKey = "";
+    let lastMinimapDrawAt = 0;
+    let lastMinimapCamSig = "";
+    let minimapDrawCount = 0;
+    let minimapSkipCount = 0;
+
+    // Pre-baked radial glow sprites (eliminates ALL per-frame createRadialGradient calls!)
+    function makeRadialGlowSprite(size, stops) {
+      if (typeof document === "undefined") return null;
+      const c = document.createElement("canvas");
+      c.width = size;
+      c.height = size;
+      const gctx = c.getContext("2d");
+      const half = size * 0.5;
+      const g = gctx.createRadialGradient(half, half, 0.5, half, half, half);
+      for (let i = 0; i < stops.length; i++) g.addColorStop(stops[i][0], stops[i][1]);
+      gctx.fillStyle = g;
+      gctx.fillRect(0, 0, size, size);
+      return c;
+    }
+    const fireflyGlowSprite = makeRadialGlowSprite(64, [
+      [0, "rgba(255, 244, 168, 0.96)"],
+      [0.45, "rgba(232, 214, 96, 0.44)"],
+      [1, "rgba(232, 214, 96, 0)"],
+    ]);
+    const lanternGlowSprite = makeRadialGlowSprite(128, [
+      [0, "rgba(255, 214, 126, 0.95)"],
+      [0.5, "rgba(244, 168, 72, 0.38)"],
+      [1, "rgba(244, 168, 72, 0)"],
+    ]);
+    const mailboxAuraSprite = makeRadialGlowSprite(128, [
+      [0, "rgba(240, 152, 48, 0.85)"],
+      [0.55, "rgba(240, 152, 48, 0.32)"],
+      [1, "rgba(240, 152, 48, 0)"],
+    ]);
+    const moonGlowSprite = makeRadialGlowSprite(128, [
+      [0, "rgba(232, 242, 255, 0.82)"],
+      [0.36, "rgba(186, 212, 248, 0.28)"],
+      [1, "rgba(140, 178, 232, 0)"],
+    ]);
+    const softMistSprite = makeRadialGlowSprite(128, [
+      [0, "rgba(240, 246, 248, 0.56)"],
+      [0.52, "rgba(232, 240, 244, 0.24)"],
+      [1, "rgba(226, 236, 240, 0)"],
+    ]);
+    const darkCloudSprite = makeRadialGlowSprite(128, [
+      [0, "rgba(74, 92, 114, 0.52)"],
+      [0.52, "rgba(86, 104, 124, 0.24)"],
+      [1, "rgba(96, 114, 134, 0)"],
+    ]);
+    const warmCloudSprite = makeRadialGlowSprite(128, [
+      [0, "rgba(255, 226, 186, 0.46)"],
+      [0.52, "rgba(252, 206, 162, 0.20)"],
+      [1, "rgba(248, 192, 148, 0)"],
+    ]);
+
+    // Atmospheric sky & weather layer state (deterministic, zero per-frame allocations)
+    let cloudDriftClock = 0;
+    let lightningFlash = 0;
+    let lightningNextAt = 4.5;
+    const SKY_CLOUDS = [
+      { x: 180,  y: 78,  w: 230, h: 48, speed: 7.5,  minCover: 0.18, alpha: 0.48 },
+      { x: 640,  y: 112, w: 280, h: 56, speed: 5.8,  minCover: 0.22, alpha: 0.52 },
+      { x: 1160, y: 70,  w: 250, h: 52, speed: 8.4,  minCover: 0.18, alpha: 0.46 },
+      { x: 1620, y: 128, w: 300, h: 60, speed: 6.4,  minCover: 0.32, alpha: 0.56 },
+      { x: 420,  y: 158, w: 340, h: 64, speed: 9.2,  minCover: 0.52, alpha: 0.62 },
+      { x: 960,  y: 146, w: 370, h: 68, speed: 7.0,  minCover: 0.62, alpha: 0.66 },
+      { x: 1460, y: 174, w: 350, h: 66, speed: 8.1,  minCover: 0.72, alpha: 0.68 },
+    ];
+    const NIGHT_STARS = [
+      [118, 46, 1.3, 0.4], [244, 82, 1.1, 1.6], [342, 34, 1.5, 2.8], [478, 66, 1.0, 0.9],
+      [592, 42, 1.4, 3.7], [688, 94, 1.1, 2.1], [774, 36, 1.6, 4.9], [866, 76, 1.2, 1.2],
+      [958, 48, 1.3, 5.3], [1048, 96, 1.0, 0.6], [1142, 38, 1.5, 3.1], [1228, 84, 1.1, 4.2],
+      [1318, 44, 1.3, 2.4], [1412, 74, 1.2, 5.7], [1484, 38, 1.0, 1.8], [1632, 52, 1.4, 3.9],
+      [1724, 92, 1.2, 0.7], [1816, 46, 1.5, 2.9], [188, 136, 1.0, 4.5], [412, 124, 1.1, 1.4],
+      [732, 138, 1.0, 3.4], [1012, 132, 1.2, 5.0], [1268, 128, 1.0, 2.2], [1668, 134, 1.1, 4.1],
+      [1786, 124, 1.3, 0.3], [536, 114, 1.0, 2.7],
+    ];
+    const FOG_BANDS = [
+      { x: 260,  y: 365, rx: 460, ry: 72, speed: 6.2, alpha: 0.72 },
+      { x: 1080, y: 392, rx: 520, ry: 78, speed: 4.8, alpha: 0.68 },
+      { x: 1680, y: 374, rx: 440, ry: 70, speed: 5.5, alpha: 0.66 },
+      { x: 480,  y: 515, rx: 540, ry: 86, speed: 8.0, alpha: 0.54 },
+      { x: 1380, y: 540, rx: 560, ry: 90, speed: 6.8, alpha: 0.50 },
+    ];
+
+    // LRU offscreen bitmap caches for plaques, topic/Collie pills, and speech bubbles (0 per-frame shadowBlur / measureText!)
+    const UI_CACHE_SCALE = 2;
+    const plaqueCache = new Map();
+    const pillCache = new Map();
+    const bubbleCache = new Map();
+    let plaqueCacheHits = 0;
+    let plaqueCacheBuilds = 0;
+    let pillCacheHits = 0;
+    let pillCacheBuilds = 0;
+
+    function lruSet(map, key, val, maxEntries) {
+      if (map.size >= maxEntries) {
+        const oldest = map.keys().next().value;
+        map.delete(oldest);
+      }
+      map.set(key, val);
+    }
+
+    // Real per-frame JS timing ring buffer (120 frames, 0 allocation)
+    const TIMING_CAP = 120;
+    const timingUpdate = new Float32Array(TIMING_CAP);
+    const timingRender = new Float32Array(TIMING_CAP);
+    const timingTotal = new Float32Array(TIMING_CAP);
+    let timingHead = 0;
+    let timingCount = 0;
+    let lastUpdateMs = 0;
+    let lastRenderMs = 0;
+
+    function recordFrameTiming(uMs, rMs) {
+      lastUpdateMs = uMs;
+      lastRenderMs = rMs;
+      timingUpdate[timingHead] = uMs;
+      timingRender[timingHead] = rMs;
+      timingTotal[timingHead] = uMs + rMs;
+      timingHead = (timingHead + 1) % TIMING_CAP;
+      if (timingCount < TIMING_CAP) timingCount++;
+    }
+
+    function summarizeTiming(buf) {
+      if (timingCount === 0) return { avg: 0, p95: 0, p99: 0 };
+      const tmp = Array.from(buf.subarray(0, timingCount)).sort((a, b) => a - b);
+      let sum = 0;
+      for (let i = 0; i < tmp.length; i++) sum += tmp[i];
+      return {
+        avg: Number((sum / tmp.length).toFixed(3)),
+        p95: Number(tmp[Math.min(tmp.length - 1, Math.floor((tmp.length - 1) * 0.95))].toFixed(3)),
+        p99: Number(tmp[Math.min(tmp.length - 1, Math.floor((tmp.length - 1) * 0.99))].toFixed(3)),
+      };
+    }
+
+    // Cached weather context & entity lists (avoids per-frame Date/Math.max/Array.filter!)
+    let cachedHour = new Date().getHours();
+    let cachedHourAt = performance.now();
+    let cachedFirepower = 0;
+    const weatherCtx = { theme: "light", firepowerRatio: 0, hour: cachedHour };
+    let attnSheepNodes = [];
+    let workingSheepNodes = [];
+
+    // Living pasture interactive states: Whistle Rally + Petting + Completion Stars + Pulse Focus + Live Collie Choreography
+    let whistleRally = null; // { active, originX, originY, duration, elapsed, remaining }
+    let collieRouterTopicKey = null; // user just sent message to this topic -> Collie sprints there!
+    let collieRouterUntil = 0;
+    let collieBriefEvent = null;     // { kind: "start"|"complete", topicKey, x, y, until, hopped } (~2.5s brief interaction)
+    let collieMode = "home";
+    const entityBubbles = new Map(); // "collie" | topicKey -> { text, until, accent }
+    const entityHops = new Map();    // "collie" | topicKey -> { elapsed, duration, height }
+    const prevTopicStates = new Map(); // topicKey -> { state, latestAt } for completion golden stars
+    let pulseHighlight = null;       // { kind, id, until, color }
+    const placedBubbles = [];        // pooled per frame
+    const pendingPills = [];         // pooled per frame
+    const renderEntities = [];       // pooled Y-sort structs { kind, y, ref }
+    const machineCampPlaques = [];   // pooled per frame
+    let lastRenderedPillRects = [];
+    let lastEcoWeatherId = "";
+
+    // Pointer state
+    let dragging = false;
+    let dragStart = { x: 0, y: 0, tx: 0, ty: 0, moved: false };
+    let lastClickAt = 0;
+    let lastClickId = "";
+
+    function reportStats(scale, tier) {
+      if (!onStats) return;
+      const zoomPct = Math.round(scale * 100);
+      if (zoomPct !== lastReportedZoom || tier !== lastReportedTier) {
+        lastReportedZoom = zoomPct;
+        lastReportedTier = tier;
+        onStats({ scale, tier });
+      }
+    }
+
+    function invalidateBackdropCache() {
+      worldBackdropCacheKey = "";
+      backdropCacheKey = "";
+      minimapBgKey = "";
+      backdropCacheInvalidations++;
+    }
+
+    function isInputPaused(now) {
+      const t = now ?? performance.now();
+      if (typeof document !== "undefined" && isTextInputElement(document.activeElement)) return true;
+      return t < typingCooldownUntil;
+    }
+
+    function pauseForInput() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      // If theme/weather was mid-crossfade when user focused input, snap immediately so backdrop never freezes halfway!
+      if (weather.getState().transitioning) {
+        weather.snap(getWeatherContext());
+        invalidateBackdropCache();
+        drawFrame();
+      }
+      currentTier = "0fps (输入静默)";
+      reportStats(camera.state.scale, currentTier);
+    }
+
+    function scheduleInputResume() {
+      if (inputResumeTimer) {
+        clearTimeout(inputResumeTimer);
+        inputResumeTimer = 0;
+      }
+      const remaining = typingCooldownUntil - performance.now();
+      const wait = remaining > 0 ? Math.ceil(remaining) + 20 : 20;
+      inputResumeTimer = setTimeout(() => {
+        inputResumeTimer = 0;
+        if (document.hidden) return;
+        if (isTextInputElement(document.activeElement)) return;
+        if (performance.now() < typingCooldownUntil) {
+          scheduleInputResume();
+          return;
+        }
+        if (needsContinuousAnim() || !camera.isSettled() || performance.now() < highFpsUntil) {
+          lastFrameAt = 0;
+          schedule();
+        } else {
+          renderOnce();
+        }
+      }, wait);
+    }
+
+    const assets = SpritesMod.createAssetBank((key) => {
+      if (key === "backdrop-day" || key === "backdrop-night") {
+        backdropImgRev++;
+        invalidateBackdropCache();
+      }
+      renderOnce();
+    });
+
+    function bumpHighFps(ms) {
+      highFpsUntil = Math.max(highFpsUntil, performance.now() + (ms || 1100));
+      schedule();
+    }
+
+    function refreshFirepowerRatio() {
+      const hours = model?.tokens?.hourlyTurns;
+      if (!Array.isArray(hours) || !hours.length) {
+        cachedFirepower = 0;
+        return;
+      }
+      let maxH = 1;
+      for (let i = 0; i < hours.length; i++) {
+        const v = Number(hours[i] || 0);
+        if (v > maxH) maxH = v;
+      }
+      const cur = Number(hours[cachedHour] || 0);
+      cachedFirepower = clamp(cur / maxH, 0, 1);
+    }
+
+    function getWeatherContext() {
+      const now = performance.now();
+      if (now - cachedHourAt > 15000) {
+        cachedHour = new Date().getHours();
+        cachedHourAt = now;
+        refreshFirepowerRatio();
+      }
+      weatherCtx.theme = theme;
+      weatherCtx.firepowerRatio = cachedFirepower;
+      weatherCtx.hour = cachedHour;
+      return weatherCtx;
+    }
+
+    function spawnParticle(kind, x, y, vx, vy, maxLife, color, r) {
+      if (!effectsEnabled) return;
+      for (let i = 0; i < MAX_PARTICLES; i++) {
+        const p = particles[i];
+        if (!p.active) {
+          p.active = true;
+          p.kind = kind;
+          p.x = x;
+          p.y = y;
+          p.vx = vx;
+          p.vy = vy;
+          p.life = 0;
+          p.maxLife = maxLife;
+          p.color = color;
+          p.r = r || 2;
+          p.phase = Math.random() * Math.PI * 2;
+          return;
+        }
+      }
+    }
+
+    function triggerWhistle(worldX, worldY) {
+      const x = worldX ?? collie.x;
+      const y = worldY ?? (collie.y - 26);
+      // 2 warm golden sonic ripple rings expanding outward from Collie
+      spawnParticle("ring", x, y, 0, 0, 1.05, "#e8a838", 12);
+      spawnParticle("ring", x, y, 0, 0, 1.48, "#f5d378", 4);
+
+      // Start 3.5s Whistle Rally on a non-overlapping semicircular fan arc around Collie (clear of mailbox/landmark plaques!)
+      whistleRally = CreaturesMod.createWhistleRally(collie.x, collie.y, 3.5);
+      entityBubbles.set("collie", { text: "吹哨集合！", until: animClock + 3.5, accent: "#e3952a" });
+      const rallyObstacles = layout ? [
+        { x: layout.mailbox.footX, y: layout.mailbox.footY + 12, rx: 126, ry: 84 },
+        { x: layout.trough.badgeX, y: layout.trough.badgeY, rx: 125, ry: 58 },
+        { x: layout.barn.roofSignX, y: layout.barn.roofSignY, rx: 125, ry: 62 },
+      ] : [];
+      if (layout && Array.isArray(layout.sheepNodes)) {
+        // Only non-sleeping (working/idle/attention) sheep rally; scheduled sleeping sheep stay curled up peacefully!
+        const mobileNodes = layout.sheepNodes.filter((sn) => sn.state !== "scheduled");
+        const rallyInput = mobileNodes.map((sn) => {
+          const m = sheepMotion.get(sn.key) || sn;
+          return { key: sn.key, x: m.x, y: m.y };
+        });
+        const fanTargets = CreaturesMod.computeRallyFanTargets(rallyInput, collie.x, collie.y, rallyObstacles);
+        for (const sn of layout.sheepNodes) {
+          entityBubbles.set(sn.key, {
+            text: CreaturesMod.getWhistleBubbleText(sn.state),
+            until: animClock + 3.5,
+            accent: sn.state === "attention" ? "#e37e22" : sn.state === "working" ? "#2a8c57" : "#4b7b9e",
+          });
+          if (sn.state === "scheduled") continue;
+          const m = sheepMotion.get(sn.key);
+          const pt = fanTargets.get(sn.key);
+          if (m && pt) {
+            const safe = LayoutMod.resolveCollision(pt.x, pt.y, 36);
+            m.tx = safe.x;
+            m.ty = safe.y;
+            m.behavior = "trot";
+          }
+        }
+      }
+      bumpHighFps(2200);
+      drawFrame();
+    }
+
+    function petEntity(kind, id) {
+      const reaction = CreaturesMod.getPettingReaction(kind, coat);
+      let x = collie.x;
+      let y = collie.y;
+      const key = kind === "collie" ? "collie" : String(id || "");
+      if (kind !== "collie") {
+        const m = sheepMotion.get(key) || (layout?.sheepNodes || []).find((s) => s.key === key);
+        if (!m) return null;
+        x = m.x;
+        y = m.y;
+      }
+      const sc = LayoutMod.depthScale(y);
+      entityHops.set(key, { elapsed: 0, duration: 0.46, height: reaction.hopHeight * sc });
+      entityBubbles.set(key, { text: reaction.bubble, until: animClock + 2.3, accent: "#e87872" });
+      CreaturesMod.spawnHeartParticles(particles, x, y - 58 * sc, reaction.hearts);
+      bumpHighFps(1800);
+      drawFrame();
+      return reaction;
+    }
+
+    function focusCollieOnTopic(topicKey, mode) {
+      if (!topicKey) return;
+      const now = performance.now();
+      if (mode === "start" || mode === "complete" || mode === "attention") {
+        const m = sheepMotion.get(topicKey) || (layout?.sheepNodes || []).find((s) => s.key === topicKey);
+        const durMs = mode === "attention" ? 7000 : 2600;
+        collieBriefEvent = {
+          kind: mode,
+          topicKey,
+          x: m ? m.x : collie.x,
+          y: m ? m.y : collie.y,
+          until: now + durMs,
+          hopped: false,
+        };
+        if (mode === "attention") {
+          entityBubbles.set("collie", { text: "汪！等你拍板", until: animClock + 2.8, accent: "#e37e22" });
+        }
+      } else {
+        collieRouterTopicKey = topicKey;
+        collieRouterUntil = now + 4500;
+      }
+      bumpHighFps(1800);
+    }
+
+    function celebrateTopicCompletion(topicKey) {
+      const m = sheepMotion.get(topicKey) || (layout?.sheepNodes || []).find((s) => s.key === topicKey);
+      const sc = m ? LayoutMod.depthScale(m.y) : 0.9;
+      if (m) {
+        entityHops.set(topicKey, { elapsed: 0, duration: 0.52, height: 15 * sc });
+        entityBubbles.set(topicKey, { text: "咩~ 搞定啦!", until: animClock + 2.5, accent: "#e8a838" });
+      }
+      // Collie nods / celebratory hop toward completed sheep!
+      collieBriefEvent = {
+        kind: "complete",
+        topicKey,
+        x: m ? m.x : collie.x,
+        y: m ? m.y : collie.y,
+        until: performance.now() + 2500,
+        hopped: true,
+      };
+      entityHops.set("collie", { elapsed: 0, duration: 0.44, height: 14 * LayoutMod.depthScale(collie.y) });
+      entityBubbles.set("collie", { text: "干得漂亮!", until: animClock + 2.4, accent: "#2a8c57" });
+      const n = (m && effectsEnabled) ? CreaturesMod.spawnStarParticles(particles, m.x, m.y - 54 * sc, 5) : 0;
+      if (typeof onCelebrate === "function") onCelebrate(topicKey);
+      bumpHighFps(2600);
+      return n;
+    }
+
+    function highlightEntity(kind, id, durationMs, color) {
+      pulseHighlight = {
+        kind,
+        id,
+        until: performance.now() + (durationMs || 2600),
+        color: color || "#e3952a",
+      };
+      bumpHighFps(1200);
+    }
+
+    function flyToTopic(topicKey, stateColor) {
+      const sn = (layout?.sheepNodes || []).find((s) => s.key === topicKey);
+      const m = sheepMotion.get(topicKey) || sn;
+      if (!m) return null;
+      const desiredScale = clamp(Math.max(camera.state.scale, 1.15), 1.05, 1.32);
+      camera.focusWorldPoint(m.x, m.y - 18, desiredScale);
+      selectedTarget = { kind: "topic", id: topicKey };
+      highlightEntity("topic", topicKey, 2600, stateColor || (sn?.state === "attention" ? "#e37e22" : sn?.state === "working" ? "#2a8c57" : "#3f7196"));
+      bumpHighFps(900);
+      // Compute target landing anchor & bounding box so popover opens beside the sheep's FINAL landing spot (0 overlap!)
+      const sc = LayoutMod.depthScale(m.y);
+      const targetAnchor = camera.worldToScreenTarget(m.x, m.y - 34 * sc);
+      const tl = camera.worldToScreenTarget(m.x - 62 * sc, m.y - 108 * sc);
+      const br = camera.worldToScreenTarget(m.x + 62 * sc, m.y + 14 * sc);
+      return {
+        anchor: targetAnchor,
+        anchorBox: {
+          left: Math.min(tl.x, br.x),
+          top: Math.min(tl.y, br.y),
+          right: Math.max(tl.x, br.x),
+          bottom: Math.max(tl.y, br.y),
+        },
+      };
+    }
+
+    function applyAtmosphereChange(forceSnap) {
+      invalidateBackdropCache();
+      // Even during 0fps input pause, snap weather immediately and force 1 synchronous frame so day/night never goes stale!
+      if (forceSnap || isInputPaused()) {
+        const wState = weather.snap(getWeatherContext());
+        if (onWeatherChange) onWeatherChange(wState);
+        drawFrame();
+        reportStats(camera.state.scale, isInputPaused() ? "0fps (输入静默)" : currentTier);
+        return;
+      }
+      const wState = weather.step(0.016, getWeatherContext());
+      if (onWeatherChange) onWeatherChange(wState);
+      bumpHighFps(1100);
+      renderOnce();
+    }
+
+    function setAppearance(nextTheme, nextCoat) {
+      const prevTheme = theme;
+      theme = nextTheme === "dark" ? "dark" : "light";
+      coat = nextCoat || "border-collie";
+      if (prevTheme !== theme) {
+        // Snap immediately when switching day/night theme so starry night / sunlit meadow updates on the very next paint!
+        applyAtmosphereChange(true);
+      } else {
+        if (onWeatherChange) onWeatherChange(weather.step(0.016, getWeatherContext()));
+        drawFrame();
+      }
+    }
+
+    function setEffectsEnabled(next) {
+      const val = Boolean(next);
+      if (effectsEnabled === val) return effectsEnabled;
+      effectsEnabled = val;
+      if (!effectsEnabled) {
+        for (let i = 0; i < MAX_PARTICLES; i++) particles[i].active = false;
+      }
+      invalidateBackdropCache();
+      renderOnce();
+      return effectsEnabled;
+    }
+
+    function setLabelsHidden(next) {
+      const val = Boolean(next);
+      if (labelsHidden === val) return labelsHidden;
+      labelsHidden = val;
+      renderOnce();
+      return labelsHidden;
+    }
+
+    function setWeatherPreset(presetName) {
+      weather.setPreset(presetName);
+      applyAtmosphereChange(false);
+    }
+
+    function cycleWeatherPreset() {
+      weather.cyclePreset();
+      applyAtmosphereChange(false);
+    }
+
+    function setEnvironmentData(envData, opts) {
+      weather.setEnvironment(envData);
+      applyAtmosphereChange(Boolean(opts && opts.snap));
+    }
+
+    function setAutoEnvironment(enabled, opts) {
+      weather.setAutoEnvironment(enabled);
+      applyAtmosphereChange(Boolean(opts && opts.snap));
+    }
+
+    function setWeatherPreview(previewId, opts) {
+      weather.setPreview(previewId);
+      applyAtmosphereChange(Boolean(opts && opts.snap));
+    }
+
+    function getWeatherState() {
+      return weather.getState();
+    }
+
+    function setData(nextModel, nextLayout, nextMode) {
+      model = nextModel;
+      layout = nextLayout;
+      const modeChanged = viewMode !== nextMode;
+      viewMode = nextMode;
+      refreshFirepowerRatio();
+
+      // Cache attention/working sheep lists & prune sheepMotion for topics archived into 羊圈
+      attnSheepNodes = [];
+      workingSheepNodes = [];
+      if (layout && Array.isArray(layout.sheepNodes)) {
+        const liveKeys = new Set();
+        for (let i = 0; i < layout.sheepNodes.length; i++) {
+          const sn = layout.sheepNodes[i];
+          liveKeys.add(sn.key);
+          if (sn.state === "attention") attnSheepNodes.push(sn);
+          else if (sn.state === "working") workingSheepNodes.push(sn);
+        }
+        for (const k of sheepMotion.keys()) {
+          if (!liveKeys.has(k)) sheepMotion.delete(k);
+        }
+        // Never retain a stale drag reference if the dragged topic left the meadow (e.g. archived via SSE)
+        if (sheepDrag && !liveKeys.has(sheepDrag.key)) {
+          sheepDrag = null;
+          canvas.classList.remove("dragging");
+        }
+      } else if (sheepDrag) {
+        sheepDrag = null;
+        canvas.classList.remove("dragging");
+      }
+
+      // Detect newly arriving active topics, newly started working topics (Collie nudge!), & newly completed topics (golden stars + sheep baa!)
+      if (model && Array.isArray(model.allPens)) {
+        const hadKnown = knownTopicKeys.size > 0;
+        const completedKeys = CreaturesMod.detectCompletedTopics(prevTopicStates, model.allPens);
+        const startedKeys = CreaturesMod.detectStartedWorkingTopics(prevTopicStates, model.meadowTopics || []);
+        for (const tp of (model.meadowTopics || [])) {
+          if (!knownTopicKeys.has(tp.key)) {
+            knownTopicKeys.add(tp.key);
+            if (hadKnown) {
+              newestTopicKey = tp.key;
+              newestTopicUntil = performance.now() + 10000;
+              if (tp.state === "working") startedKeys.push(tp.key);
+              bumpHighFps(1200);
+            }
+          }
+        }
+        for (const tp of model.allPens) {
+          prevTopicStates.set(tp.key, { state: tp.state, latestAt: tp.latestAt || "" });
+        }
+        for (const ck of completedKeys) {
+          celebrateTopicCompletion(ck);
+        }
+        if (startedKeys.length && !completedKeys.length) {
+          focusCollieOnTopic(startedKeys[0], "start");
+        }
+      }
+
+      if (modeChanged && layout && Array.isArray(layout.sheepNodes)) {
+        // When switching Topic <-> Machine view, re-anchor sheep cleanly to their new camp positions so each camp is immediately crisp
+        for (const sn of layout.sheepNodes) {
+          const m = sheepMotion.get(sn.key);
+          if (m) {
+            m.x = sn.x;
+            m.y = sn.y;
+            m.tx = sn.x;
+            m.ty = sn.y;
+          }
+        }
+        bumpHighFps(1100);
+      }
+      if (onWeatherChange) onWeatherChange(weather.step(0.016, getWeatherContext()));
+      if (isInputPaused()) {
+        if (!document.hidden) drawFrame();
+      } else {
+        schedule();
+      }
+    }
+
+    function setFilter(nextFilter, nextQuery) {
+      filterState = normalizeFilterState(nextFilter);
+      searchQuery = normalizeSearchQuery(nextQuery);
+      renderOnce();
+    }
+
+    function setSelected(target) {
+      selectedTarget = target;
+      renderOnce();
+    }
+
+    function fitWorld(animate) {
+      camera.fitWorld(Boolean(animate));
+      if (animate) bumpHighFps(900);
+      renderOnce();
+    }
+
+    function focusWorldRect(rx, ry, rw, rh) {
+      camera.focusWorldRect(rx, ry, rw, rh, 90);
+      bumpHighFps(1000);
+    }
+
+    function zoomBy(factor, cx, cy) {
+      camera.zoomBy(factor, cx, cy);
+      bumpHighFps(800);
+    }
+
+    function resize() {
+      const rect = canvas.parentElement.getBoundingClientRect();
+      viewW = Math.max(300, Math.floor(rect.width));
+      viewH = Math.max(220, Math.floor(rect.height));
+      dpr = Math.min(global.devicePixelRatio || 1, MAX_DPR);
+      canvas.width = Math.round(viewW * dpr);
+      canvas.height = Math.round(viewH * dpr);
+      if (backdropCache) {
+        backdropCache.width = canvas.width;
+        backdropCache.height = canvas.height;
+      }
+      invalidateBackdropCache();
+      if (minimapCanvas && minimapWrap) {
+        minimapCanvas.width = Math.round(168 * dpr);
+        minimapCanvas.height = Math.round(96 * dpr);
+      }
+      camera.setViewport(viewW, viewH);
+      renderOnce();
+    }
+
+    function matchesTopicFilter(topic) {
+      return matchesTopicFilterSpec(topic, filterState, searchQuery);
+    }
+
+    function needsContinuousAnim() {
+      const ws = weather.getState();
+      if (ws.transitioning) return true;
+      if (!effectsEnabled) {
+        // Eco mode: 0fps when no entity is actively moving (preserves core Collie <-> Sheep choreography!)
+        if (workingSheepNodes.length > 0 || collie.moving || collieRouterTopicKey || collieBriefEvent) return true;
+        if (layout && layout.sheepNodes.some((sn) => sn.topic && sn.topic.routerBusy)) return true;
+        if (whistleRally && whistleRally.active) return true;
+        if (entityHops.size > 0 || (pulseHighlight && performance.now() < pulseHighlight.until)) return true;
+        if (performance.now() < newestTopicUntil) return true;
+        return false;
+      }
+      if (ws.ambientAnimated) return true;
+      if (!model) return false;
+      if (layout && layout.sheepNodes && layout.sheepNodes.length > 0) return true;
+      if (model.counts.working > 0 || model.counts.attention > 0 || model.counts.timers > 0) return true;
+      if (model.router.status === "working" || model.router.dreaming || model.router.handover) return true;
+      if (collie.moving || performance.now() < newestTopicUntil) return true;
+      for (let i = 0; i < MAX_PARTICLES; i++) if (particles[i].active) return true;
+      return false;
+    }
+
+    function pickRoamTarget(sn, m) {
+      const rx = sn.roamRx || 90;
+      const ry = sn.roamRy || 42;
+      const ws = weather.getState();
+      const isRain = ws.resolved === "rain" || ws.resolved === "thunderstorm" || ws.condition === "rain" || ws.condition === "thunderstorm";
+      const baseX = isRain ? (sn.homeX + (1520 - sn.homeX) * 0.14) : sn.homeX;
+      const baseY = sn.homeY;
+      // Pick a genuinely distinct 2D point while staying inside the sheep's depth band
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const ang = Math.random() * Math.PI * 2;
+        const rad = 0.45 + Math.random() * 0.55;
+        let ty = baseY + Math.sin(ang) * ry * rad;
+        if (sn.depthBand) ty = clamp(ty, sn.depthBand[0], sn.depthBand[1]);
+        const cand = LayoutMod.resolveCollision(
+          baseX + Math.cos(ang) * rx * rad,
+          ty,
+          36
+        );
+        if (Math.hypot(cand.x - m.x, cand.y - m.y) > 28) return cand;
+      }
+      return LayoutMod.resolveCollision(baseX, baseY, 36);
+    }
+
+    function updateSimulation(dt) {
+      const wState = weather.step(dt, getWeatherContext());
+      camera.step(dt);
+
+      // Advance Whistle Rally timer & petting hop arcs
+      if (whistleRally && whistleRally.active) {
+        CreaturesMod.stepWhistleRally(whistleRally, dt);
+        if (!whistleRally.active) {
+          // Naturally disperse sheep back toward their home zones
+          if (layout && Array.isArray(layout.sheepNodes)) {
+            for (const sn of layout.sheepNodes) {
+              const m = sheepMotion.get(sn.key);
+              if (!m) continue;
+              if (sn.state === "scheduled") {
+                m.x = sn.homeX; m.y = sn.homeY; m.tx = sn.homeX; m.ty = sn.homeY;
+                m.vx = 0; m.vy = 0; m.behavior = "nap";
+              } else if (sn.state === "working") {
+                const pt = pickRoamTarget(sn, m);
+                m.tx = pt.x; m.ty = pt.y; m.behavior = "trot";
+              } else {
+                // Attention & idle sheep walk smoothly back to their exact home spot, then settle stationary
+                m.tx = sn.homeX; m.ty = sn.homeY; m.behavior = "walk";
+              }
+            }
+          }
+        }
+      }
+      for (const [hk, hv] of entityHops.entries()) {
+        hv.elapsed += dt;
+        if (hv.elapsed >= hv.duration) entityHops.delete(hk);
+      }
+      for (const [bk, bv] of entityBubbles.entries()) {
+        if (animClock >= bv.until) entityBubbles.delete(bk);
+      }
+
+      // Windmill blade rotation & cloud drift linked to WeatherEngine windSpeed (paused in Eco Mode)
+      if (effectsEnabled) {
+        const baseSpeed = (model?.counts?.timers > 0) ? 0.62 : 0.16;
+        windmillAngle = (windmillAngle + dt * baseSpeed * wState.windmillSpeedMul) % (Math.PI * 2);
+        cloudDriftClock += dt * Math.max(0.35, Number(wState.cloudDriftMul || wState.windSpeed || 1));
+
+        // Restrained occasional distant sky flash during thunderstorm
+        if (wState.lightningEnabled) {
+          if (lightningFlash > 0) {
+            lightningFlash = Math.max(0, lightningFlash - dt * 2.8);
+          }
+          if (animClock >= lightningNextAt) {
+            lightningFlash = 0.85 + Math.random() * 0.15;
+            lightningNextAt = animClock + 5.5 + Math.random() * 5.5;
+          }
+        } else if (lightningFlash > 0) {
+          lightningFlash = Math.max(0, lightningFlash - dt * 4.0);
+        }
+      } else {
+        lightningFlash = 0;
+      }
+
+      // Update Collie ↔ Sheep live business choreography (priority: routerBusy > start/complete > attention > idle patrol/home)
+      const r = model?.router;
+      const isSleeping = !r?.alive || r?.dreaming || r?.paused;
+      const nowPerf = performance.now();
+      if (collieRouterTopicKey && nowPerf >= collieRouterUntil) collieRouterTopicKey = null;
+      if (collieBriefEvent && nowPerf >= collieBriefEvent.until) collieBriefEvent = null;
+
+      if (layout) {
+        const attnSheepList = attnSheepNodes;
+        collie.visitTimer -= dt;
+        if (collie.visitTimer <= 0) {
+          collie.visitIdx++;
+          collie.visitTimer = attnSheepList.length > 1 ? 6.5 : 8.5;
+        }
+
+        const pick = CreaturesMod.pickCollieBehaviorTarget({
+          sheepNodes: layout.sheepNodes,
+          routerBusyTopicKey: collieRouterTopicKey,
+          briefEvent: collieBriefEvent,
+          mailboxAttentionCount: layout.mailbox.attentionCount,
+          routerStatus: r?.status,
+          isSleeping,
+          visitIdx: collie.visitIdx,
+          nowMs: nowPerf,
+        });
+        collieMode = pick.mode;
+
+        const pickStandBeside = (tx, ty, scVal, extraGap) => {
+          const gapX = (extraGap || 104) * clamp(scVal || 0.9, 0.75, 1.05);
+          // Sticky side preference: keep Collie on its current left/right side of the sheep unless blocked!
+          const prefSide = collie.followSide || (collie.x <= tx ? -1 : 1);
+          const p1x = clamp(tx + prefSide * gapX, 250, 1620);
+          const p1y = clamp(ty + 15, 480, 940);
+          if (LayoutMod.isWalkable(p1x, p1y, 26)) {
+            collie.followSide = prefSide;
+            return { x: p1x, y: p1y };
+          }
+          const altSide = -prefSide;
+          const p2x = clamp(tx + altSide * gapX, 250, 1620);
+          const p2y = clamp(ty + 15, 480, 940);
+          collie.followSide = altSide;
+          return { x: p2x, y: p2y };
+        };
+
+        let lookTargetPos = null;
+        let targetVx = 0;
+        let targetVy = 0;
+        if (pick.mode === "sleep" || pick.mode === "home") {
+          collie.tx = layout.collieHome.x;
+          collie.ty = layout.collieHome.y;
+          collie.followSide = 0;
+        } else if (pick.mode === "router" || pick.mode === "start" || pick.mode === "complete" || pick.mode === "attention") {
+          const targetSn = pick.topicKey ? layout.sheepNodes.find((sn) => sn.key === pick.topicKey) : null;
+          const tm = (pick.topicKey && sheepMotion.get(pick.topicKey)) || targetSn || (Number.isFinite(pick.x) ? { x: pick.x, y: pick.y } : null);
+          if (tm) {
+            if (collie.followTopicKey !== pick.topicKey) {
+              collie.followTopicKey = pick.topicKey;
+              collie.followSide = collie.x <= tm.x ? -1 : 1;
+            }
+            // Stand beside sheep (extra clearance for attention sheep so overhead ! flag stays 100% unobstructed!)
+            const beside = pickStandBeside(tm.x, tm.y, targetSn?.scale || 0.9, pick.mode === "attention" ? 112 : 100);
+            collie.tx = beside.x;
+            collie.ty = beside.y;
+            targetVx = Number(tm.vx || 0);
+            targetVy = Number(tm.vy || 0);
+            lookTargetPos = tm;
+            // When Router is actively serving a stationary sheep, the sheep faces Collie attentively
+            if (pick.mode === "router" && pick.topicKey) {
+              const sm = sheepMotion.get(pick.topicKey);
+              if (sm && Math.hypot(sm.vx || 0, sm.vy || 0) < 10) sm.dir = collie.x >= sm.x ? "SE" : "SW";
+            }
+          } else {
+            collie.tx = layout.collieHome.x;
+            collie.ty = layout.collieHome.y;
+          }
+        } else if (pick.mode === "mailbox") {
+          collie.tx = layout.mailbox.footX + 76;
+          collie.ty = layout.mailbox.footY + 26;
+        } else {
+          // Leisurely central patrol (in Eco Mode with no router/attention/brief event, rest peacefully at home!)
+          if (!effectsEnabled) {
+            collie.tx = layout.collieHome.x;
+            collie.ty = layout.collieHome.y;
+          } else {
+            const wp = layout.patrolWaypoints[collie.patrolIdx % layout.patrolWaypoints.length];
+            collie.tx = wp.x;
+            collie.ty = wp.y;
+            if (Math.hypot(collie.tx - collie.x, collie.ty - collie.y) < 18) {
+              collie.patrolPause -= dt;
+              if (collie.patrolPause <= 0) {
+                collie.patrolIdx = (collie.patrolIdx + 1) % layout.patrolWaypoints.length;
+                collie.patrolPause = 3.2 + (collie.patrolIdx % 3) * 1.4;
+              }
+            }
+          }
+        }
+
+        const followRes = CreaturesMod.stepCollieFollow(collie, {
+          targetX: collie.tx,
+          targetY: collie.ty,
+          targetVx,
+          targetVy,
+          maxSpeed: pick.speed || 88,
+          dt,
+          lookTargetPos,
+          resolveCollision: LayoutMod.resolveCollision,
+        });
+        if (followRes.moving) {
+          if (Math.random() < dt * (followRes.actualSpeed > 130 ? 3.0 : 1.6)) {
+            const sMag = Math.max(1, followRes.actualSpeed);
+            spawnParticle("dust", collie.x - (collie.vx / sMag) * 14, collie.y + 1, (Math.random() - 0.5) * 14, -8 - Math.random() * 8, 0.55, "rgba(210, 194, 160, 0.55)", 2.2);
+          }
+        } else {
+          // Playful nudge hop when arriving beside a newly-started working sheep!
+          if (pick.mode === "start" && collieBriefEvent && !collieBriefEvent.hopped) {
+            collieBriefEvent.hopped = true;
+            entityHops.set("collie", { elapsed: 0, duration: 0.44, height: 15 * LayoutMod.depthScale(collie.y) });
+            entityBubbles.set("collie", { text: "开工啦！", until: animClock + 2.2, accent: "#2a8c57" });
+          }
+        }
+
+        // Update 4-state sheep behavior (distinct visual role + minimal CPU):
+        //  - scheduled: STRICTLY curled-up sleeping in place (nap, 0 movement, 0 gait, never sleepwalks!)
+        //  - attention: stationary alert at home spot facing Collie & waving amber flag
+        //  - idle: stationary peaceful grazing in place (gentle head-nod chew, no wandering!)
+        //  - working: lively 4-direction roaming across sunlit meadow!
+        const isRallying = Boolean(whistleRally && whistleRally.active);
+        const liveNodes = layout.sheepNodes;
+        for (let i = 0; i < liveNodes.length; i++) {
+          const sn = liveNodes[i];
+          let m = sheepMotion.get(sn.key);
+          if (!m) {
+            const initTarget = sn.state === "working" ? pickRoamTarget(sn, { x: sn.x, y: sn.y }) : { x: sn.homeX, y: sn.homeY };
+            m = {
+              x: sn.x,
+              y: sn.y,
+              tx: initTarget.x,
+              ty: initTarget.y,
+              vx: 0,
+              vy: 0,
+              dir: sn.dir || (sn.facing >= 0 ? "SE" : "SW"),
+              gaitPhase: sn.phase,
+              pauseTimer: sn.state === "working" ? 0.4 + (sn.phase % 1.4) : 2.5 + (sn.phase % 2.4),
+              behavior: sn.state === "scheduled" ? "nap" : sn.state === "idle" ? "lie" : sn.state === "attention" ? "attention" : "trot",
+              phase: sn.phase,
+            };
+            sheepMotion.set(sn.key, m);
+          }
+
+          if (sn.state === "scheduled") {
+            // STRICTLY stationary curled-up sleep near hillside windmill (never sleepwalks!)
+            m.x = sn.homeX;
+            m.y = sn.homeY;
+            m.tx = sn.homeX;
+            m.ty = sn.homeY;
+            m.vx = 0;
+            m.vy = 0;
+            m.behavior = "nap";
+            if (m.dir === "NE") m.dir = "SE";
+            else if (m.dir === "NW") m.dir = "SW";
+          } else if (isRallying) {
+            // Whistle rally: non-sleeping sheep trot partway toward Collie!
+            const dxR = m.tx - m.x;
+            const dyR = m.ty - m.y;
+            const dR = Math.hypot(dxR, dyR);
+            if (dR > 8) {
+              const spd = 68;
+              const stepD = Math.min(dR, spd * dt);
+              const vx = (dxR / dR) * spd;
+              const vy = (dyR / dR) * spd;
+              const resolved = LayoutMod.resolveCollision(m.x + (dxR / dR) * stepD, m.y + (dyR / dR) * stepD, 34);
+              m.x = resolved.x;
+              m.y = resolved.y;
+              m.vx = vx;
+              m.vy = vy;
+              m.dir = CreaturesMod.resolveDirection(vx, vy, m.dir);
+              m.gaitPhase = (m.gaitPhase + dt * 7.6) % 4;
+              m.behavior = "trot";
+            } else {
+              m.vx = 0; m.vy = 0;
+              m.dir = collie.x >= m.x ? "SE" : "SW";
+              m.behavior = sn.state === "attention" ? "attention" : "idle";
+            }
+          } else if (sn.state === "attention") {
+            // Stand alertly at home spot, turning front-3/4 toward Collie & raising amber flag!
+            const dxH = sn.homeX - m.x;
+            const dyH = sn.homeY - m.y;
+            if (Math.hypot(dxH, dyH) > 8) {
+              const k = 1 - Math.exp(-4.0 * dt);
+              m.x += dxH * k;
+              m.y += dyH * k;
+              m.dir = CreaturesMod.resolveDirection(dxH, dyH, m.dir);
+              m.gaitPhase = (m.gaitPhase + dt * 6.6) % 4;
+              m.behavior = "walk";
+            } else {
+              m.x = sn.homeX;
+              m.y = sn.homeY;
+              m.vx = 0; m.vy = 0;
+              m.dir = collie.x >= m.x ? "SE" : "SW";
+              m.behavior = "attention";
+            }
+          } else if (sn.state === "idle") {
+            // Idle (finished working): stroll calmly back to mid-ground home spot, then curl up resting (no zZ!)
+            const dxH = sn.homeX - m.x;
+            const dyH = sn.homeY - m.y;
+            const distH = Math.hypot(dxH, dyH);
+            if (distH > 8) {
+              const spd = 76;
+              const stepD = Math.min(distH, spd * dt);
+              const vx = (dxH / distH) * spd;
+              const vy = (dyH / distH) * spd;
+              m.x += (dxH / distH) * stepD;
+              m.y += (dyH / distH) * stepD;
+              m.vx = vx;
+              m.vy = vy;
+              m.dir = CreaturesMod.resolveDirection(vx, vy, m.dir);
+              m.gaitPhase = (m.gaitPhase + dt * 5.8) % 4;
+              m.behavior = "walk";
+            } else {
+              m.x = sn.homeX;
+              m.y = sn.homeY;
+              m.vx = 0;
+              m.vy = 0;
+              m.behavior = "lie";
+              if (m.dir === "NE") m.dir = "SE";
+              else if (m.dir === "NW") m.dir = "SW";
+            }
+          } else {
+            // Working: lively 4-direction roaming across open meadow + quick tuft pauses
+            const dtx = m.tx - m.x;
+            const dty = m.ty - m.y;
+            const dTarget = Math.hypot(dtx, dty);
+            if (dTarget > 6 && (m.behavior === "trot" || m.behavior === "walk")) {
+              const spd = 46;
+              const stepD = Math.min(dTarget, spd * dt);
+              const vx = (dtx / dTarget) * spd;
+              const vy = (dty / dTarget) * spd;
+              const resolved = LayoutMod.resolveCollision(m.x + (dtx / dTarget) * stepD, m.y + (dty / dTarget) * stepD, 34);
+              m.x = resolved.x;
+              m.y = resolved.y;
+              m.vx = vx;
+              m.vy = vy;
+              m.dir = CreaturesMod.resolveDirection(vx, vy, m.dir);
+              m.gaitPhase = (m.gaitPhase + dt * 7.4) % 4;
+              m.behavior = "trot";
+
+              if (Math.random() < dt * 1.4) {
+                spawnParticle("dust", m.x - (dtx / dTarget) * 12, m.y + 1, (Math.random() - 0.5) * 12, -6 - Math.random() * 6, 0.5, "rgba(216, 206, 174, 0.5)", 2.0 * sn.scale);
+              }
+            } else {
+              m.vx = 0;
+              m.vy = 0;
+              m.pauseTimer -= dt;
+              if (m.behavior === "trot" || m.behavior === "walk") {
+                m.behavior = Math.random() < 0.78 ? "graze" : "idle";
+                m.pauseTimer = m.behavior === "graze" ? (2.2 + Math.random() * 2.0) : (0.9 + Math.random() * 0.8);
+              }
+              if (m.behavior === "graze" && Math.random() < dt * 1.4) {
+                const isR = m.dir === "SE" || m.dir === "NE";
+                spawnParticle(
+                  "crumb",
+                  m.x + (isR ? 24 : -24) * sn.scale + (Math.random() - 0.5) * 8,
+                  m.y - 5 * sn.scale,
+                  (Math.random() - 0.5) * 18,
+                  -14 - Math.random() * 12,
+                  0.68,
+                  theme === "dark" ? "#6ec88a" : "#5aa854",
+                  2.4 * sn.scale
+                );
+              }
+              if (m.pauseTimer <= 0) {
+                const nextPt = pickRoamTarget(sn, m);
+                m.tx = nextPt.x;
+                m.ty = nextPt.y;
+                m.behavior = "trot";
+                m.pauseTimer = 2.2;
+              }
+            }
+          }
+        }
+
+        // Runtime soft pairwise sheep repulsion: ONLY moves actively roaming/rallying sheep; NEVER pushes sleeping/stationary sheep off their home spot!
+        for (let i = 0; i < liveNodes.length; i++) {
+          const sna = liveNodes[i];
+          const ma = sheepMotion.get(sna.key);
+          if (!ma) continue;
+          const aMov = (sna.state === "working") || (isRallying && sna.state !== "scheduled");
+          for (let j = i + 1; j < liveNodes.length; j++) {
+            const snb = liveNodes[j];
+            const mb = sheepMotion.get(snb.key);
+            if (!mb) continue;
+            const bMov = (snb.state === "working") || (isRallying && snb.state !== "scheduled");
+            if (!aMov && !bMov) continue;
+            const dxP = mb.x - ma.x;
+            const dyP = mb.y - ma.y;
+            const minDx = 132;
+            const minDy = 68;
+            const nd = Math.hypot(dxP / minDx, dyP / minDy);
+            if (nd < 1.0) {
+              const ang = nd > 0.001 ? Math.atan2(dyP / minDy, dxP / minDx) : (i * 1.7 + j);
+              const push = (1.0 - nd) * 0.42;
+              const px = Math.cos(ang) * push * minDx;
+              const py = Math.sin(ang) * push * minDy;
+              if (aMov && bMov) {
+                const sa = LayoutMod.resolveCollision(ma.x - px * 0.5, ma.y - py * 0.5, 34);
+                const sb = LayoutMod.resolveCollision(mb.x + px * 0.5, mb.y + py * 0.5, 34);
+                ma.x = sa.x; ma.y = sa.y;
+                mb.x = sb.x; mb.y = sb.y;
+              } else if (aMov) {
+                const sa = LayoutMod.resolveCollision(ma.x - px, ma.y - py, 34);
+                ma.x = sa.x; ma.y = sa.y;
+              } else {
+                const sb = LayoutMod.resolveCollision(mb.x + px, mb.y + py, 34);
+                mb.x = sb.x; mb.y = sb.y;
+              }
+            }
+          }
+        }
+      }
+
+      // Living Weather Ecosystem Particles (disabled in Eco Mode; strictly capped <= 40 active eco particles, zero GC)
+      if (!effectsEnabled) {
+        for (let i = 0; i < MAX_PARTICLES; i++) particles[i].active = false;
+        return;
+      }
+      const pMode = wState.particleMode || "dandelion";
+      const ecoKey = (pMode === "rain" || pMode === "thunderstorm" || pMode === "snow" || pMode === "fog")
+        ? pMode
+        : (wState.resolved || "clear");
+      if (ecoKey !== lastEcoWeatherId) {
+        lastEcoWeatherId = ecoKey;
+        // Clear stale ecosystem particles from previous weather so transitions feel crisp & immediate
+        for (let i = 0; i < MAX_PARTICLES; i++) {
+          if (particles[i].active && CreaturesMod.ECO_KINDS.has(particles[i].kind)) {
+            particles[i].active = false;
+          }
+        }
+        // Pre-seed initial snow / rain particles across the viewport height so preview & live transitions look lush immediately
+        if (ecoKey === "snow") {
+          for (let i = 0; i < 28; i++) {
+            const isNear = i % 5 < 2;
+            const r = isNear ? (3.3 + Math.random() * 1.8) : (1.8 + Math.random() * 1.1);
+            const vy = isNear ? (68 + Math.random() * 28) : (38 + Math.random() * 18);
+            const vx = (-18 - Math.random() * 20) * wState.windSpeed;
+            spawnParticle(
+              "snow",
+              Math.random() * LayoutMod.WORLD_W,
+              Math.random() * 980,
+              vx,
+              vy,
+              8.0 + Math.random() * 6.0,
+              isNear ? "rgba(255, 255, 255, 0.92)" : "rgba(232, 244, 255, 0.68)",
+              r
+            );
+          }
+        } else if (ecoKey === "rain" || ecoKey === "thunderstorm") {
+          const isStorm = ecoKey === "thunderstorm";
+          const seedN = isStorm ? 22 : 18;
+          for (let i = 0; i < seedN; i++) {
+            spawnParticle(
+              "rain",
+              Math.random() * (LayoutMod.WORLD_W + 260) - 80,
+              Math.random() * 920,
+              -(isStorm ? 145 : 112) * wState.windSpeed,
+              (isStorm ? 780 : 660) + Math.random() * 190,
+              0.7 + Math.random() * 0.75,
+              isStorm ? "rgba(196, 222, 248, 0.64)" : "rgba(206, 228, 245, 0.58)",
+              isStorm ? 1.7 : 1.5
+            );
+          }
+        }
+      }
+
+      const ecoSpec = CreaturesMod.getWeatherEcoSpec(ecoKey);
+      const maxEco = Math.min(ecoSpec.maxEco, CreaturesMod.MAX_ECO_PARTICLES);
+      let ecoCount = CreaturesMod.countEcoParticles(particles);
+      const countKind = (k) => {
+        let n = 0;
+        for (let i = 0; i < MAX_PARTICLES; i++) if (particles[i].active && particles[i].kind === k) n++;
+        return n;
+      };
+
+      if (ecoCount < maxEco) {
+        if (ecoKey === "clear") {
+          // 2-3 hand-painted butterflies (warm yellow & creamy white wings) fluttering low over sunlit grass
+          if (countKind("butterfly") < ecoSpec.butterflies && Math.random() < dt * 1.4) {
+            const isYellow = Math.random() < 0.62;
+            spawnParticle(
+              "butterfly",
+              280 + Math.random() * 1360,
+              520 + Math.random() * 340,
+              (Math.random() < 0.5 ? -1 : 1) * (20 + Math.random() * 16),
+              (Math.random() - 0.5) * 10,
+              9.0 + Math.random() * 5.0,
+              isYellow ? "#f9d668" : "#fff8e6",
+              6.2 + Math.random() * 1.8
+            );
+            ecoCount++;
+          }
+          // Gentle drifting dandelion fluff
+          if (ecoCount < maxEco && countKind("dandelion") < ecoSpec.dandelions && Math.random() < dt * 1.8) {
+            spawnParticle(
+              "dandelion",
+              Math.random() * LayoutMod.WORLD_W,
+              280 + Math.random() * 620,
+              (16 + Math.random() * 18) * wState.windSpeed,
+              -3 + Math.random() * 8,
+              6.0 + Math.random() * 3.5,
+              "#fffcf0",
+              2.3
+            );
+          }
+        } else if (ecoKey === "rain" || ecoKey === "thunderstorm") {
+          const isStorm = ecoKey === "thunderstorm";
+          const rainBudget = Math.min(isStorm ? 4 : 3, Math.max(0, ecoSpec.rain - countKind("rain")), maxEco - ecoCount);
+          for (let i = 0; i < rainBudget; i++) {
+            spawnParticle(
+              "rain",
+              Math.random() * (LayoutMod.WORLD_W + 320) - 100,
+              -20 - Math.random() * 180,
+              -(isStorm ? 145 : 112) * wState.windSpeed,
+              (isStorm ? 780 : 660) + Math.random() * 190,
+              1.45,
+              isStorm ? "rgba(196, 222, 248, 0.62)" : "rgba(206, 228, 245, 0.55)",
+              isStorm ? 1.7 : 1.5
+            );
+            ecoCount++;
+          }
+          // Tiny puddle ripple rings on grass / dirt road
+          if (ecoCount < maxEco && countKind("ripple") < ecoSpec.ripples && Math.random() < dt * (isStorm ? 6.8 : 5.5)) {
+            spawnParticle(
+              "ripple",
+              220 + Math.random() * 1480,
+              520 + Math.random() * 460,
+              0,
+              0,
+              0.82 + Math.random() * 0.35,
+              "rgba(220, 238, 248, 0.58)",
+              3.0
+            );
+          }
+        } else if (ecoKey === "snow") {
+          // Layered drifting snowflakes: background fine flakes + foreground soft flakes
+          const snowBudget = Math.min(3, Math.max(0, (ecoSpec.snow || 34) - countKind("snow")), maxEco - ecoCount);
+          for (let i = 0; i < snowBudget; i++) {
+            const isNear = Math.random() < 0.42;
+            const r = isNear ? (3.2 + Math.random() * 1.6) : (1.7 + Math.random() * 1.0);
+            const vy = isNear ? (68 + Math.random() * 28) : (38 + Math.random() * 18);
+            const vx = (-18 - Math.random() * 20) * wState.windSpeed;
+            spawnParticle(
+              "snow",
+              Math.random() * (LayoutMod.WORLD_W + 240) - 80,
+              -16 - Math.random() * 120,
+              vx,
+              vy,
+              13.0 + Math.random() * 5.0,
+              isNear ? "rgba(255, 255, 255, 0.90)" : "rgba(232, 244, 255, 0.62)",
+              r
+            );
+            ecoCount++;
+          }
+        } else if (ecoKey === "night" || pMode === "firefly") {
+          // 8-12 softly breathing warm-gold fireflies wandering over the grass
+          if (countKind("firefly") < (ecoSpec.fireflies || 11) && Math.random() < dt * 3.4) {
+            spawnParticle(
+              "firefly",
+              200 + Math.random() * 1540,
+              500 + Math.random() * 450,
+              (Math.random() - 0.5) * 16,
+              (Math.random() - 0.5) * 10,
+              4.8 + Math.random() * 3.2,
+              "#ffe78a",
+              3.4 + Math.random() * 1.6
+            );
+          }
+        } else if (ecoKey === "golden" || ecoKey === "dawn") {
+          const dustCol = ecoKey === "dawn" ? "#ffdbc4" : "#ffd584";
+          if (countKind("gold-dust") < (ecoSpec.goldDust || 12) && Math.random() < dt * 2.8) {
+            spawnParticle(
+              "gold-dust",
+              Math.random() * LayoutMod.WORLD_W,
+              220 + Math.random() * 680,
+              (16 + Math.random() * 18) * wState.windSpeed,
+              -3 + Math.random() * 8,
+              5.5 + Math.random() * 3.2,
+              dustCol,
+              2.6
+            );
+          }
+        } else if (ecoKey === "overcast" || ecoKey === "fog" || ecoKey === "cloudy") {
+          const mistTarget = ecoSpec.mist || 8;
+          if (countKind("mist") < mistTarget && Math.random() < dt * (ecoKey === "fog" ? 2.4 : 1.6)) {
+            spawnParticle(
+              "mist",
+              Math.random() * LayoutMod.WORLD_W,
+              280 + Math.random() * 620,
+              (15 + Math.random() * 16) * wState.windSpeed,
+              -2 + Math.random() * 5,
+              6.5 + Math.random() * 3.8,
+              ecoKey === "fog" ? "#eaf2f4" : "#d6e2e8",
+              ecoKey === "fog" ? 3.2 : 2.4
+            );
+          }
+          if (ecoKey === "cloudy" && ecoCount < maxEco && countKind("dandelion") < (ecoSpec.dandelions || 5) && Math.random() < dt * 1.4) {
+            spawnParticle(
+              "dandelion",
+              Math.random() * LayoutMod.WORLD_W,
+              300 + Math.random() * 580,
+              (16 + Math.random() * 16) * wState.windSpeed,
+              -2 + Math.random() * 6,
+              6.0 + Math.random() * 3.0,
+              "#fffcf0",
+              2.2
+            );
+          }
+        }
+      }
+
+      // Advance fixed particle pool
+      for (let i = 0; i < MAX_PARTICLES; i++) {
+        const p = particles[i];
+        if (!p.active) continue;
+        p.life += dt;
+        if (p.life >= p.maxLife) {
+          p.active = false;
+          continue;
+        }
+        if (p.kind === "crumb") {
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.vy += 42 * dt;
+        } else if (p.kind === "ring") {
+          p.r += 78 * dt;
+        } else if (p.kind === "ripple") {
+          p.r += 24 * dt;
+        } else if (p.kind === "rain") {
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          if (p.y > 1040) p.active = false;
+        } else if (p.kind === "snow") {
+          p.x += (p.vx + Math.sin(animClock * 1.5 + p.phase) * 22) * dt;
+          p.y += p.vy * dt;
+          if (p.y > 1060 || p.x < -120 || p.x > LayoutMod.WORLD_W + 120) p.active = false;
+        } else if (p.kind === "butterfly") {
+          p.x += (p.vx + Math.sin(animClock * 1.6 + p.phase) * 18) * dt;
+          p.y += (p.vy + Math.cos(animClock * 2.4 + p.phase) * 16) * dt;
+          if (p.x < 180 || p.x > 1740) p.vx = -p.vx;
+          if (p.y < 460 || p.y > 920) p.vy = -p.vy;
+        } else if (p.kind === "firefly") {
+          p.x += (p.vx + Math.sin(animClock * 1.4 + p.phase) * 14) * dt;
+          p.y += (p.vy + Math.cos(animClock * 1.8 + p.phase) * 9) * dt;
+        } else if (p.kind === "heart") {
+          p.x += (p.vx + Math.sin(animClock * 5.0 + p.phase) * 14) * dt;
+          p.y += p.vy * dt;
+          p.vy *= Math.pow(0.86, dt * 6);
+        } else if (p.kind === "star") {
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.vx *= Math.pow(0.90, dt * 6);
+          p.vy += 12 * dt; // gentle float up then slow hover
+        } else {
+          p.x += p.vx * dt;
+          p.y += (p.vy + Math.sin(animClock * 1.2 + p.phase) * 8) * dt;
+        }
+      }
+    }
+
+    /* ---------------- Layer 1: Backdrop ---------------- */
+    function drawBackdropLayer(targetCtx, wState) {
+      const dayImg = assets.getImage("backdrop-day");
+      const nightImg = assets.getImage("backdrop-night");
+      const W = LayoutMod.WORLD_W;
+      const H = LayoutMod.WORLD_H;
+
+      if (!dayImg && !nightImg) {
+        targetCtx.fillStyle = wState.nightAlpha > 0.5 ? "#1b2c3a" : "#8fb877";
+        targetCtx.fillRect(0, 0, W, H);
+        return;
+      }
+
+      const na = clamp(wState.nightAlpha, 0, 1);
+      if (na <= 0.005) {
+        if (dayImg) targetCtx.drawImage(dayImg, 0, 0, W, H);
+      } else if (na >= 0.995) {
+        if (nightImg) targetCtx.drawImage(nightImg, 0, 0, W, H);
+        else if (dayImg) targetCtx.drawImage(dayImg, 0, 0, W, H);
+      } else {
+        if (dayImg) targetCtx.drawImage(dayImg, 0, 0, W, H);
+        if (nightImg) {
+          targetCtx.save();
+          targetCtx.globalAlpha = na;
+          targetCtx.drawImage(nightImg, 0, 0, W, H);
+          targetCtx.restore();
+        }
+      }
+    }
+
+    /* ---------------- Layer 2: WeatherEngine Atmosphere ---------------- */
+    function drawWeatherLayer(targetCtx, wState) {
+      const W = LayoutMod.WORLD_W;
+      const H = LayoutMod.WORLD_H;
+
+      // Vertical sky-to-meadow color grade
+      const grad = targetCtx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, wState.gradTopRgba);
+      grad.addColorStop(0.55, wState.tintRgba);
+      grad.addColorStop(1, wState.gradBottomRgba);
+      targetCtx.fillStyle = grad;
+      targetCtx.fillRect(0, 0, W, H);
+
+      // Gentle diagonal sunbeams on Clear / Dawn / Dusk (disabled in Eco Mode)
+      if (effectsEnabled && wState.sunRaysAlpha > 0.015) {
+        const sr = wState.sunRayColor || [255, 232, 168];
+        const rgb = `${Math.round(sr[0])}, ${Math.round(sr[1])}, ${Math.round(sr[2])}`;
+        targetCtx.save();
+        targetCtx.globalCompositeOperation = "screen";
+        const rayGrad = targetCtx.createLinearGradient(120, 0, 1080, 760);
+        rayGrad.addColorStop(0, `rgba(${rgb}, ${(wState.sunRaysAlpha * 0.76).toFixed(3)})`);
+        rayGrad.addColorStop(0.55, `rgba(${rgb}, ${(wState.sunRaysAlpha * 0.28).toFixed(3)})`);
+        rayGrad.addColorStop(1, `rgba(${rgb}, 0)`);
+        targetCtx.fillStyle = rayGrad;
+        targetCtx.beginPath();
+        targetCtx.moveTo(0, 0);
+        targetCtx.lineTo(860, 0);
+        targetCtx.lineTo(1320, 960);
+        targetCtx.lineTo(280, 960);
+        targetCtx.closePath();
+        targetCtx.fill();
+        targetCtx.restore();
+      }
+
+      // Soft frost sheen over meadow during snowy weather
+      if (wState.frostAlpha > 0.015) {
+        const frost = targetCtx.createLinearGradient(0, H * 0.42, 0, H);
+        frost.addColorStop(0, "rgba(232, 244, 255, 0)");
+        frost.addColorStop(0.55, `rgba(236, 246, 255, ${(wState.frostAlpha * 0.55).toFixed(3)})`);
+        frost.addColorStop(1, `rgba(244, 250, 255, ${(wState.frostAlpha * 0.92).toFixed(3)})`);
+        targetCtx.fillStyle = frost;
+        targetCtx.fillRect(0, H * 0.42, W, H * 0.58);
+      }
+
+      // Subtle cinematic radial vignette (disabled in Eco Mode)
+      if (effectsEnabled && wState.vignetteAlpha > 0.01) {
+        const vig = targetCtx.createRadialGradient(W * 0.5, H * 0.48, W * 0.28, W * 0.5, H * 0.5, W * 0.72);
+        vig.addColorStop(0, "rgba(0,0,0,0)");
+        vig.addColorStop(1, `rgba(14, 18, 22, ${wState.vignetteAlpha.toFixed(3)})`);
+        targetCtx.fillStyle = vig;
+        targetCtx.fillRect(0, 0, W, H);
+      }
+    }
+
+    function atmosphereCacheSig(wState) {
+      const naBucket = Math.round(clamp(wState.nightAlpha, 0, 1) * 100);
+      const fgBucket = Math.round(clamp(wState.fogAlpha || 0, 0, 1) * 50);
+      const frBucket = Math.round(clamp(wState.frostAlpha || 0, 0, 1) * 50);
+      return `${naBucket}|${wState.resolved}|${wState.period || "day"}|${wState.condition || "clear"}|${fgBucket}|${frBucket}|${backdropImgRev}|${effectsEnabled ? 1 : 0}`;
+    }
+
+    function ensureWorldBackdropCache(wState) {
+      if (!worldBackdropCache || !worldBackdropCacheCtx) return false;
+      const nextKey = atmosphereCacheSig(wState);
+      if (worldBackdropCacheKey === nextKey) return true;
+      const sx = WORLD_CACHE_W / LayoutMod.WORLD_W;
+      const sy = WORLD_CACHE_H / LayoutMod.WORLD_H;
+      worldBackdropCacheCtx.setTransform(sx, 0, 0, sy, 0, 0);
+      worldBackdropCacheCtx.imageSmoothingEnabled = true;
+      worldBackdropCacheCtx.imageSmoothingQuality = "high";
+      drawBackdropLayer(worldBackdropCacheCtx, wState);
+      drawWeatherLayer(worldBackdropCacheCtx, wState);
+      worldBackdropCacheKey = nextKey;
+      return true;
+    }
+
+    function ensureBackdropCache(wState) {
+      if (!backdropCache || !backdropCacheCtx || canvas.width <= 0 || canvas.height <= 0) return false;
+      const nextKey = `${canvas.width}x${canvas.height}|${camera.state.tx.toFixed(1)},${camera.state.ty.toFixed(1)},${camera.state.scale.toFixed(4)}|${atmosphereCacheSig(wState)}`;
+      if (backdropCacheKey === nextKey) {
+        backdropCacheHits++;
+        return true;
+      }
+      if (backdropCache.width !== canvas.width || backdropCache.height !== canvas.height) {
+        backdropCache.width = canvas.width;
+        backdropCache.height = canvas.height;
+      }
+      backdropCacheCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      backdropCacheCtx.fillStyle = wState.nightAlpha > 0.5 ? "#0d1620" : "#5c7d4d";
+      backdropCacheCtx.fillRect(0, 0, viewW, viewH);
+      backdropCacheCtx.save();
+      camera.applyTransform(backdropCacheCtx);
+      backdropCacheCtx.imageSmoothingEnabled = true;
+      backdropCacheCtx.imageSmoothingQuality = "high";
+      if (ensureWorldBackdropCache(wState)) {
+        backdropCacheCtx.drawImage(worldBackdropCache, 0, 0, LayoutMod.WORLD_W, LayoutMod.WORLD_H);
+      } else {
+        drawBackdropLayer(backdropCacheCtx, wState);
+        drawWeatherLayer(backdropCacheCtx, wState);
+      }
+      backdropCacheCtx.restore();
+      backdropCacheKey = nextKey;
+      backdropCacheBuilds++;
+      return true;
+    }
+
+    /* ---------------- Helper: Cached Crisp Wooden/Glass Micro Plaque (0 per-frame shadowBlur / measureText!) ---------------- */
+    function getPlaqueSprite(text, subText, accentColor, pal, opts) {
+      const o = opts || {};
+      const fSize = o.fontSize || 14;
+      const sSize = o.subSize || 12;
+      const hl = o.highlight ? 1 : 0;
+      const key = `${text}|${subText || ""}|${accentColor || ""}|${hl}|${fSize}|${sSize}|${pal.plaqueBg}`;
+      const hit = plaqueCache.get(key);
+      if (hit) {
+        plaqueCacheHits++;
+        return hit;
+      }
+      if (typeof document === "undefined") return null;
+
+      // Measure & bake ONCE into an offscreen 2x retina canvas (shadowBlur runs ONCE on cache build, NEVER per frame!)
+      const sc = UI_CACHE_SCALE;
+      const pad = 12; // shadow margin around plaque
+      const tmp = document.createElement("canvas");
+      const tctx = tmp.getContext("2d");
+      tctx.font = `600 ${fSize}px ${FONT_SANS}`;
+      const w1 = tctx.measureText(text).width;
+      tctx.font = `500 ${sSize}px ${FONT_MONO}`;
+      const w2 = subText ? tctx.measureText(subText).width : 0;
+      const padX = 12;
+      const pw = Math.ceil(Math.max(w1, w2) + padX * 2 + (accentColor ? 10 : 0));
+      const ph = subText ? 40 : 26;
+
+      tmp.width = Math.ceil((pw + pad * 2) * sc);
+      tmp.height = Math.ceil((ph + pad * 2) * sc);
+      tctx.setTransform(sc, 0, 0, sc, 0, 0);
+
+      // Soft drop shadow baked cleanly ONCE inside offscreen cache
+      tctx.save();
+      tctx.shadowColor = "rgba(0, 0, 0, 0.22)";
+      tctx.shadowBlur = 8;
+      tctx.shadowOffsetY = 2;
+      tctx.fillStyle = pal.plaqueBg;
+      roundRect(tctx, pad, pad, pw, ph, 8);
+      tctx.fill();
+      tctx.restore();
+
+      tctx.strokeStyle = hl ? pal.amber : pal.plaqueBorder;
+      tctx.lineWidth = hl ? 2 : 1.25;
+      roundRect(tctx, pad, pad, pw, ph, 8);
+      tctx.stroke();
+
+      let textX = pad + padX;
+      if (accentColor) {
+        tctx.fillStyle = accentColor;
+        tctx.beginPath();
+        tctx.arc(pad + padX + 3, pad + (subText ? 13 : ph / 2), 4, 0, Math.PI * 2);
+        tctx.fill();
+        textX += 11;
+      }
+
+      tctx.fillStyle = pal.plaqueText;
+      tctx.font = `600 ${fSize}px ${FONT_SANS}`;
+      tctx.textBaseline = "middle";
+      tctx.fillText(text, textX, pad + (subText ? 13 : ph / 2 + 0.5));
+
+      if (subText) {
+        tctx.fillStyle = pal.plaqueSub;
+        tctx.font = `600 ${sSize}px ${FONT_MONO}`;
+        tctx.fillText(subText, pad + padX, pad + 29);
+      }
+
+      const entry = { canvas: tmp, w: pw, h: ph, pad };
+      lruSet(plaqueCache, key, entry, 64);
+      plaqueCacheBuilds++;
+      return entry;
+    }
+
+    function drawWorldPlaque(x, y, text, subText, accentColor, pal, opts) {
+      const sprite = getPlaqueSprite(text, subText, accentColor, pal, opts);
+      if (sprite) {
+        const bx = x - sprite.w / 2;
+        const by = y - sprite.h / 2;
+        ctx.drawImage(sprite.canvas, bx - sprite.pad, by - sprite.pad, sprite.w + sprite.pad * 2, sprite.h + sprite.pad * 2);
+        return { x: bx, y: by, w: sprite.w, h: sprite.h };
+      }
+      return { x: x - 50, y: y - 13, w: 100, h: 26 };
+    }
+
+    function drawPinButton(cx, cy, pinned, hovered, pal) {
+      const r = 11;
+      ctx.save();
+      ctx.fillStyle = pinned
+        ? "#e38c28"
+        : hovered
+          ? "rgba(227, 140, 40, 0.22)"
+          : "rgba(128, 128, 128, 0.14)";
+      ctx.strokeStyle = pinned ? "#ffffff" : (hovered ? "#e38c28" : pal.plaqueBorder);
+      ctx.lineWidth = pinned ? 1.4 : 1.0;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Crisp vector pushpin glyph (zero emoji tofu!)
+      ctx.translate(cx, cy);
+      ctx.rotate(pinned ? 0 : 0.42);
+      ctx.strokeStyle = pinned ? "#ffffff" : pal.plaqueSub;
+      ctx.fillStyle = pinned ? "#ffffff" : pal.plaqueSub;
+      ctx.lineWidth = 1.4;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      // Pin head + body
+      ctx.beginPath();
+      ctx.moveTo(-3.2, -4.4);
+      ctx.lineTo(3.2, -4.4);
+      ctx.lineTo(2.4, -0.4);
+      ctx.lineTo(4.2, 1.4);
+      ctx.lineTo(-4.2, 1.4);
+      ctx.lineTo(-2.4, -0.4);
+      ctx.closePath();
+      ctx.fill();
+      // Pin needle
+      ctx.beginPath();
+      ctx.moveTo(0, 1.4);
+      ctx.lineTo(0, 5.4);
+      ctx.stroke();
+      ctx.restore();
+      return { x: cx - r - 2, y: cy - r - 2, w: (r + 2) * 2, h: (r + 2) * 2 };
+    }
+
+    /* ---------------- Layer 3: Aligned Landmarks ---------------- */
+    function drawLandmarksLayer(pal, wState) {
+      const store = global.ColliePastureStore;
+      const nowPerf = performance.now();
+
+      // 1. Barn + Grain Silo (Default hidden overhead card -> hover popup + pinnable + tall 54px 24h bar chart!)
+      const silo = layout.silo;
+      hitItems.push({ kind: "silo", id: "silo", data: model?.tokens, x: silo.x, y: silo.y, w: silo.w, h: silo.h });
+      const tok = model?.tokens;
+      const isSiloPinHover = hoveredTarget && hoveredTarget.kind === "overlay-pin" && hoveredTarget.id === "silo";
+      const siloHover = (hoveredTarget && hoveredTarget.kind === "silo") || isSiloPinHover;
+      if (siloHover) {
+        siloOverlayHoverUntil = nowPerf + 260;
+      }
+      const showSiloCard = Boolean(pinnedOverlays.silo || siloHover || nowPerf < siloOverlayHoverUntil);
+      if (siloHover && CreaturesMod) {
+        CreaturesMod.drawHoverFocusRing(ctx, silo.x + silo.w * 0.5, silo.y + silo.h - 14, silo.w * 0.44, 28, pal.ok, animClock);
+      }
+
+      if (showSiloCard) {
+        const hours = tok?.hourlyTurns || [];
+        const hasBars = hours.some((v) => v > 0);
+        const cardW = 246;
+        const chartH = 54;
+        const cardH = hasBars ? (54 + chartH + 18) : 54;
+        const cx0 = clamp(silo.badgeX - cardW / 2, 18, LayoutMod.WORLD_W - cardW - 18);
+        const cy0 = Math.max(76, silo.badgeY - (hasBars ? 38 : 16));
+
+        ctx.save();
+        ctx.fillStyle = pal.plaqueBg;
+        ctx.strokeStyle = (siloHover || pinnedOverlays.silo) ? pal.ok : pal.plaqueBorder;
+        ctx.lineWidth = (siloHover || pinnedOverlays.silo) ? 1.7 : 1.1;
+        roundRect(ctx, cx0, cy0, cardW, cardH, 12);
+        ctx.fill();
+        ctx.stroke();
+
+        // Header dot + main title + subtitle
+        ctx.fillStyle = pal.ok;
+        ctx.beginPath();
+        ctx.arc(cx0 + 13, cy0 + 17, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        const siloMain = tok && tok.todayTokens ? `粮仓 · 今日 ${store.formatTokenShort(tok.todayTokens)}` : "粮仓 · Token 产量";
+        const siloSub = tok && tok.weekTokens ? `7d ${store.formatTokenShort(tok.weekTokens)}${tok.peakWindow ? " · 峰 " + tok.peakWindow : ""}` : "点击查看 24h 火力与复盘";
+        ctx.fillStyle = pal.plaqueText;
+        ctx.font = `700 13px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(siloMain, cx0 + 23, cy0 + 17);
+
+        ctx.fillStyle = pal.plaqueSub;
+        ctx.font = `500 11px ${FONT_SANS}`;
+        ctx.fillText(siloSub, cx0 + 13, cy0 + 35);
+
+        // Tall 54px 24h firepower bar chart
+        if (hasBars) {
+          const maxH = Math.max(1, ...hours);
+          const gx0 = cx0 + 12;
+          const gyBottom = cy0 + 48 + chartH;
+          const gw = cardW - 24;
+          // Subtle 50% horizontal guide & baseline
+          ctx.strokeStyle = wState.nightAlpha > 0.5 ? "rgba(255,255,255,0.08)" : "rgba(42,34,24,0.09)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(gx0, gyBottom - chartH * 0.5);
+          ctx.lineTo(gx0 + gw, gyBottom - chartH * 0.5);
+          ctx.moveTo(gx0, gyBottom + 0.5);
+          ctx.lineTo(gx0 + gw, gyBottom + 0.5);
+          ctx.stroke();
+
+          const step = gw / 24;
+          const barW = Math.max(3.5, step - 2.2);
+          for (let h = 0; h < 24; h++) {
+            const val = hours[h] || 0;
+            const isPeak = val === maxH && val > 0;
+            const bh = val > 0 ? Math.max(5, Math.round((val / maxH) * (chartH - 4))) : 2;
+            const bx = gx0 + h * step + (step - barW) * 0.5;
+            const by = gyBottom - bh;
+            ctx.fillStyle = isPeak ? "#e89a2c" : val > 0 ? pal.ok : (wState.nightAlpha > 0.5 ? "rgba(255,255,255,0.14)" : "rgba(42,34,24,0.14)");
+            roundRect(ctx, bx, by, barW, bh, Math.min(2.5, bh * 0.4));
+            ctx.fill();
+          }
+
+          // Clean axis labels (0h / 12h / 23h) + peak count
+          ctx.fillStyle = pal.plaqueSub;
+          ctx.font = `600 9.5px ${FONT_MONO}`;
+          ctx.textBaseline = "top";
+          ctx.textAlign = "left";
+          ctx.fillText("0h", gx0, gyBottom + 3);
+          ctx.textAlign = "center";
+          ctx.fillText("12h", gx0 + gw * 0.5, gyBottom + 3);
+          ctx.textAlign = "right";
+          ctx.fillText(`23h · 峰 ${maxH}`, gx0 + gw, gyBottom + 3);
+        }
+        ctx.restore();
+
+        // Card hit area (keeps hover alive & opens silo drawer on click)
+        hitItems.push({ kind: "silo", id: "silo", data: model?.tokens, x: cx0, y: cy0, w: cardW, h: cardH });
+        // Pin button hit area (higher z-priority -> toggles pin without opening drawer!)
+        const pinRect = drawPinButton(cx0 + cardW - 18, cy0 + 18, pinnedOverlays.silo, isSiloPinHover, pal);
+        hitItems.push({ kind: "overlay-pin", id: "silo", data: { pinned: pinnedOverlays.silo }, ...pinRect });
+      }
+
+      // 2. Dog Feeding Station (Default hidden overhead card -> hover popup + pinnable; bowl=5h, sack=7d!)
+      const tr = layout.trough;
+      hitItems.push({ kind: "trough", id: "trough", data: model?.quota, x: tr.x, y: tr.y, w: tr.w, h: tr.h });
+      const q = model?.quota;
+      const isTrPinHover = hoveredTarget && hoveredTarget.kind === "overlay-pin" && hoveredTarget.id === "trough";
+      const trHover = (hoveredTarget && hoveredTarget.kind === "trough") || isTrPinHover;
+      if (trHover) {
+        troughOverlayHoverUntil = nowPerf + 260;
+      }
+      const minPct = q?.available ? Number(q.minPct ?? 100) : 100;
+      const isLowQuota = Boolean(q?.available && (q.over || minPct < 20));
+      const showTroughCard = Boolean(pinnedOverlays.trough || trHover || nowPerf < troughOverlayHoverUntil);
+      const qColor = !q?.available
+        ? pal.plaqueSub
+        : (q.over || minPct < 20)
+          ? pal.danger
+          : minPct < 50
+            ? pal.warn
+            : pal.ok;
+      if (trHover && CreaturesMod) {
+        CreaturesMod.drawHoverFocusRing(ctx, tr.x + tr.w * 0.5, tr.y + tr.h - 10, tr.w * 0.46, 20, qColor, animClock);
+      }
+
+      if (showTroughCard) {
+        const p5 = q?.available && q.w5h ? clamp(Number(q.w5h.remaining_pct || 0), 0, 100) : null;
+        const p7 = q?.available && q.w7d ? clamp(Number(q.w7d.remaining_pct || 0), 0, 100) : null;
+        const hasBars = Boolean(q?.available && (p5 !== null || p7 !== null));
+        const cardW = 232;
+        const cardH = hasBars ? (isLowQuota ? 78 : 64) : 40;
+        const px0 = clamp(tr.badgeX - cardW / 2, 16, LayoutMod.WORLD_W - cardW - 16);
+        const py0 = tr.y - cardH - 8;
+
+        ctx.save();
+        ctx.fillStyle = pal.plaqueBg;
+        ctx.strokeStyle = isLowQuota ? pal.danger : ((trHover || pinnedOverlays.trough) ? qColor : pal.plaqueBorder);
+        ctx.lineWidth = (trHover || pinnedOverlays.trough || isLowQuota) ? 1.6 : 1.1;
+        roundRect(ctx, px0, py0, cardW, cardH, 11);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = qColor;
+        ctx.beginPath();
+        ctx.arc(px0 + 13, py0 + 18, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        const qText = q?.available
+          ? `狗粮 · 5h ${p5 !== null ? Math.round(p5) + "%" : "--"} · 7d ${p7 !== null ? Math.round(p7) + "%" : "--"}`
+          : "狗粮 · 额度未接";
+        ctx.fillStyle = pal.plaqueText;
+        ctx.font = `700 12.5px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(qText, px0 + 23, py0 + 18);
+
+        if (hasBars) {
+          const barColorFor = (pct) => (pct < 20 ? "#de544c" : pct < 50 ? "#e39a2a" : "#3ea36a");
+          const halfW = (cardW - 30) / 2;
+          const barRowY = py0 + 42;
+          const drawMiniBar = (bx, label, pct) => {
+            ctx.fillStyle = pal.plaqueSub;
+            ctx.font = `700 10px ${FONT_MONO}`;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillText(label, bx, barRowY);
+            const trackX = bx + 20;
+            const trackW = Math.max(36, halfW - 22);
+            const trackY = barRowY - 4;
+            ctx.fillStyle = wState.nightAlpha > 0.5 ? "rgba(255,255,255,0.12)" : "rgba(42,34,24,0.12)";
+            roundRect(ctx, trackX, trackY, trackW, 8, 4);
+            ctx.fill();
+            if (pct !== null) {
+              const fillW = Math.max(4, (trackW * pct) / 100);
+              ctx.fillStyle = barColorFor(pct);
+              roundRect(ctx, trackX, trackY, fillW, 8, 4);
+              ctx.fill();
+            }
+          };
+          drawMiniBar(px0 + 12, "5h", p5);
+          drawMiniBar(px0 + 18 + halfW, "7d", p7);
+          if (isLowQuota) {
+            ctx.fillStyle = pal.danger;
+            ctx.font = `600 10.5px ${FONT_SANS}`;
+            ctx.textAlign = "left";
+            ctx.fillText("余量偏低，请注意补充", px0 + 12, py0 + 64);
+          }
+        }
+        ctx.restore();
+
+        // Card hit area (bridges smoothly to bowl/sack below so hover never flickers!)
+        hitItems.push({ kind: "trough", id: "trough", data: model?.quota, x: px0, y: py0, w: cardW, h: (tr.y - py0) + 6 });
+        const pinRect = drawPinButton(px0 + cardW - 17, py0 + 18, pinnedOverlays.trough, isTrPinHover, pal);
+        hitItems.push({ kind: "overlay-pin", id: "trough", data: { pinned: pinnedOverlays.trough }, ...pinRect });
+      }
+
+      // 3. Windmill Tower + Exact-Hub Rotating Blades (pure scenic decoration: no plaque, no hover ring, no click/tooltip!)
+      const wm = layout.windmill;
+      const bladesImg = assets.getImage("windmill-blades");
+      if (bladesImg) {
+        const bSize = wm.bladeSize;
+        ctx.save();
+        ctx.translate(wm.hubX, wm.hubY);
+        ctx.rotate(windmillAngle);
+        ctx.globalAlpha = wState.nightAlpha > 0.5 ? 0.88 : 1.0;
+        ctx.drawImage(bladesImg, -bSize / 2, -bSize / 2, bSize, bSize);
+        ctx.restore();
+      }
+
+      // 4. Right Wooden Sheep Shed (Barn Archive: historical topics + 12h archived Agents + Drag-to-Pen drop target)
+      const barn = layout.barn;
+      hitItems.push({ kind: "barn", id: "barn", data: model?.barnAgents, x: barn.x, y: barn.y, w: barn.w, h: barn.h });
+      const isDragActive = Boolean(sheepDrag && sheepDrag.active);
+      const isDragOverBarn = Boolean(isDragActive && sheepDrag.overBarn);
+      const barnHover = (hoveredTarget && hoveredTarget.kind === "barn") || isDragOverBarn;
+      if (isDragActive) {
+        const pad = 22;
+        const pulse = 0.72 + 0.28 * Math.sin(animClock * 6.5);
+        ctx.save();
+        ctx.fillStyle = isDragOverBarn
+          ? `rgba(245, 186, 66, ${(0.26 + 0.08 * pulse).toFixed(3)})`
+          : `rgba(255, 226, 138, ${(0.12 + 0.06 * pulse).toFixed(3)})`;
+        ctx.strokeStyle = isDragOverBarn ? "#f59e0b" : "rgba(245, 186, 66, 0.88)";
+        ctx.lineWidth = isDragOverBarn ? 3.8 : 2.6;
+        ctx.setLineDash([10, 7]);
+        roundRect(ctx, barn.x - pad, barn.y - pad, barn.w + pad * 2, barn.h + pad * 2, 24);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      } else if (barnHover && CreaturesMod) {
+        CreaturesMod.drawHoverFocusRing(ctx, barn.x + barn.w * 0.46, barn.y + barn.h - 12, barn.w * 0.46, 24, pal.ok, animClock);
+      }
+      const barnCount = model?.counts?.barn || 0;
+      if (barnCount > 0 && CreaturesMod) {
+        const previewCnt = Math.min(2, barnCount);
+        for (let i = 0; i < previewCnt; i++) {
+          const spot = barn.haySpots[i];
+          CreaturesMod.drawTopicSheep(ctx, {
+            x: spot.x,
+            y: spot.y,
+            scale: spot.scale * 0.92,
+            dir: i === 0 ? "SE" : "SW",
+            pose: "nap",
+            gaitFrame: 0,
+            clock: animClock,
+            phase: i * 1.9,
+            assets,
+            nightAlpha: wState.nightAlpha,
+            attentionCount: 0,
+            showClock: false,
+            isSelected: false,
+            isHovered: false,
+          });
+        }
+      }
+      drawWorldPlaque(
+        barn.roofSignX,
+        barn.roofSignY,
+        isDragActive ? (isDragOverBarn ? "✓ 松手收进羊圈" : "拖到这里收进羊圈") : `羊圈 · ${barnCount}`,
+        isDragActive ? `当前已收纳 ${barnCount} 个话题` : null,
+        isDragActive ? pal.amber : (barnCount > 0 ? pal.ok : pal.plaqueSub),
+        pal,
+        { fontSize: 13, subSize: 11, highlight: barnHover || isDragActive }
+      );
+    }
+
+    /* ---------------- Layer 4 Helpers: Grounded Entities ---------------- */
+    function drawGroundShadow(x, y, rx, ry, pal) {
+      if (CreaturesMod && typeof CreaturesMod.drawContactShadow === "function") {
+        CreaturesMod.drawContactShadow(ctx, x, y, rx * 1.25, ry * 1.25, weather.getState().nightAlpha);
+        return;
+      }
+      ctx.save();
+      ctx.fillStyle = pal.shadow;
+      ctx.beginPath();
+      ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    /**
+     * Draw a delicate hand-crafted engine-colored bandana right around the sheep's neck!
+     */
+    function drawSheepScarf(drawX, drawY, drawW, drawH, meta, engineKey) {
+      const scarf = SpritesMod.ENGINE_SCARVES[engineKey] || SpritesMod.ENGINE_SCARVES.other;
+      const nk = meta.neck;
+      if (!nk) return;
+      const cx = drawX + drawW * nk.x;
+      const cy = drawY + drawH * nk.y;
+      const sw = drawW * nk.w;
+      const sh = drawH * nk.h;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(nk.rot);
+
+      // Soft scarf collar band
+      ctx.fillStyle = scarf.fill;
+      ctx.strokeStyle = scarf.shade;
+      ctx.lineWidth = Math.max(1.2, drawW * 0.012);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, sw * 0.62, sh * 0.42, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Cute triangular bandana kerchief flap hanging on front chest
+      ctx.beginPath();
+      ctx.moveTo(-sw * 0.35, sh * 0.12);
+      ctx.lineTo(sw * 0.48, sh * 0.05);
+      ctx.lineTo(sw * 0.12, sh * 1.15);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Subtle light edge highlight
+      ctx.strokeStyle = scarf.hi;
+      ctx.lineWidth = Math.max(0.8, drawW * 0.007);
+      ctx.beginPath();
+      ctx.moveTo(-sw * 0.25, -sh * 0.12);
+      ctx.lineTo(sw * 0.32, -sh * 0.12);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    /**
+     * Draw a crisp colored collar + golden tag on Router pet (supports all 6 coats in COAT_SPRITES).
+     */
+    function drawPetCollar(drawX, drawY, drawW, drawH, meta, coatCfg) {
+      const nk = meta.neck;
+      if (!nk || !coatCfg) return;
+      const cx = drawX + drawW * nk.x;
+      const cy = drawY + drawH * nk.y;
+      const sw = drawW * nk.w;
+      const sh = drawH * nk.h;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(nk.rot);
+      ctx.fillStyle = coatCfg.collar;
+      ctx.strokeStyle = "rgba(28, 22, 16, 0.72)";
+      ctx.lineWidth = Math.max(1.2, drawW * 0.01);
+      roundRect(ctx, -sw * 0.55, -sh * 0.42, sw * 1.1, sh * 0.84, sh * 0.4);
+      ctx.fill();
+      ctx.stroke();
+      // Tiny golden pet bell/tag
+      ctx.fillStyle = coatCfg.collarAccent || "#f5d77f";
+      ctx.beginPath();
+      ctx.arc(sw * 0.12, sh * 0.58, Math.max(2.6, drawW * 0.024), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawMailboxEntity(mb, pal) {
+      const isAttn = mb.attentionCount > 0;
+      const isReview = !isAttn && mb.reviewCount > 0;
+      const spriteKey = isAttn ? "mailbox-up" : "mailbox-down";
+      const img = assets.getImage(spriteKey);
+      const meta = SpritesMod.SPRITE_META[spriteKey];
+      const sc = LayoutMod.depthScale(mb.footY);
+      const h = meta.baseHeight * sc;
+      const iw = img ? (img.naturalWidth || img.width || 1) : 1;
+      const ih = img ? (img.naturalHeight || img.height || 1) : 1;
+      const w = img ? h * (iw / ih) : 72 * sc;
+      const drawX = mb.footX - w * meta.anchorX;
+      const drawY = mb.footY - h * meta.anchorY;
+
+      drawGroundShadow(mb.footX, mb.footY + 2, w * 0.36, 9 * sc, pal);
+      if (hoveredTarget && hoveredTarget.kind === "mailbox" && CreaturesMod) {
+        CreaturesMod.drawHoverFocusRing(ctx, mb.footX, mb.footY + 1, w * 0.46, 12 * sc, pal.amber, animClock);
+      }
+
+      // Warm amber pulsing aura ONLY for real --opt / switch attention cards (pre-baked glow sprite, disabled in Eco Mode)
+      if (effectsEnabled && isAttn && mailboxAuraSprite) {
+        const pulse = 0.55 + 0.45 * Math.sin(animClock * 4.0);
+        const rad = 54 * sc;
+        const prevA = ctx.globalAlpha;
+        ctx.globalAlpha = 0.44 + 0.28 * pulse;
+        ctx.drawImage(mailboxAuraSprite, mb.footX + 6 - rad, drawY + h * 0.32 - rad, rad * 2, rad * 2);
+        ctx.globalAlpha = prevA;
+      }
+
+      if (img) {
+        ctx.drawImage(img, drawX, drawY, w, h);
+      }
+
+      if (isAttn) {
+        const bx = mb.footX + w * 0.26;
+        const by = drawY + 8;
+        ctx.save();
+        ctx.fillStyle = pal.amber;
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(bx, by, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = `700 12px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(mb.attentionCount), bx, by + 0.5);
+        ctx.restore();
+      } else if (isReview) {
+        // Calm slate-blue dot for --check review cards (zero pulse, never alarms)
+        const bx = mb.footX + w * 0.26;
+        const by = drawY + 14;
+        ctx.save();
+        ctx.fillStyle = pal.sched;
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(bx, by, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = `700 10px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(mb.reviewCount), bx, by + 0.5);
+        ctx.restore();
+      }
+
+      const mbHover = hoveredTarget && hoveredTarget.kind === "mailbox";
+      if (mbHover || isAttn) {
+        const mbPlaque = drawWorldPlaque(
+          mb.footX,
+          mb.footY + 18,
+          isAttn ? `待拍板 · ${mb.attentionCount}` : isReview ? `待阅 · ${mb.reviewCount}` : "路边信箱",
+          null,
+          isAttn ? pal.amber : isReview ? pal.sched : pal.plaqueSub,
+          pal,
+          { fontSize: 12, highlight: isAttn || mbHover }
+        );
+        placedBubbles.push({ x: mbPlaque.x - 4, y: mbPlaque.y - 4, w: mbPlaque.w + 8, h: mbPlaque.h + 8 });
+      }
+
+      hitItems.push({
+        kind: "mailbox",
+        id: "mailbox",
+        data: mb,
+        x: drawX - 8,
+        y: drawY - 10,
+        w: w + 16,
+        h: h + 26,
+      });
+    }
+
+    function getSpeechBubbleSprite(text, accentColor, pal) {
+      const key = `${text}|${accentColor || pal.amber}|${pal.plaqueBg}`;
+      const hit = bubbleCache.get(key);
+      if (hit) return hit;
+      if (typeof document === "undefined") return null;
+      const sc = UI_CACHE_SCALE;
+      const tmp = document.createElement("canvas");
+      const tctx = tmp.getContext("2d");
+      tctx.font = `650 11.5px ${FONT_SANS}`;
+      const tw = tctx.measureText(text).width;
+      const pw = Math.ceil(tw + 18);
+      const ph = 22;
+      const tailH = 6;
+      const pad = 2;
+      tmp.width = Math.ceil((pw + pad * 2) * sc);
+      tmp.height = Math.ceil((ph + tailH + pad * 2) * sc);
+      tctx.setTransform(sc, 0, 0, sc, 0, 0);
+
+      tctx.fillStyle = pal.plaqueBg;
+      tctx.strokeStyle = accentColor || pal.amber;
+      tctx.lineWidth = 1.5;
+      roundRect(tctx, pad, pad, pw, ph, 11);
+      tctx.fill();
+      tctx.stroke();
+
+      const midX = pad + pw * 0.5;
+      tctx.beginPath();
+      tctx.moveTo(midX - 4, pad + ph);
+      tctx.lineTo(midX + 4, pad + ph);
+      tctx.lineTo(midX, pad + ph + 5);
+      tctx.closePath();
+      tctx.fill();
+
+      tctx.fillStyle = pal.plaqueText;
+      tctx.font = `650 11.5px ${FONT_SANS}`;
+      tctx.textAlign = "center";
+      tctx.textBaseline = "middle";
+      tctx.fillText(text, midX, pad + ph / 2 + 0.5);
+
+      const entry = { canvas: tmp, w: pw, h: ph, tailH, pad };
+      lruSet(bubbleCache, key, entry, 80);
+      return entry;
+    }
+
+    function drawSpeechBubble(x, y, text, accentColor, pal) {
+      if (!text) return;
+      const sprite = getSpeechBubbleSprite(text, accentColor, pal);
+      if (!sprite) return;
+      const pw = sprite.w;
+      const ph = sprite.h;
+      const bx = x - pw / 2;
+      let by = y - ph;
+
+      // Lightweight anti-overlap nudge against mailbox plaque & other speech bubbles
+      for (let tries = 0; tries < 4; tries++) {
+        let hit = false;
+        for (let i = 0; i < placedBubbles.length; i++) {
+          const b = placedBubbles[i];
+          if (!(bx + pw <= b.x || bx >= b.x + b.w || by + ph <= b.y || by >= b.y + b.h)) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) break;
+        by -= (ph + 6);
+      }
+      placedBubbles.push({ x: bx - 2, y: by - 2, w: pw + 4, h: ph + 8 });
+      ctx.drawImage(
+        sprite.canvas,
+        bx - sprite.pad,
+        by - sprite.pad,
+        pw + sprite.pad * 2,
+        ph + sprite.tailH + sprite.pad * 2
+      );
+    }
+
+    function getHopOffset(key) {
+      const h = entityHops.get(key);
+      if (!h) return 0;
+      const t = clamp(h.elapsed / h.duration, 0, 1);
+      return -Math.sin(t * Math.PI) * h.height;
+    }
+
+    function getPillSprite(fullLabel, multiTxt, fontSize, stateDotColor, strokeColor, lineWidth, multiColor, isCollie, pal) {
+      const key = `${fullLabel}|${multiTxt}|${fontSize}|${stateDotColor}|${strokeColor}|${lineWidth}|${multiColor}|${isCollie ? 1 : 0}|${pal.pillBg}`;
+      const hit = pillCache.get(key);
+      if (hit) {
+        pillCacheHits++;
+        return hit;
+      }
+      if (typeof document === "undefined") return null;
+
+      const sc = UI_CACHE_SCALE;
+      const pad = 2;
+      const tmp = document.createElement("canvas");
+      const tctx = tmp.getContext("2d");
+      tctx.font = `650 ${fontSize}px ${FONT_SANS}`;
+      const textW = tctx.measureText(fullLabel).width;
+      let badgeW = 0;
+      if (multiTxt) {
+        tctx.font = `700 10.5px ${FONT_MONO}`;
+        badgeW = Math.ceil(tctx.measureText(multiTxt).width + 10);
+      }
+      const padX = isCollie ? 6 : 9;
+      const dotSpace = 12;
+      const pillW = Math.ceil(padX * 2 + dotSpace + textW + (badgeW ? badgeW + 6 : 0));
+      const pillH = 22;
+
+      tmp.width = Math.ceil((pillW + pad * 2) * sc);
+      tmp.height = Math.ceil((pillH + pad * 2) * sc);
+      tctx.setTransform(sc, 0, 0, sc, 0, 0);
+
+      tctx.fillStyle = pal.pillBg;
+      tctx.strokeStyle = strokeColor;
+      tctx.lineWidth = lineWidth;
+      roundRect(tctx, pad, pad, pillW, pillH, 11);
+      tctx.fill();
+      tctx.stroke();
+
+      tctx.fillStyle = stateDotColor;
+      tctx.beginPath();
+      tctx.arc(pad + padX + 4, pad + pillH / 2, isCollie ? 4 : 3.6, 0, Math.PI * 2);
+      tctx.fill();
+
+      tctx.fillStyle = pal.pillText;
+      tctx.font = `650 ${fontSize}px ${FONT_SANS}`;
+      tctx.textAlign = "left";
+      tctx.textBaseline = "middle";
+      tctx.fillText(fullLabel, pad + padX + dotSpace, pad + pillH / 2 + 0.5);
+
+      if (multiTxt) {
+        const bx = pad + pillW - padX - badgeW + 2;
+        const by = pad + 3;
+        tctx.fillStyle = multiColor;
+        roundRect(tctx, bx, by, badgeW, 16, 8);
+        tctx.fill();
+        tctx.fillStyle = "#ffffff";
+        tctx.font = `700 10.5px ${FONT_MONO}`;
+        tctx.textAlign = "center";
+        tctx.fillText(multiTxt, bx + badgeW / 2, by + 8.5);
+      }
+
+      const entry = { canvas: tmp, w: pillW, h: pillH, pad };
+      lruSet(pillCache, key, entry, 160);
+      pillCacheBuilds++;
+      return entry;
+    }
+
+    /**
+     * Draw a Topic Sheep (1 Sheep = 1 Active Topic, zero raw worker names on grass!):
+     * - 4-direction articulated quadruped gait + grounded dual contact shadow + ankle grass
+     * - Cached overhead concise Topic Title pill + compact ×N badge (parallel Agents or multiple timers)
+     */
+    function drawSheepEntity(sn, pal) {
+      const topic = sn.topic;
+      const m = sheepMotion.get(sn.key) || {
+        x: sn.x, y: sn.y, dir: sn.dir || "SE", gaitPhase: sn.phase, behavior: sn.state === "scheduled" ? "nap" : sn.state === "idle" ? "lie" : sn.state === "attention" ? "attention" : "trot", phase: sn.phase,
+      };
+      const matched = matchesTopicFilter(topic);
+      const sc = LayoutMod.depthScale(m.y);
+      const wState = weather.getState();
+
+      const isBeingDragged = Boolean(sheepDrag && sheepDrag.active && sheepDrag.key === sn.key);
+      const isSelected = selectedTarget && (selectedTarget.kind === "topic" || selectedTarget.kind === "pen") && selectedTarget.id === sn.key;
+      const isHovered = !isBeingDragged && hoveredTarget && hoveredTarget.kind === "topic" && hoveredTarget.id === sn.key;
+      const sheepAlpha = computeSheepRenderAlpha({ isBeingDragged, matched });
+      lastRenderedSheepStates.set(sn.key, {
+        key: sn.key,
+        state: sn.state,
+        opacity: sheepAlpha,
+        opacityCss: String(sheepAlpha),
+        matched,
+        isBeingDragged,
+      });
+
+      const hopY = getHopOffset(sn.key);
+      let geom = { topY: m.y - 80 * sc, width: 88 * sc, height: 84 * sc };
+      let showPill = false;
+      let pillX = m.x - 54;
+      let pillY = geom.topY - 30;
+      let pillW = 108;
+
+      ctx.save();
+      try {
+        ctx.globalAlpha = sheepAlpha;
+
+        // Warm spotlight ring when matching an active HUD search query or 4-state filter pill!
+        if (effectsEnabled && (searchQuery || filterState) && matched && CreaturesMod) {
+          const ringColor = filterState === "working"
+            ? pal.ok
+            : filterState === "scheduled"
+              ? pal.sched
+              : filterState === "attention"
+                ? pal.amber
+                : filterState === "idle"
+                  ? "#8ea498"
+                  : "#e8a838";
+          CreaturesMod.drawHoverFocusRing(ctx, m.x, m.y - 2 * sc, 48 * sc, 17 * sc, ringColor, animClock);
+        }
+        // Pulsing arrival focus ring when targeted via HUD state pill / Tab fly-to!
+        if (effectsEnabled && pulseHighlight && pulseHighlight.kind === "topic" && pulseHighlight.id === sn.key) {
+          const rem = pulseHighlight.until - performance.now();
+          if (rem > 0) {
+            const prog = (animClock * 2.2) % 1;
+            ctx.save();
+            ctx.strokeStyle = pulseHighlight.color || pal.amber;
+            ctx.lineWidth = 2.6;
+            ctx.globalAlpha = clamp(sheepAlpha * (1 - prog) * Math.min(1, rem / 600), 0, 0.9);
+            ctx.beginPath();
+            ctx.ellipse(m.x, m.y - 2 * sc, (42 + prog * 46) * sc, (14 + prog * 18) * sc, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          } else {
+            pulseHighlight = null;
+          }
+        }
+
+        geom = CreaturesMod.drawTopicSheep(ctx, {
+          x: m.x,
+          y: m.y + hopY,
+          scale: sc,
+          dir: m.dir,
+          pose: sn.state === "scheduled" ? "nap" : m.behavior,
+          gaitFrame: m.gaitPhase,
+          clock: animClock,
+          phase: m.phase,
+          assets,
+          nightAlpha: wState.nightAlpha,
+          attentionCount: topic.attentionTotal || 0,
+          showClock: sn.state === "scheduled",
+          isSelected,
+          isHovered: effectsEnabled && isHovered,
+          selectRingColor: pal.selectRing,
+        });
+
+        // Working activity micro-bubble (animated 3-dot pulse floating softly beside working sheep)
+        if (sn.state === "working") {
+          const bx = m.x + ((m.dir === "SE" || m.dir === "NE") ? 30 : -30) * sc;
+          const by = geom.topY + 6 * sc + (effectsEnabled ? Math.sin(animClock * 3.5 + m.phase) * 2 * sc : 0);
+          ctx.save();
+          ctx.fillStyle = pal.plaqueBg;
+          ctx.strokeStyle = pal.ok;
+          ctx.lineWidth = 1.3;
+          roundRect(ctx, bx - 14, by - 9, 28, 17, 8.5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = pal.ok;
+          for (let d = 0; d < 3; d++) {
+            const dotA = effectsEnabled ? (0.35 + 0.65 * Math.max(0, Math.sin(animClock * 5.2 - d * 1.1 + m.phase))) : 0.85;
+            ctx.globalAlpha = clamp(sheepAlpha * dotA, 0, 1);
+            ctx.beginPath();
+            ctx.arc(bx - 6 + d * 6, by - 0.5, 2.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.restore();
+        } else if (sn.state === "scheduled") {
+          // Gentle floating zZ for sleeping windmill sheep
+          const zOff = effectsEnabled ? Math.sin(animClock * 1.8 + m.phase) * 2.5 * sc : 0;
+          ctx.save();
+          ctx.fillStyle = pal.sched;
+          ctx.font = `700 ${Math.round(10.5 * clamp(sc, 0.85, 1.05))}px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.fillText("zZ", m.x - 24 * sc, geom.topY + 8 * sc + zOff);
+          ctx.restore();
+        }
+
+        // Cached Topic Name pill directly ABOVE the sheep's head (compact idle labels in dense flocks!)
+        const isDenseMeadow = (layout?.sheepNodes?.length || 0) >= 9;
+        const maxChars = (isDenseMeadow && sn.state === "idle" && !isHovered && !isSelected) ? 8.5 : 11.5;
+        const titleText = (topic.pinned ? "★ " : "") + CreaturesMod.truncateTopicLabel(topic.title, maxChars);
+        const suffix = sn.state === "scheduled" && topic.timerCountdown ? ` · ${topic.timerCountdown}` : "";
+        const fullLabel = titleText + suffix;
+        const timerMulti = sn.state === "scheduled" && (sn.timerCount || topic.timerCount || 0) >= 2 ? (sn.timerCount || topic.timerCount) : 0;
+        const agentMulti = sn.activeAgentCount >= 2 ? sn.activeAgentCount : 0;
+        const multiCount = timerMulti || agentMulti;
+        const multiTxt = multiCount ? `×${multiCount}` : "";
+
+        const fontSize = Math.round(12 * clamp(sc, 0.86, 1.04));
+        const stateDotColor = sn.state === "attention"
+          ? pal.amber
+          : sn.state === "working"
+            ? pal.ok
+            : sn.state === "scheduled"
+              ? pal.sched
+              : "#8ea498";
+        const strokeColor = (sn.state === "attention" || isSelected || isHovered)
+          ? (sn.state === "attention" ? pal.amber : pal.selectRing)
+          : pal.pillBorder;
+        const lineWidth = (sn.state === "attention" || isSelected || isHovered) ? 1.7 : 1.1;
+        const multiColor = timerMulti ? pal.sched : (sn.state === "attention" ? pal.amber : pal.ok);
+
+        const sprite = getPillSprite(fullLabel, multiTxt, fontSize, stateDotColor, strokeColor, lineWidth, multiColor, false, pal);
+        // Gentle perspective scaling on far pills (0.84x on far hill -> 1.0x in foreground) so labels harmonize with sheep depth!
+        const pillScale = clamp(0.84 + (sc - 0.50) * 0.30, 0.84, 1.0);
+        pillW = Math.round((sprite ? sprite.w : 108) * pillScale);
+        const pillH = Math.round((sprite ? sprite.h : 22) * pillScale);
+        pillX = m.x - pillW / 2;
+        pillY = geom.topY - pillH - 8 * sc;
+
+        const bubble = entityBubbles.get(sn.key);
+        showPill = !labelsHidden || isHovered || isSelected || Boolean(searchQuery && matched);
+        const unreadCnt = Number(topic.unreadCount || 0);
+        const pillPriority = (isHovered || isSelected || Boolean(searchQuery && matched))
+          ? 100
+          : (sn.state === "attention" || sn.state === "working" || unreadCnt > 0)
+            ? 85
+            : sn.state === "scheduled"
+              ? 50
+              : 20;
+        const pillAlpha = !matched
+          ? 0.24
+          : (isDenseMeadow && sn.state === "idle" && !isHovered && !isSelected && unreadCnt === 0)
+            ? 0.88
+            : 1;
+        if (!isBeingDragged && showPill) {
+          pendingPills.push({
+            kind: "topic",
+            id: sn.key,
+            x: pillX,
+            y: pillY,
+            origX: pillX,
+            origY: pillY,
+            w: pillW,
+            h: pillH,
+            pillScale,
+            priority: pillPriority,
+            centerX: m.x,
+            anchorX: m.x,
+            anchorY: geom.topY - 2 * sc,
+            stateDotColor,
+            alpha: pillAlpha,
+            unreadCount: unreadCnt,
+            sprite,
+            bubble: (bubble && animClock < bubble.until) ? bubble : null,
+          });
+        } else if (!isBeingDragged && !showPill) {
+          // Labels hidden: preserve compact unread red badge above the sheep's head so new updates are never missed!
+          if (unreadCnt > 0) {
+            const ux = m.x + 20 * sc;
+            const uy = geom.topY + 2 * sc;
+            ctx.save();
+            ctx.fillStyle = "#e5484d";
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.8;
+            if (unreadCnt === 1) {
+              ctx.beginPath();
+              ctx.arc(ux, uy, 5.4, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            } else {
+              const uLabel = unreadCnt > 9 ? "9+" : String(unreadCnt);
+              const uw = uLabel.length > 1 ? 20 : 16;
+              roundRect(ctx, ux - uw / 2, uy - 8, uw, 16, 8);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = "#ffffff";
+              ctx.font = `700 10px ${FONT_MONO}`;
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(uLabel, ux, uy + 0.5);
+            }
+            ctx.restore();
+          }
+          if (bubble && animClock < bubble.until) {
+            drawSpeechBubble(m.x, geom.topY - 8 * sc, bubble.text, bubble.accent, pal);
+          }
+        }
+      } finally {
+        ctx.restore();
+      }
+
+      hitItems.push({
+        kind: "topic",
+        id: sn.key,
+        data: topic,
+        x: showPill ? Math.min(m.x - geom.width * 0.55, pillX - 4) : (m.x - geom.width * 0.55),
+        y: showPill ? (pillY - 4) : (geom.topY - 8),
+        w: showPill ? Math.max(geom.width * 1.1, pillW + 8) : (geom.width * 1.1),
+        h: (m.y + 12) - (showPill ? (pillY - 4) : (geom.topY - 8)),
+      });
+    }
+
+    function drawCollieEntity(pal) {
+      const r = model?.router;
+      const isSleep = !r?.alive || r?.dreaming || r?.paused;
+      const pose = isSleep ? "sleep" : collie.moving ? "run" : "stand";
+      const sc = LayoutMod.depthScale(collie.y);
+      const wState = weather.getState();
+      const coatCfg = SpritesMod.getCoatConfig(coat);
+
+      const isSelected = selectedTarget && selectedTarget.kind === "collie";
+      const isHovered = hoveredTarget && hoveredTarget.kind === "collie";
+
+      const collieHopY = getHopOffset("collie");
+      const geom = CreaturesMod.drawRouterPet(ctx, {
+        x: collie.x,
+        y: collie.y + collieHopY,
+        scale: sc,
+        dir: collie.dir,
+        pose,
+        gaitFrame: collie.gaitPhase,
+        clock: animClock,
+        coatId: coatCfg.id,
+        assets,
+        nightAlpha: wState.nightAlpha,
+        isSelected,
+        isHovered: effectsEnabled && isHovered,
+        selectRingColor: pal.selectRing,
+      });
+
+      if (r?.dreaming || isSleep) {
+        ctx.save();
+        ctx.fillStyle = pal.sched;
+        ctx.font = `700 12px ${FONT_MONO}`;
+        ctx.fillText("Zzz", collie.x + 24 * sc, geom.topY + 6 - (effectsEnabled ? Math.sin(animClock * 2) * 3 : 0));
+        ctx.restore();
+      } else if (r?.fallbackActive) {
+        ctx.save();
+        ctx.fillStyle = pal.amber;
+        roundRect(ctx, collie.x + 18 * sc, geom.topY - 6, 38, 17, 6);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = `700 10px ${FONT_SANS}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("备用", collie.x + 18 * sc + 19, geom.topY + 3);
+        ctx.restore();
+      }
+
+      const ctxPct = clamp(Number(r?.contextPct || 0), 0, 100);
+      const customNick = CreaturesMod.truncateTopicLabel(model?.identity?.displayName || "Collie", 10);
+      const petName = coatCfg.id === "border-collie" ? customNick : `${customNick}·${coatCfg.label}`;
+      const labelTxt = `${petName} · ${ctxPct}%`;
+      const strokeColor = ctxPct >= (r?.rotateAt || 80) ? pal.warn : (isSelected || isHovered ? pal.selectRing : pal.pillBorder);
+      const sprite = getPillSprite(labelTxt, "", 12, coatCfg.collar, strokeColor, 1.3, pal.ok, true, pal);
+      const lw = sprite ? sprite.w : 96;
+      const lh = sprite ? sprite.h : 22;
+      const lx = collie.x - lw / 2;
+      const ly = geom.topY - lh - 6 * sc;
+      const cBubble = entityBubbles.get("collie");
+
+      pendingPills.push({
+        kind: "collie",
+        id: "collie",
+        x: lx,
+        y: ly,
+        origX: lx,
+        origY: ly,
+        w: lw,
+        h: lh,
+        priority: 85,
+        centerX: collie.x,
+        anchorX: collie.x,
+        anchorY: geom.topY,
+        alpha: 1,
+        sprite,
+        bubble: (cBubble && animClock < cBubble.until) ? cBubble : null,
+      });
+
+      hitItems.push({
+        kind: "collie",
+        id: "collie",
+        data: r,
+        x: Math.min(collie.x - geom.width * 0.52, lx - 4),
+        y: ly - 4,
+        w: Math.max(geom.width * 1.05, lw + 8),
+        h: (collie.y + 12) - (ly - 4),
+      });
+    }
+
+    function drawResolvedPillsPass(pal) {
+      if (!pendingPills.length) {
+        lastRenderedPillRects = [];
+        return;
+      }
+      CreaturesMod.resolveLabelRects(pendingPills, placedBubbles);
+      lastRenderedPillRects = pendingPills.filter((p) => !p.hidden).map((p) => ({ id: p.id, kind: p.kind, x: p.x, y: p.y, w: p.w, h: p.h }));
+
+      // Seed speech bubble collision layer with visible resolved pills so speech bubbles never cover topic titles
+      for (let i = 0; i < pendingPills.length; i++) {
+        const p = pendingPills[i];
+        if (!p.hidden) placedBubbles.push({ x: p.x - 2, y: p.y - 2, w: p.w + 4, h: p.h + 4 });
+      }
+
+      // Render lower-priority pills first so hovered/selected/high-priority pills always sit cleanly on top!
+      const drawOrder = pendingPills.slice().sort((a, b) => Number(a.priority ?? 50) - Number(b.priority ?? 50));
+      for (let i = 0; i < drawOrder.length; i++) {
+        const p = drawOrder[i];
+        const pillAlpha = clamp(Number.isFinite(p.alpha) ? p.alpha : 1, 0, 1);
+        ctx.save();
+        try {
+          ctx.globalAlpha = pillAlpha;
+          if (p.hidden) {
+            // Crowded lower-priority pill retreated cleanly: draw a tiny status dot right above the sheep (hover reveals full pill!)
+            if (p.kind === "topic" && Number.isFinite(p.anchorX) && Number.isFinite(p.anchorY)) {
+              ctx.save();
+              ctx.fillStyle = p.stateDotColor || "#8ea498";
+              ctx.strokeStyle = "#ffffff";
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.arc(p.anchorX, p.anchorY - 6, 4.2, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+              ctx.restore();
+            }
+            continue;
+          }
+          // Subtle anchor pointer / thin tether connecting pill cleanly to its exact host sheep!
+          if (p.kind === "topic" && Number.isFinite(p.anchorX) && Number.isFinite(p.anchorY)) {
+            const pillMidX = p.x + p.w * 0.5;
+            const pillBotY = p.y + p.h;
+            const stemX = clamp(p.anchorX, p.x + 12, p.x + p.w - 12);
+            ctx.save();
+            if ((p.offsetDist || 0) > 8) {
+              ctx.strokeStyle = pal.pillBorder;
+              ctx.lineWidth = 1.1;
+              ctx.globalAlpha = pillAlpha * 0.72;
+              ctx.beginPath();
+              ctx.moveTo(stemX, pillBotY - 0.5);
+              ctx.lineTo(p.anchorX, p.anchorY);
+              ctx.stroke();
+            } else {
+              ctx.fillStyle = pal.pillBg;
+              ctx.beginPath();
+              ctx.moveTo(pillMidX - 3.6, pillBotY - 0.5);
+              ctx.lineTo(pillMidX + 3.6, pillBotY - 0.5);
+              ctx.lineTo(pillMidX, pillBotY + 3.8);
+              ctx.closePath();
+              ctx.fill();
+            }
+            ctx.restore();
+          }
+          if (p.sprite) {
+            const pPad = p.sprite.pad * (p.pillScale || 1);
+            ctx.drawImage(
+              p.sprite.canvas,
+              p.x - pPad,
+              p.y - pPad,
+              p.w + pPad * 2,
+              p.h + pPad * 2
+            );
+          }
+          if (p.kind === "topic" && p.unreadCount > 0) {
+            const bx = p.x + p.w - 3;
+            const by = p.y + 1;
+            ctx.save();
+            ctx.fillStyle = "#e5484d";
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.8;
+            if (p.unreadCount === 1) {
+              ctx.beginPath();
+              ctx.arc(bx, by, 5.4, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            } else {
+              const label = p.unreadCount > 9 ? "9+" : String(p.unreadCount);
+              const bw = label.length > 1 ? 20 : 16;
+              const bh = 16;
+              roundRect(ctx, bx - bw / 2, by - bh / 2, bw, bh, 8);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = "#ffffff";
+              ctx.font = `700 10px ${FONT_MONO}`;
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(label, bx, by + 0.5);
+            }
+            ctx.restore();
+          }
+          if (p.bubble) {
+            drawSpeechBubble(p.centerX, p.y - 8, p.bubble.text, p.bubble.accent, pal);
+          }
+        } finally {
+          ctx.restore();
+        }
+      }
+    }
+
+    /* ---------------- Layer 2b / 5: Dynamic Sky (Stars, Moon, Clouds, Fog, Flash), Warm Lanterns & Particles ---------------- */
+    const NIGHT_LANTERNS = [
+      { x: 545, y: 368, r: 84, phase: 0.2 },   // Barn upper gable lantern
+      { x: 336, y: 542, r: 66, phase: 1.3 },   // Dog feeding station warm lamp
+      { x: 1858, y: 552, r: 74, phase: 2.1 },  // Wooden sheepfold lantern
+    ];
+
+    function drawDynamicSkyLayer(wState) {
+      const W = LayoutMod.WORLD_W;
+
+      // 1. Subtle twinkling stars + soft lunar halo aligned over backdrop-night's hand-painted crescent moon (zero duplicate moon!)
+      const sAlpha = Number(wState.starsAlpha || 0);
+      const mAlpha = Number(wState.moonAlpha || 0);
+      if (sAlpha > 0.03 || mAlpha > 0.03) {
+        ctx.save();
+        if (sAlpha > 0.03) {
+          ctx.fillStyle = "#f4f8ff";
+          for (let i = 0; i < NIGHT_STARS.length; i++) {
+            const st = NIGHT_STARS[i];
+            const tw = effectsEnabled ? (0.45 + 0.55 * Math.sin(animClock * 1.9 + st[3])) : 0.75;
+            ctx.globalAlpha = clamp(sAlpha * tw * 0.78, 0, 0.82);
+            ctx.beginPath();
+            ctx.arc(st[0], st[1], st[2], 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        if (mAlpha > 0.03 && moonGlowSprite) {
+          const mx = 1234;
+          const my = 108;
+          const breath = effectsEnabled ? (0.88 + 0.12 * Math.sin(animClock * 0.9)) : 0.92;
+          ctx.globalCompositeOperation = "screen";
+          ctx.globalAlpha = clamp(mAlpha * 0.36 * breath, 0, 0.42);
+          ctx.drawImage(moonGlowSprite, mx - 96, my - 96, 192, 192);
+          ctx.globalCompositeOperation = "source-over";
+        }
+        ctx.restore();
+      }
+
+      // 2. Soft watercolor-feathered drifting cloud wisps (zero hard ellipse borders!) modulated by cloudCover & real wind speed
+      const cover = Number(wState.cloudCover || 0);
+      if (effectsEnabled && cover > 0.22 && softMistSprite) {
+        const isDarkCloud = wState.condition === "rain" || wState.condition === "thunderstorm" || wState.condition === "overcast" || wState.nightAlpha > 0.5;
+        const isWarmCloud = !isDarkCloud && (wState.period === "dawn" || wState.period === "dusk");
+        const cloudSpr = isDarkCloud ? (darkCloudSprite || softMistSprite) : isWarmCloud ? (warmCloudSprite || softMistSprite) : softMistSprite;
+        const span = W + 560;
+        ctx.save();
+        for (let i = 0; i < SKY_CLOUDS.length; i++) {
+          const cl = SKY_CLOUDS[i];
+          if (cover < cl.minCover) continue;
+          const density = clamp((cover - cl.minCover + 0.24) / 0.56, 0.20, 1.0);
+          const cx = ((cl.x + cloudDriftClock * cl.speed) % span) - 280;
+          const cy = cl.y;
+          ctx.globalAlpha = clamp(cl.alpha * density * (isDarkCloud ? 0.85 : 0.65), 0, 0.64);
+          ctx.drawImage(cloudSpr, cx - cl.w * 0.72, cy - cl.h * 0.95, cl.w * 1.44, cl.h * 1.9);
+          ctx.drawImage(cloudSpr, cx - cl.w * 0.92, cy - cl.h * 0.55, cl.w * 0.95, cl.h * 1.35);
+          ctx.drawImage(cloudSpr, cx + cl.w * 0.05, cy - cl.h * 0.58, cl.w * 0.98, cl.h * 1.42);
+        }
+        ctx.restore();
+      }
+
+      // 3. Restrained thunderstorm occasional sky flash (gentle cool-white upper sky pulse)
+      if (effectsEnabled && lightningFlash > 0.02) {
+        const pulse = lightningFlash > 0.55 ? lightningFlash : lightningFlash * 0.55;
+        ctx.save();
+        ctx.fillStyle = `rgba(224, 238, 255, ${(clamp(pulse * 0.24, 0, 0.24)).toFixed(3)})`;
+        ctx.fillRect(0, 0, W, 420);
+        ctx.restore();
+      }
+    }
+
+    function drawFogLayer(wState) {
+      const fAlpha = Number(wState.fogAlpha || 0);
+      if (fAlpha < 0.02 || !softMistSprite) return;
+      const W = LayoutMod.WORLD_W;
+      const span = W + 920;
+      ctx.save();
+      for (let i = 0; i < FOG_BANDS.length; i++) {
+        const fb = FOG_BANDS[i];
+        const drift = effectsEnabled ? cloudDriftClock * fb.speed : 0;
+        const cx = ((fb.x + drift) % span) - 460;
+        ctx.globalAlpha = clamp(fAlpha * fb.alpha, 0, 0.42);
+        ctx.drawImage(softMistSprite, cx - fb.rx, fb.y - fb.ry, fb.rx * 2, fb.ry * 2);
+      }
+      ctx.restore();
+    }
+
+    function drawNightLanternGlows(wState) {
+      const lAlpha = Math.max(Number(wState.lanternAlpha || 0), wState.nightAlpha > 0.35 ? wState.nightAlpha : 0);
+      if (!effectsEnabled || lAlpha < 0.12 || !lanternGlowSprite) return;
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      for (let i = 0; i < NIGHT_LANTERNS.length; i++) {
+        const l = NIGHT_LANTERNS[i];
+        const breath = 0.78 + 0.22 * Math.sin(animClock * 1.9 + l.phase);
+        ctx.globalAlpha = clamp(lAlpha * 0.46 * breath, 0, 0.50);
+        const rad = l.r * (0.94 + 0.08 * breath);
+        ctx.drawImage(lanternGlowSprite, l.x - rad, l.y - rad, rad * 2, rad * 2);
+      }
+      ctx.restore();
+    }
+
+    function drawParticlesLayer() {
+      if (!effectsEnabled) return;
+      for (let i = 0; i < MAX_PARTICLES; i++) {
+        const p = particles[i];
+        if (!p.active) continue;
+        const t = p.life / p.maxLife;
+        const fade = t < 0.2 ? t / 0.2 : 1 - (t - 0.2) / 0.8;
+
+        if (p.kind === "firefly" && fireflyGlowSprite) {
+          const glow = 0.52 + 0.48 * Math.sin(animClock * 3.8 + p.phase);
+          const alpha = clamp(fade * glow, 0, 1);
+          const rad = p.r * 3.6;
+          const prevA = ctx.globalAlpha;
+          ctx.globalAlpha = alpha;
+          ctx.drawImage(fireflyGlowSprite, p.x - rad, p.y - rad, rad * 2, rad * 2);
+          ctx.globalAlpha = prevA;
+          continue;
+        }
+
+        ctx.save();
+        if (p.kind === "rain") {
+          ctx.globalAlpha = 0.58 * fade;
+          ctx.strokeStyle = p.color;
+          ctx.lineWidth = p.r || 1.5;
+          ctx.beginPath();
+          ctx.moveTo(p.x, p.y);
+          ctx.lineTo(p.x - p.vx * 0.032, p.y - p.vy * 0.032);
+          ctx.stroke();
+        } else if (p.kind === "snow") {
+          ctx.globalAlpha = 0.88 * fade;
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+          ctx.fill();
+          if (p.r >= 3.1) {
+            ctx.globalAlpha = 0.32 * fade;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.r * 1.7, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (p.kind === "ripple") {
+          ctx.globalAlpha = 0.52 * (1 - t);
+          ctx.strokeStyle = p.color;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.ellipse(p.x, p.y, p.r, p.r * 0.38, 0, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (p.kind === "butterfly" && CreaturesMod) {
+          CreaturesMod.drawButterflyGlyph(ctx, p.x, p.y, p.r, p.color, animClock * 11.5 + p.phase, 0.92 * fade);
+        } else if (p.kind === "ring") {
+          ctx.globalAlpha = 0.78 * (1 - t);
+          ctx.strokeStyle = p.color;
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (p.kind === "crumb") {
+          ctx.globalAlpha = 0.85 * (1 - t);
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.ellipse(p.x, p.y, p.r * 1.1, p.r * 0.65, p.phase, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.kind === "heart" && CreaturesMod) {
+          CreaturesMod.drawHeartGlyph(ctx, p.x, p.y, p.r * (0.85 + 0.25 * Math.sin(t * Math.PI)), p.color, 0.92 * fade);
+        } else if (p.kind === "star" && CreaturesMod) {
+          const twinkle = 0.72 + 0.28 * Math.sin(animClock * 9.0 + p.phase);
+          CreaturesMod.drawStarGlyph(ctx, p.x, p.y, p.r * (0.85 + 0.25 * twinkle), p.color, animClock * 2.4 + p.phase, fade * twinkle);
+        } else {
+          // Dandelion seeds / sunlit dust / mist
+          ctx.globalAlpha = 0.64 * fade;
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    /* ---------------- Main Composite Frame ---------------- */
+    function drawFrame() {
+      if (!layout) return;
+      const wState = weather.getState();
+      const pal = assets.getPalette(wState.nightAlpha > 0.5 ? "dark" : "light");
+
+      // Declarative frame reset: never allow a prior frame's globalAlpha or composite mode to leak!
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+      lastRenderedSheepStates.clear();
+
+      const canUseCache = camera.isSettled() && !wState.transitioning && ensureBackdropCache(wState);
+      if (canUseCache) {
+        // 1:1 device-pixel blit of pre-rendered Layer 1 (Backdrop) + Layer 2 (Weather) — zero per-frame resampling!
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(backdropCache, 0, 0);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      } else {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = wState.nightAlpha > 0.5 ? "#0d1620" : "#5c7d4d";
+        ctx.fillRect(0, 0, viewW, viewH);
+      }
+
+      ctx.save();
+      try {
+        camera.applyTransform(ctx);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "medium";
+
+        hitItems.length = 0;
+        placedBubbles.length = 0;
+        pendingPills.length = 0;
+        machineCampPlaques.length = 0;
+        renderEntities.length = 0;
+
+        if (!canUseCache) {
+          // During active pan/zoom: single drawImage from worldBackdropCache (0 gradients / 0 screen composite per frame!)
+          if (!wState.transitioning && ensureWorldBackdropCache(wState)) {
+            ctx.drawImage(worldBackdropCache, 0, 0, LayoutMod.WORLD_W, LayoutMod.WORLD_H);
+          } else {
+            drawBackdropLayer(ctx, wState);
+            drawWeatherLayer(ctx, wState);
+          }
+        }
+
+        // Layer 2b: Dynamic Sky (Stars, Crescent Moon, Wind-Driven Clouds, Subtle Thunderstorm Flash) & Far/Mid Fog
+        drawDynamicSkyLayer(wState);
+        drawFogLayer(wState);
+
+        // Layer 3: Aligned Landmarks (Barn/Silo, Trough, Windmill Blades, Sheepfold) + Warm Lantern Glows
+        drawNightLanternGlows(wState);
+        drawLandmarksLayer(pal, wState);
+
+        // Machine-distribution view: organic dashed camp turf boundaries drawn UNDER sheep (plaques drawn ON TOP in Layer 4b!)
+        if (viewMode === "machine" && layout.islands && layout.islands.length) {
+          for (let i = 0; i < layout.islands.length; i++) {
+            const isl = layout.islands[i];
+            const m = isl.machine;
+            const islHover = hoveredTarget && hoveredTarget.kind === "island" && hoveredTarget.id === m.id;
+            const rx = isl.rx || 170;
+            const ry = isl.ry || 74;
+
+            ctx.save();
+            ctx.strokeStyle = islHover ? pal.selectRing : (m.online ? "rgba(255, 250, 232, 0.42)" : "rgba(218, 92, 82, 0.45)");
+            ctx.fillStyle = m.online ? "rgba(255, 252, 238, 0.06)" : "rgba(218, 92, 82, 0.06)";
+            ctx.lineWidth = islHover ? 2.2 : 1.4;
+            ctx.setLineDash([7, 6]);
+            ctx.beginPath();
+            ctx.ellipse(isl.centerX, isl.centerY + 8, rx * 1.05, ry * 1.08, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+
+            machineCampPlaques.push({ isl, m, islHover, ry });
+          }
+        }
+
+        // Layer 4: Y-Depth Sorted Ground Entities (Mailbox, Topic Sheep, Collie — pooled structs, 0 closures per frame!)
+        ctx.globalAlpha = 1;
+        renderEntities.push({ kind: 0, y: layout.mailbox.footY, ref: layout.mailbox });
+        for (let i = 0; i < layout.sheepNodes.length; i++) {
+          const sn = layout.sheepNodes[i];
+          const m = sheepMotion.get(sn.key);
+          renderEntities.push({ kind: 1, y: m ? m.y : sn.y, ref: sn });
+        }
+        renderEntities.push({ kind: 2, y: collie.y, ref: null });
+
+        renderEntities.sort((a, b) => a.y - b.y);
+        for (let i = 0; i < renderEntities.length; i++) {
+          const e = renderEntities[i];
+          if (e.kind === 1) drawSheepEntity(e.ref, pal);
+          else if (e.kind === 0) drawMailboxEntity(e.ref, pal);
+          else drawCollieEntity(pal);
+        }
+
+        // Draw Machine camp plaques cleanly at 6-o'clock bottom outer rim BELOW every sheep's hooves
+        for (let i = 0; i < machineCampPlaques.length; i++) {
+          const cp = machineCampPlaques[i];
+          const { isl, m, islHover } = cp;
+          const campSheep = layout.sheepNodes
+            .filter((sn) => sn.groupKey === `m:${m.id}`)
+            .map((sn) => sheepMotion.get(sn.key) || sn);
+          const pos = LayoutMod.computeMachinePlaquePosition(isl, campSheep);
+          const workingTopics = (isl.topics || []).filter((tp) => tp.state === "working").length;
+          const subTxt = workingTopics > 0
+            ? `${(isl.topics || []).length} 话题 · ${workingTopics} 执行中`
+            : `${(isl.topics || []).length} 话题 · ${m.online ? "在线待命" : "离线"}`;
+          const mBox = drawWorldPlaque(
+            pos.x,
+            pos.y,
+            `${m.local ? m.name + " (本机)" : m.name}`,
+            subTxt,
+            m.online ? pal.ok : pal.danger,
+            pal,
+            { fontSize: 13, subSize: 11, highlight: islHover }
+          );
+          placedBubbles.push({ x: mBox.x - 4, y: mBox.y - 4, w: mBox.w + 8, h: mBox.h + 8 });
+          hitItems.push({
+            kind: "island",
+            id: m.id,
+            data: isl,
+            x: mBox.x - 4,
+            y: mBox.y - 4,
+            w: mBox.w + 8,
+            h: mBox.h + 8,
+          });
+        }
+
+        // Layer 4b: Anti-overlap Topic Name pills + Collie pill + Speech bubbles (0 pill clipping!)
+        drawResolvedPillsPass(pal);
+
+        // Layer 4c: Lifted Sheep during Drag-to-Barn interaction
+        if (sheepDrag && sheepDrag.active && CreaturesMod) {
+          const dsc = clamp(LayoutMod.depthScale(sheepDrag.currY) * 1.08, 0.78, 1.15);
+          const wStateNow = weather.getState();
+          // Offset drop shadow below lifted hooves
+          CreaturesMod.drawContactShadow(ctx, sheepDrag.currX, sheepDrag.currY + 12 * dsc, 34 * dsc, 10 * dsc, wStateNow.nightAlpha);
+          const liftGeom = CreaturesMod.drawTopicSheep(ctx, {
+            x: sheepDrag.currX,
+            y: sheepDrag.currY - 14 * dsc,
+            scale: dsc,
+            dir: sheepDrag.currX > sheepDrag.startWorldX ? "SE" : "SW",
+            pose: "walk",
+            gaitFrame: (animClock * 9.0) % 4,
+            clock: animClock,
+            phase: 0,
+            assets,
+            nightAlpha: wStateNow.nightAlpha,
+            attentionCount: 0,
+            showClock: false,
+            isSelected: true,
+            isHovered: false,
+            selectRingColor: sheepDrag.overBarn ? pal.amber : pal.selectRing,
+          });
+          const hintTxt = sheepDrag.overBarn ? "松手收进羊圈" : CreaturesMod.truncateTopicLabel(sheepDrag.title, 10);
+          drawSpeechBubble(
+            sheepDrag.currX,
+            liftGeom.topY - 8,
+            hintTxt,
+            sheepDrag.overBarn ? pal.amber : pal.ok,
+            pal
+          );
+        }
+
+        // Layer 5: Fixed Object-Pool Particles
+        drawParticlesLayer();
+      } finally {
+        ctx.restore();
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+      }
+
+      // Layer 6 helper: Auto-Minimap when zoomed in (pre-baked bg + 8fps throttled redraw!)
+      drawMinimap(wState, pal);
+    }
+
+    function ensureMinimapBgCache(isNight, mw, mh) {
+      if (!minimapBgCache || !minimapBgCtx) return false;
+      const key = `${isNight ? "n" : "d"}|${dpr}|${backdropImgRev}`;
+      if (minimapBgKey === key) return true;
+      const pw = Math.round(mw * dpr);
+      const ph = Math.round(mh * dpr);
+      if (minimapBgCache.width !== pw || minimapBgCache.height !== ph) {
+        minimapBgCache.width = pw;
+        minimapBgCache.height = ph;
+      }
+      minimapBgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const bgImg = assets.getImage(isNight ? "backdrop-night" : "backdrop-day");
+      if (bgImg) {
+        minimapBgCtx.drawImage(bgImg, 0, 0, mw, mh);
+      } else {
+        minimapBgCtx.fillStyle = isNight ? "#1b2c3a" : "#486b42";
+        minimapBgCtx.fillRect(0, 0, mw, mh);
+      }
+      minimapBgKey = key;
+      return true;
+    }
+
+    function drawMinimap(wState, pal) {
+      if (!minimapWrap || !miniCtx || !layout) return;
+      const worldRect = camera.getViewportWorldRect();
+      const zoomedIn = worldRect.w < layout.width * 0.92 || worldRect.h < layout.height * 0.92;
+      if (minimapWrap.classList.contains("visible") !== zoomedIn) {
+        minimapWrap.classList.toggle("visible", zoomedIn);
+      }
+      if (!zoomedIn) return;
+
+      const isNight = wState.nightAlpha > 0.5;
+      const camSig = `${isNight ? 1 : 0}|${Math.round(worldRect.x)}|${Math.round(worldRect.y)}|${Math.round(worldRect.w)}|${layout.sheepNodes.length}`;
+      const now = performance.now();
+      // Throttle minimap redraws to ~8fps (125ms) unless camera viewport or night mode changed!
+      if (camSig === lastMinimapCamSig && (now - lastMinimapDrawAt) < 125) {
+        minimapSkipCount++;
+        return;
+      }
+      lastMinimapCamSig = camSig;
+      lastMinimapDrawAt = now;
+      minimapDrawCount++;
+
+      const mw = 168, mh = 96;
+      if (ensureMinimapBgCache(isNight, mw, mh)) {
+        miniCtx.setTransform(1, 0, 0, 1, 0, 0);
+        miniCtx.drawImage(minimapBgCache, 0, 0);
+        miniCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      } else {
+        miniCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        miniCtx.fillStyle = "#486b42";
+        miniCtx.fillRect(0, 0, mw, mh);
+      }
+
+      const sx = mw / layout.width;
+      const sy = mh / layout.height;
+
+      // Tiny topic sheep dots on minimap
+      for (let i = 0; i < layout.sheepNodes.length; i++) {
+        const sn = layout.sheepNodes[i];
+        const m = sheepMotion.get(sn.key) || sn;
+        miniCtx.fillStyle = sn.state === "attention" ? "#e85d4a" : sn.state === "working" ? "#4fc084" : sn.state === "scheduled" ? "#75a9cf" : "#ffffff";
+        miniCtx.beginPath();
+        miniCtx.arc(m.x * sx, m.y * sy, 2.5, 0, Math.PI * 2);
+        miniCtx.fill();
+      }
+
+      // Viewport rectangle
+      miniCtx.strokeStyle = pal.amber;
+      miniCtx.lineWidth = 1.6;
+      miniCtx.strokeRect(
+        clamp(worldRect.x * sx, 0, mw),
+        clamp(worldRect.y * sy, 0, mh),
+        clamp(worldRect.w * sx, 8, mw),
+        clamp(worldRect.h * sy, 8, mh)
+      );
+    }
+
+    function hitTest(wx, wy) {
+      for (let i = hitItems.length - 1; i >= 0; i--) {
+        const it = hitItems[i];
+        if (wx >= it.x && wx <= it.x + it.w && wy >= it.y && wy <= it.y + it.h) {
+          return it;
+        }
+      }
+      return null;
+    }
+
+    function tick(now) {
+      rafId = 0;
+      if (document.hidden) {
+        currentTier = "0fps (后台暂停)";
+        reportStats(camera.state.scale, currentTier);
+        return;
+      }
+
+      if (isInputPaused(now)) {
+        pauseForInput();
+        return;
+      }
+
+      const isHigh = now < highFpsUntil || !camera.isSettled() || weather.getState().transitioning;
+      const hasAnim = needsContinuousAnim();
+
+      if (!isHigh && !hasAnim) {
+        const tR0 = performance.now();
+        drawFrame();
+        recordFrameTiming(0, performance.now() - tR0);
+        currentTier = effectsEnabled ? "0fps (静息省电)" : "0fps (节能静息)";
+        reportStats(camera.state.scale, currentTier);
+        return;
+      }
+
+      const targetInterval = isHigh ? 16 : (effectsEnabled ? 45 : 83); // 60fps interactive vs 22fps full vs 12fps Eco Mode
+      if (now - lastFrameAt >= targetInterval - 2) {
+        const dt = Math.min(0.1, Math.max(0.008, (now - lastFrameAt) / 1000));
+        lastFrameAt = now;
+        animClock += dt;
+        const t0 = performance.now();
+        updateSimulation(dt);
+        const t1 = performance.now();
+        drawFrame();
+        const t2 = performance.now();
+        recordFrameTiming(t1 - t0, t2 - t1);
+        currentTier = isHigh ? "60fps" : (effectsEnabled ? "22fps" : "12fps (节能)");
+        reportStats(camera.state.scale, currentTier);
+      }
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function schedule() {
+      if (document.hidden || isInputPaused()) return;
+      if (!rafId) {
+        lastFrameAt = lastFrameAt ? lastFrameAt : performance.now() - 50;
+        rafId = requestAnimationFrame(tick);
+      }
+    }
+
+    function renderOnce() {
+      if (document.hidden) return;
+      weather.step(0.016, getWeatherContext());
+      drawFrame();
+      reportStats(camera.state.scale, isInputPaused() ? "0fps (输入静默)" : currentTier);
+      if (!isInputPaused() && (needsContinuousAnim() || !camera.isSettled() || performance.now() < highFpsUntil)) {
+        schedule();
+      }
+    }
+
+    function cancelDrag() {
+      const hadDrag = Boolean(sheepDrag || dragging);
+      sheepDrag = null;
+      dragging = false;
+      canvas.classList.remove("dragging");
+      if (hadDrag) {
+        renderOnce();
+      }
+      return hadDrag;
+    }
+
+    // Pointer Events (Sheep Drag-to-Barn >8px threshold vs Click vs Camera Pan)
+    canvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const w = camera.screenToWorld(sx, sy);
+      const hit = hitTest(w.x, w.y);
+      if (hit && hit.kind === "topic" && !(hit.data && hit.data.isFreePasture)) {
+        const m = sheepMotion.get(hit.id);
+        sheepDrag = {
+          key: hit.id,
+          title: (hit.data && hit.data.title) || hit.id,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          startWorldX: m ? m.x : w.x,
+          startWorldY: m ? m.y : w.y,
+          currX: w.x,
+          currY: w.y,
+          active: false,
+          overBarn: false,
+        };
+        dragging = false;
+        bumpHighFps(1200);
+        return;
+      }
+      sheepDrag = null;
+      dragging = true;
+      dragStart = { x: e.clientX, y: e.clientY, tx: camera.state.tx, ty: camera.state.ty, moved: false };
+      canvas.classList.add("dragging");
+      bumpHighFps(1200);
+    });
+
+    global.addEventListener("mousemove", (e) => {
+      if (!dragging && !sheepDrag && e.target !== canvas) return;
+      // Guard against lost mouseup (e.g. pointer released outside browser window/iframe): cancel immediately!
+      if (shouldCancelDragOnMouseMove(Boolean(sheepDrag || dragging), e)) {
+        cancelDrag();
+        return;
+      }
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      if (sheepDrag) {
+        const distPx = Math.hypot(e.clientX - sheepDrag.startClientX, e.clientY - sheepDrag.startClientY);
+        if (!sheepDrag.active && distPx > SHEEP_DRAG_THRESHOLD_PX) {
+          sheepDrag.active = true;
+          canvas.classList.add("dragging");
+          if (onHover) onHover(null, 0, 0);
+        }
+        if (sheepDrag.active && layout) {
+          const w = camera.screenToWorld(sx, sy);
+          sheepDrag.currX = w.x;
+          sheepDrag.currY = w.y;
+          sheepDrag.overBarn = LayoutMod.isPointInBarnDropZone(w.x, w.y, layout.barn);
+          bumpHighFps(400);
+          renderOnce();
+        }
+        return;
+      }
+      if (dragging) {
+        const dx = e.clientX - dragStart.x;
+        const dy = e.clientY - dragStart.y;
+        if (Math.hypot(dx, dy) > 4) dragStart.moved = true;
+        camera.panImmediate(dragStart.tx + dx, dragStart.ty + dy);
+        renderOnce();
+        return;
+      }
+      if (sx < 0 || sy < 0 || sx > viewW || sy > viewH) return;
+      const w = camera.screenToWorld(sx, sy);
+      const hit = hitTest(w.x, w.y);
+      const prevKey = hoveredTarget ? hoveredTarget.kind + ":" + hoveredTarget.id : "";
+      const nextKey = hit ? hit.kind + ":" + hit.id : "";
+      hoveredTarget = hit;
+      canvas.classList.toggle("pointer", Boolean(hit));
+      if (prevKey !== nextKey) {
+        if (prevKey.startsWith("silo:") || prevKey.startsWith("trough:") || prevKey.startsWith("overlay-pin:")) {
+          scheduleOverlayGraceRedraw();
+        }
+        renderOnce();
+      }
+      if (onHover && (prevKey !== nextKey || hit)) {
+        onHover(hit, sx, sy);
+      }
+    });
+
+    global.addEventListener("mouseup", (e) => {
+      if (sheepDrag) {
+        const drag = sheepDrag;
+        sheepDrag = null;
+        canvas.classList.remove("dragging");
+        if (drag.active) {
+          if (drag.overBarn && typeof onDropTopicToBarn === "function") {
+            onDropTopicToBarn(drag.key, drag.title);
+          } else {
+            entityHops.set(drag.key, { elapsed: 0, duration: 0.32, height: 10 });
+          }
+          renderOnce();
+          return;
+        }
+        // Released within <=8px threshold: treat as normal click / double-click on the sheep!
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        const w = camera.screenToWorld(sx, sy);
+        const hit = hitTest(w.x, w.y);
+        if (hit && hit.kind === "overlay-pin") {
+          toggleOverlayPinned(hit.id);
+          return;
+        }
+        const now = performance.now();
+        const hitKey = hit ? hit.kind + ":" + hit.id : "grass";
+        let hitScreenRect = null;
+        if (hit) {
+          const tl = camera.worldToScreen(hit.x, hit.y);
+          const br = camera.worldToScreen(hit.x + hit.w, hit.y + hit.h);
+          hitScreenRect = {
+            left: Math.min(tl.x, br.x),
+            top: Math.min(tl.y, br.y),
+            right: Math.max(tl.x, br.x),
+            bottom: Math.max(tl.y, br.y),
+          };
+        }
+        const screenInfo = {
+          x: sx,
+          y: sy,
+          clientX: e.clientX,
+          clientY: e.clientY,
+          anchor: hitScreenRect
+            ? { x: (hitScreenRect.left + hitScreenRect.right) * 0.5, y: (hitScreenRect.top + hitScreenRect.bottom) * 0.5 }
+            : { x: sx, y: sy },
+          anchorBox: hitScreenRect,
+        };
+        if (hitKey === lastClickId && now - lastClickAt < 340) {
+          if (onDoubleClick) onDoubleClick(hit, w, screenInfo);
+          lastClickAt = 0;
+        } else {
+          lastClickAt = now;
+          lastClickId = hitKey;
+          if (onClick) onClick(hit, w, screenInfo);
+        }
+        return;
+      }
+      if (!dragging) return;
+      dragging = false;
+      canvas.classList.remove("dragging");
+      if (!dragStart.moved) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        const w = camera.screenToWorld(sx, sy);
+        const hit = hitTest(w.x, w.y);
+        if (hit && hit.kind === "overlay-pin") {
+          toggleOverlayPinned(hit.id);
+          return;
+        }
+        const now = performance.now();
+        const hitKey = hit ? hit.kind + ":" + hit.id : "grass";
+        let hitScreenRect = null;
+        if (hit) {
+          const tl = camera.worldToScreen(hit.x, hit.y);
+          const br = camera.worldToScreen(hit.x + hit.w, hit.y + hit.h);
+          hitScreenRect = {
+            left: Math.min(tl.x, br.x),
+            top: Math.min(tl.y, br.y),
+            right: Math.max(tl.x, br.x),
+            bottom: Math.max(tl.y, br.y),
+          };
+        }
+        const screenInfo = {
+          x: sx,
+          y: sy,
+          clientX: e.clientX,
+          clientY: e.clientY,
+          anchor: hitScreenRect
+            ? { x: (hitScreenRect.left + hitScreenRect.right) * 0.5, y: (hitScreenRect.top + hitScreenRect.bottom) * 0.5 }
+            : { x: sx, y: sy },
+          anchorBox: hitScreenRect,
+        };
+        if (hitKey === lastClickId && now - lastClickAt < 340) {
+          if (onDoubleClick) onDoubleClick(hit, w, screenInfo);
+          lastClickAt = 0;
+        } else {
+          lastClickAt = now;
+          lastClickId = hitKey;
+          if (onClick) onClick(hit, w, screenInfo);
+        }
+      }
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      hoveredTarget = null;
+      if (onHover) onHover(null, 0, 0);
+      renderOnce();
+    });
+
+    canvas.addEventListener("dragstart", (e) => {
+      e.preventDefault();
+      cancelDrag();
+    });
+    canvas.addEventListener("contextmenu", () => {
+      cancelDrag();
+    });
+    global.addEventListener("blur", () => {
+      cancelDrag();
+    });
+    global.addEventListener("pointercancel", () => {
+      cancelDrag();
+    });
+    global.addEventListener("touchcancel", () => {
+      cancelDrag();
+    });
+
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const factor = e.deltaY < 0 ? 1.13 : 0.88;
+      zoomBy(factor, e.clientX - rect.left, e.clientY - rect.top);
+    }, { passive: false });
+
+    if (minimapWrap) {
+      let miniDragging = false;
+      const resetMiniDrag = () => {
+        if (!miniDragging) return;
+        miniDragging = false;
+        minimapWrap.classList.remove("dragging");
+      };
+      const navigateMinimap = (e, immediate) => {
+        if (!layout) return;
+        const rect = minimapWrap.getBoundingClientRect();
+        const pt = CameraMod.minimapPointToWorld({
+          x: e.clientX - rect.left,
+          y: e.clientY - rect.top,
+          width: rect.width,
+          height: rect.height,
+          worldW: layout.width,
+          worldH: layout.height,
+        });
+        if (immediate) {
+          const s = camera.state.scale;
+          camera.panImmediate(viewW * 0.5 - pt.x * s, viewH * 0.5 - pt.y * s);
+          renderOnce();
+        } else {
+          camera.focusWorldPoint(pt.x, pt.y);
+          bumpHighFps(700);
+        }
+      };
+
+      minimapWrap.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || !layout) return;
+        e.stopPropagation();
+        miniDragging = true;
+        minimapWrap.classList.add("dragging");
+        navigateMinimap(e, false);
+      });
+
+      global.addEventListener("mousemove", (e) => {
+        if (!miniDragging) return;
+        if (shouldCancelDragOnMouseMove(miniDragging, e)) {
+          resetMiniDrag();
+          return;
+        }
+        navigateMinimap(e, true);
+      });
+
+      global.addEventListener("mouseup", resetMiniDrag);
+      global.addEventListener("blur", resetMiniDrag);
+      global.addEventListener("pointercancel", resetMiniDrag);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) resetMiniDrag();
+      });
+    }
+
+    // Zero-latency input guardrail: pause animation loop while any input/textarea is focused or within 450ms of typing
+    document.addEventListener("focusin", (e) => {
+      if (isTextInputElement(e.target)) {
+        pauseForInput();
+      }
+    }, true);
+
+    document.addEventListener("focusout", (e) => {
+      if (isTextInputElement(e.target)) {
+        scheduleInputResume();
+      }
+    }, true);
+
+    const onTypingActivity = (e) => {
+      if (isTextInputElement(e.target) || isTextInputElement(document.activeElement)) {
+        typingCooldownUntil = performance.now() + INPUT_COOLDOWN_MS;
+        pauseForInput();
+        scheduleInputResume();
+      }
+    };
+    document.addEventListener("keydown", onTypingActivity, true);
+    document.addEventListener("input", onTypingActivity, true);
+    document.addEventListener("compositionstart", onTypingActivity, true);
+    document.addEventListener("compositionupdate", onTypingActivity, true);
+    document.addEventListener("compositionend", onTypingActivity, true);
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        cancelDrag();
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        // Always paint 1 fresh declarative frame on tab return (renderOnce keeps RAF paused if an input is focused!)
+        renderOnce();
+      }
+    });
+
+    resize();
+    global.addEventListener("resize", resize);
+
+    function exportPostcardDataUrl(dateObj) {
+      if (typeof document === "undefined" || canvas.width <= 0 || canvas.height <= 0) return "";
+      drawFrame();
+      const off = document.createElement("canvas");
+      off.width = canvas.width;
+      off.height = canvas.height;
+      const octx = off.getContext("2d");
+      octx.drawImage(canvas, 0, 0);
+
+      // Subtle, tasteful bottom-right storybook stamp: "Collie Pasture · YYYY-MM-DD"
+      const dt = dateObj instanceof Date ? dateObj : new Date();
+      const stamp = `Collie Pasture · ${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+      const isNight = weather.getState().nightAlpha > 0.5;
+      const fontPx = Math.max(14, Math.round(13 * dpr));
+      octx.save();
+      octx.font = `600 ${fontPx}px ${FONT_SANS}`;
+      const tw = octx.measureText(stamp).width;
+      const padX = Math.round(12 * dpr);
+      const padY = Math.round(6 * dpr);
+      const bw = tw + padX * 2;
+      const bh = fontPx + padY * 2;
+      const margin = Math.round(18 * dpr);
+      const bx = off.width - bw - margin;
+      const by = off.height - bh - margin;
+      octx.fillStyle = isNight ? "rgba(18, 25, 34, 0.62)" : "rgba(252, 249, 242, 0.68)";
+      octx.strokeStyle = isNight ? "rgba(180, 198, 218, 0.24)" : "rgba(118, 94, 66, 0.24)";
+      octx.lineWidth = Math.max(1, dpr);
+      roundRect(octx, bx, by, bw, bh, Math.round(9 * dpr));
+      octx.fill();
+      octx.stroke();
+      octx.fillStyle = isNight ? "rgba(238, 242, 239, 0.88)" : "rgba(54, 41, 28, 0.84)";
+      octx.textAlign = "center";
+      octx.textBaseline = "middle";
+      octx.fillText(stamp, bx + bw / 2, by + bh / 2 + 0.5);
+      octx.restore();
+      return off.toDataURL("image/png");
+    }
+
+    return {
+      camera,
+      weather,
+      setAppearance,
+      setEffectsEnabled,
+      setLabelsHidden,
+      getPinnedOverlays: () => ({ ...pinnedOverlays }),
+      setOverlayPinned,
+      toggleOverlayPinned,
+      isEffectsEnabled: () => effectsEnabled,
+      setWeatherPreset,
+      cycleWeatherPreset,
+      setEnvironmentData,
+      setAutoEnvironment,
+      setWeatherPreview,
+      getWeatherState,
+      setData,
+      setFilter,
+      getFilterState: () => ({ filterState, searchQuery }),
+      hasActiveFilter: () => Boolean(filterState || searchQuery),
+      cancelDrag,
+      isDragging: () => Boolean((sheepDrag && sheepDrag.active) || dragging),
+      setSelected,
+      fitWorld,
+      focusWorldRect,
+      zoomBy,
+      triggerWhistle,
+      petEntity,
+      celebrateTopicCompletion,
+      focusCollieOnTopic,
+      highlightEntity,
+      flyToTopic,
+      exportPostcardDataUrl,
+      renderOnce,
+      getScale: () => camera.state.scale,
+      getRenderedPillRects: () => lastRenderedPillRects.map((r) => ({ ...r })),
+      getEntityScreenPoint: (kind, id) => {
+        if (kind === "collie") return camera.worldToScreen(collie.x, collie.y - 30);
+        if (kind === "topic" && id) {
+          const m = sheepMotion.get(id);
+          if (m) return camera.worldToScreen(m.x, m.y - 30);
+        }
+        if (kind === "mailbox" && layout?.mailbox) return camera.worldToScreen(layout.mailbox.footX, layout.mailbox.footY - 50);
+        return { x: viewW * 0.5, y: viewH * 0.45 };
+      },
+      getEntityScreenRect: (kind, id) => {
+        const it = hitItems.find((h) => h.kind === kind && (!id || h.id === id));
+        if (!it) return null;
+        const tl = camera.worldToScreen(it.x, it.y);
+        const br = camera.worldToScreen(it.x + it.w, it.y + it.h);
+        return {
+          left: Math.min(tl.x, br.x),
+          top: Math.min(tl.y, br.y),
+          right: Math.max(tl.x, br.x),
+          bottom: Math.max(tl.y, br.y),
+        };
+      },
+      getCreatureStates: () => ({
+        collie: { x: collie.x, y: collie.y, dir: collie.dir, moving: collie.moving, gaitPhase: collie.gaitPhase, mode: collieMode },
+        sheep: Array.from(sheepMotion.entries()).map(([k, v]) => {
+          const rs = lastRenderedSheepStates.get(k);
+          return {
+            key: k,
+            x: v.x,
+            y: v.y,
+            dir: v.dir,
+            behavior: v.behavior,
+            gaitPhase: v.gaitPhase,
+            opacity: rs ? rs.opacity : 1,
+            opacityCss: rs ? rs.opacityCss : "1",
+            matched: rs ? rs.matched : true,
+            isBeingDragged: rs ? rs.isBeingDragged : false,
+          };
+        }),
+      }),
+      getSheepOpacityStates: () => Array.from(lastRenderedSheepStates.values()).map((s) => ({ ...s })),
+      getContextAlpha: () => ctx.globalAlpha,
+      getPerfStats: () => ({
+        dpr,
+        maxDpr: MAX_DPR,
+        canvasW: canvas.width,
+        canvasH: canvas.height,
+        effectsEnabled,
+        backdropCacheBuilds,
+        backdropCacheHits,
+        backdropCacheInvalidations,
+        plaqueCacheHits,
+        plaqueCacheBuilds,
+        pillCacheHits,
+        pillCacheBuilds,
+        minimapDrawCount,
+        minimapSkipCount,
+        lastUpdateMs: Number(lastUpdateMs.toFixed(3)),
+        lastRenderMs: Number(lastRenderMs.toFixed(3)),
+        updateMs: summarizeTiming(timingUpdate),
+        renderMs: summarizeTiming(timingRender),
+        frameJsMs: summarizeTiming(timingTotal),
+        nightAlpha: Number(weather.getState().nightAlpha.toFixed(3)),
+        whistleRallyActive: Boolean(whistleRally && whistleRally.active),
+        activeBubbleCount: entityBubbles.size,
+        activeHeartCount: particles.filter((p) => p.active && p.kind === "heart").length,
+        activeStarCount: particles.filter((p) => p.active && p.kind === "star").length,
+        ecoParticleCount: CreaturesMod ? CreaturesMod.countEcoParticles(particles) : 0,
+        inputPaused: isInputPaused(),
+        rafActive: Boolean(rafId),
+        tier: currentTier,
+      }),
+    };
+  }
+
+  const api = Object.freeze({
+    VALID_FILTER_STATES,
+    normalizeFilterState,
+    normalizeSearchQuery,
+    matchesTopicFilter: matchesTopicFilterSpec,
+    reconcileSpotlightFilter,
+    computeSheepRenderAlpha,
+    shouldCancelDragOnMouseMove,
+    createRenderer,
+  });
+
+  global.ColliePastureRenderer = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+})(typeof window !== "undefined" ? window : globalThis);

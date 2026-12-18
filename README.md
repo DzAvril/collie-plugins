@@ -36,6 +36,7 @@ collie plugin validate --strict ./collie-plugins/templates/acp-agent
 - [Cua Driver (`cua-driver`)](plugins/cua-driver/README.md) — thin on-demand desktop GUI control provider wrapping `trycua/cua` (`cua-driver`) over MCP with safe permission modes, per-session `--emit-mcp-config` mounting, and headless-safe diagnostics (requires Collie v0.4.4+).
 - [Freefall (`freefall`)](plugins/freefall/README.md) — thin on-demand desktop screen and voice agent provider wrapping `walidboulanouar/freefall` (MIT) over MCP with isolated venv/uv Python brain management, enforced safety gate defaults, per-session `--emit-mcp-config` mounting, and dry-run/desktop-client diagnostics (requires Collie v0.4.4+).
 - [Flock Overview (`task-radar`)](plugins/task-radar/README.md) — zero-dependency, loopback-only transparent reverse proxy and collapsible left-sidebar situation radar with a Border Collie herding meadow canvas, real-time runtime pulse strip, and warm-paper topic notebooks (requires Collie v0.4.4+).
+- [Collie Pasture / 青青草原 (`collie-pasture`)](plugins/collie-pasture/README.md) — standalone Topic-first 2.5D interactive herding meadow where each sheep represents an active topic, featuring real-time location & dynamic weather atmosphere (with pinned city search), widenable Markdown & in-place decision popovers, configurable auto-pen Barn, and loopback-only read-only backend (requires Collie v0.4.14+).
 
 ## Layout
 
@@ -47,6 +48,7 @@ plugins/freehand/            # Microsoft FreeHand ACP bridge
 plugins/cua-driver/          # Cua Driver on-demand desktop GUI MCP provider
 plugins/freefall/            # Freefall on-demand desktop screen & voice MCP provider
 plugins/task-radar/          # Flock Overview loopback reverse proxy & situation radar sidebar
+plugins/collie-pasture/      # Collie Pasture 2.5D Topic-first interactive meadow & weather UI
 ```
 
 ## Contribute
