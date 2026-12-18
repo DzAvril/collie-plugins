@@ -149,22 +149,22 @@
     { id: "camp-remote-3", grazeX: 1030, grazeY: 560, rx: 140, ry: 52 },
   ]);
 
-  // Dedicated sunlit foreground-left Visitor Meadow for online peer dogs (clear of sheep, camps & mailbox).
+  // Dedicated sunlit foreground-left Visitor Meadow for online peer dogs (clear of sheep, trough, camps & mailbox).
   const PEER_VISITOR_SLOTS = Object.freeze([
-    { id: "peer-1", x: 318, y: 862, rx: 30, ry: 14 },
-    { id: "peer-2", x: 252, y: 904, rx: 26, ry: 12 },
-    { id: "peer-3", x: 386, y: 918, rx: 28, ry: 12 },
-    { id: "peer-4", x: 286, y: 948, rx: 26, ry: 10 },
-    { id: "peer-5", x: 422, y: 952, rx: 24, ry: 10 },
-    { id: "peer-6", x: 356, y: 826, rx: 24, ry: 10 },
+    { id: "peer-1", x: 246, y: 892, rx: 22, ry: 10 },
+    { id: "peer-2", x: 416, y: 928, rx: 22, ry: 10 },
+    { id: "peer-3", x: 468, y: 834, rx: 20, ry: 10 },
+    { id: "peer-4", x: 340, y: 822, rx: 18, ry: 8 },
+    { id: "peer-5", x: 525, y: 942, rx: 18, ry: 8 },
+    { id: "peer-6", x: 226, y: 820, rx: 18, ry: 8 },
   ]);
 
-  // Low-key quiet fence-side rest strip for offline/paused paired peers.
+  // Low-key quiet fence-side rest strip for offline/paused paired peers (well below water-trough & above online slots).
   const PEER_OFFLINE_SLOTS = Object.freeze([
-    { id: "peer-off-1", x: 236, y: 794, rx: 8, ry: 4 },
-    { id: "peer-off-2", x: 284, y: 808, rx: 8, ry: 4 },
-    { id: "peer-off-3", x: 232, y: 836, rx: 8, ry: 4 },
-    { id: "peer-off-4", x: 278, y: 844, rx: 8, ry: 4 },
+    { id: "peer-off-1", x: 268, y: 766, rx: 6, ry: 4 },
+    { id: "peer-off-2", x: 404, y: 762, rx: 6, ry: 4 },
+    { id: "peer-off-3", x: 534, y: 768, rx: 6, ry: 4 },
+    { id: "peer-off-4", x: 336, y: 826, rx: 6, ry: 4 },
   ]);
 
   const PEER_COAT_ORDER = Object.freeze([
@@ -237,7 +237,9 @@
       let py = base.y;
 
       // Push clear of mailbox, machine camps, sheep, and previously placed peer dogs
-      for (let iter = 0; iter < 12; iter++) {
+      const PEER_SEP_X = 126;
+      const PEER_SEP_Y = 68;
+      for (let iter = 0; iter < 18; iter++) {
         let moved = false;
         // Mailbox clearance (>= 135px)
         const mbx = mailbox.footX ?? 760;
@@ -265,33 +267,34 @@
             moved = true;
           }
         }
-        // Sheep clearance (>= 86px)
+        // Sheep clearance (>= 104px so unread greeting bubbles stay clear of nearby sheep)
         for (const sn of sheepNodes) {
           const dx = px - sn.x;
           const dy = py - sn.y;
           const dist = Math.hypot(dx, dy) || 1;
-          if (dist < 86) {
-            const push = (86 - dist) + 4;
+          if (dist < 104) {
+            const push = (104 - dist) + 4;
             px += (dx / dist) * push;
             py += (dy / dist) * push;
             moved = true;
           }
         }
-        // Pairwise peer separation (>= 68px horizontal / 40px vertical)
+        // Pairwise peer separation (>= 126px horizontal / 68px vertical to keep sprites, nameplates & bubbles clear)
         for (const other of nodes) {
           const dx = px - other.x;
           const dy = py - other.y;
-          const ell = Math.hypot(dx / 68, dy / 40);
+          const ell = Math.hypot(dx / PEER_SEP_X, dy / PEER_SEP_Y);
           if (ell < 1) {
-            const ang = (Math.abs(dx) + Math.abs(dy) > 1) ? Math.atan2(dy, dx) : ((h % 628) / 100);
-            px += Math.cos(ang) * 18;
-            py += Math.sin(ang) * 12;
+            const ang = (Math.abs(dx) + Math.abs(dy) > 1) ? Math.atan2(dy / PEER_SEP_Y, dx / PEER_SEP_X) : ((h % 628) / 100);
+            const deficit = (1 - ell) + 0.06;
+            px += Math.cos(ang) * PEER_SEP_X * deficit * 0.65;
+            py += Math.sin(ang) * PEER_SEP_Y * deficit * 0.65;
             moved = true;
           }
         }
         const safe = resolveCollision(
-          clamp(px, WALKABLE_BOUNDS.minX + 26, 470),
-          clamp(py, 782, WALKABLE_BOUNDS.maxY - 10),
+          clamp(px, WALKABLE_BOUNDS.minX + 26, 548),
+          clamp(py, 742, WALKABLE_BOUNDS.maxY - 10),
           24
         );
         px = safe.x;

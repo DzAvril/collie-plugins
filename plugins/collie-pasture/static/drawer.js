@@ -1641,13 +1641,16 @@
       });
     }
 
-    function renderRichText(container, text, files) {
+    function renderRichText(container, text, files, opts) {
+      const o = opts || {};
+      const allowLocalMedia = o.allowLocalMedia !== false;
       const mdMod = global.ColliePastureMarkdown;
       if (mdMod && typeof mdMod.renderMarkdownInto === "function") {
         mdMod.renderMarkdownInto(container, text, {
-          files,
-          fetchImageBlobUrl: (p) => actions.fetchImageBlobUrl(p),
-          onOpenImage: (url, name) => openLightbox(url, name),
+          files: allowLocalMedia ? files : undefined,
+          allowLocalMedia,
+          fetchImageBlobUrl: allowLocalMedia ? ((p) => actions.fetchImageBlobUrl(p)) : undefined,
+          onOpenImage: allowLocalMedia ? ((url, name) => openLightbox(url, name)) : undefined,
           onMediaLoaded: () => {
             if (currentView && (currentView.type === "topic" || currentView.type === "pen")) {
               reposition();
@@ -2007,6 +2010,9 @@
           if (incoming.length > 0 && store && typeof store.recordPeerLatestMessage === "function") {
             store.recordPeerLatestMessage(cleanId, incoming[0]);
           }
+          if (store && typeof store.markPeerRead === "function") {
+            store.markPeerRead(cleanId);
+          }
         }
         dm.total = Number(res?.total) || dm.messages.length;
         dm.hasMore = Boolean(res?.has_more);
@@ -2112,7 +2118,7 @@
           bubble.append(el("div", "peer-dm-subj", rawTitle));
         }
         const contentWrap = el("div", "peer-dm-text");
-        renderRichText(contentWrap, rawBody || rawTitle || "（空消息）");
+        renderRichText(contentWrap, rawBody || rawTitle || "（空消息）", undefined, { allowLocalMedia: false });
         bubble.append(contentWrap);
 
         const meta = el("div", "peer-dm-meta");
@@ -2183,6 +2189,8 @@
         const text = ta.value.trim();
         if (!text || dm.sending || isRevoked) return;
         if (!actions || typeof actions.sendPeerMessage !== "function") return;
+        const isStillThisPeer = () =>
+          Boolean(currentView && currentView.type === "peer" && currentView.id === peerId && peerDmState === dm);
         dm.sending = true;
         dm.sendErr = "";
         ta.disabled = true;
@@ -2191,7 +2199,6 @@
         try {
           const res = await actions.sendPeerMessage(ev, peerId, text, { kind: "fyi" });
           dm.draft = "";
-          ta.value = "";
           const sentMsg = (res && typeof res === "object" && res.msg_id)
             ? {
                 msg_id: res.msg_id,
@@ -2213,13 +2220,18 @@
               };
           dm.messages = [sentMsg, ...dm.messages];
           dm.total = Math.max(dm.total + 1, dm.messages.length);
+          dm.sending = false;
           if (store && typeof store.recordPeerLatestMessage === "function") {
             store.recordPeerLatestMessage(peerId, sentMsg);
+          }
+          if (store && typeof store.markPeerRead === "function") {
+            store.markPeerRead(peerId);
           }
           if (toast) {
             toast(sentMsg.status === "queued" ? "对方离线，私信已入队待上线送达" : `已向「${peerName}」发送私信`);
           }
-          dm.sending = false;
+          if (!isStillThisPeer()) return;
+          ta.value = "";
           ta.disabled = isRevoked;
           sendBtn.textContent = "发送";
           syncBtn();
@@ -2230,10 +2242,11 @@
         } catch (err) {
           dm.sending = false;
           dm.sendErr = (err && err.message) ? err.message : "发送私信失败，请稍后重试";
+          if (toast) toast(dm.sendErr, true);
+          if (!isStillThisPeer()) return;
           ta.disabled = isRevoked;
           sendBtn.textContent = "发送";
           syncBtn();
-          if (toast) toast(dm.sendErr, true);
           renderPeerBody(store.getModel(), peerId);
           scrollBodyToBottom({ settle: true });
         }
@@ -4303,10 +4316,24 @@
             return `${p.title || ""} ${p.preview || ""} ${p.latestSummary || ""}`.toLowerCase().includes(q);
           });
 
+          const hs = (rawQ && barnHistorySearch) ? barnHistorySearch.getState() : null;
+          let archiveItems = [];
+          if (rawQ && hs && storeMod && typeof storeMod.aggregateSearchHistoryTopics === "function") {
+            const matchedKeys = new Set(items.map((p) => p.key));
+            if (hs.query === rawQ && hs.status === "done") {
+              archiveItems = storeMod.aggregateSearchHistoryTopics(hs.rawData, activeModel, rawQ, { maxItems: 20, excludeKeys: matchedKeys });
+              if (archiveItems.length > 0 && activeTimeRange !== "all" && typeof storeMod.filterBarnTopicsByRange === "function") {
+                archiveItems = storeMod.filterBarnTopicsByRange(archiveItems, activeTimeRange, activeModel.now);
+              }
+            }
+          }
+
           if (summaryEl) {
             const recentCnt = activeModel.counts?.barnRecentTopics ?? curBarnTopics.filter((p) => !p.isArchive).length;
             const archiveCnt = activeModel.counts?.barnArchiveTopics ?? curBarnTopics.filter((p) => p.isArchive).length;
-            if (rawQ || activeTimeRange !== "all") {
+            if (rawQ && archiveItems.length > 0) {
+              summaryEl.textContent = `当前筛选命中 ${items.length + archiveItems.length} 个话题（已加载 ${items.length} / ${curBarnTopics.length} · 全库正文 ${archiveItems.length}）`;
+            } else if (rawQ || activeTimeRange !== "all") {
               summaryEl.textContent = `当前筛选命中 ${items.length} / ${curBarnTopics.length} 个话题`;
             } else if (archiveCnt > 0) {
               summaryEl.textContent = `共 ${curBarnTopics.length} 个历史话题（近期 ${recentCnt} · 历史归档 ${archiveCnt}）`;
@@ -4408,16 +4435,7 @@
             listWrap.appendChild(moreBar);
           }
 
-          if (rawQ && barnHistorySearch && storeMod && typeof storeMod.aggregateSearchHistoryTopics === "function") {
-            const hs = barnHistorySearch.getState();
-            const matchedKeys = new Set(items.map((p) => p.key));
-            let archiveItems = (hs.query === rawQ && hs.status === "done")
-              ? storeMod.aggregateSearchHistoryTopics(hs.rawData, activeModel, rawQ, { maxItems: 20, excludeKeys: matchedKeys })
-              : [];
-            if (archiveItems.length > 0 && activeTimeRange !== "all" && typeof storeMod.filterBarnTopicsByRange === "function") {
-              archiveItems = storeMod.filterBarnTopicsByRange(archiveItems, activeTimeRange, activeModel.now);
-            }
-
+          if (rawQ && hs && barnHistorySearch && storeMod && typeof storeMod.aggregateSearchHistoryTopics === "function") {
             if (archiveItems.length > 0) {
               listWrap.appendChild(el("div", "barn-archive-section-head", `全库正文历史归档 (${archiveItems.length})`));
               for (const tp of archiveItems) {
@@ -5118,28 +5136,50 @@
           updatePenIncremental(model, currentView.id);
           return;
         }
+        // Peer DM popover: header/revocation status updates safely without touching body or draft focus
+        if (currentView.type === "peer") {
+          const p = (model.peers || []).find((x) => x.id === currentView.id);
+          if (p) {
+            const isOnline = Boolean(p.online);
+            const statusText = isOnline ? "在线串门中" : (p.status === "paused" ? "已暂停接待" : "离线 · 栅栏边小憩");
+            const subParts = [statusText];
+            if (p.mode) subParts.push(peerModeLabel(p.mode));
+            if (p.note) subParts.push(p.note);
+            setHeader(
+              `狗友私信 · ${p.name}`,
+              subParts.join(" · "),
+              el("span", `badge ${isOnline ? "working" : "idle"}`, isOnline ? "在线" : "离线"),
+              "mail"
+            );
+          } else {
+            const peerName = (peerDmState && peerDmState.peer && peerDmState.peer.name) || currentView.id;
+            if (peerDmState) {
+              peerDmState.peer = { ...(peerDmState.peer || { id: currentView.id, name: peerName }), status: "revoked_by_peer", online: false };
+            }
+            setHeader(
+              `狗友私信 · ${peerName}`,
+              "连接已解除或已移除 · 无法继续发送私信",
+              el("span", "badge idle", "已解除"),
+              "mail"
+            );
+            const ta = footEl && typeof footEl.querySelector === "function" ? footEl.querySelector(".peer-dm-input") : null;
+            const sendBtn = footEl && typeof footEl.querySelector === "function" ? footEl.querySelector(".peer-dm-send") : null;
+            if (ta) {
+              ta.disabled = true;
+              ta.placeholder = "对方已解除连接，无法发送私信";
+            }
+            if (sendBtn) {
+              sendBtn.disabled = true;
+            }
+          }
+          return;
+        }
         // Never tear down live typing or active terminal SSE while user is interacting with inputs or streams
         const ae = document.activeElement;
         if (ae && root.contains(ae) && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) {
           return;
         }
-        if (["whistle", "agent", "windmill", "peer"].includes(currentView.type)) {
-          if (currentView.type === "peer") {
-            const p = (model.peers || []).find((x) => x.id === currentView.id);
-            if (p) {
-              const isOnline = Boolean(p.online);
-              const statusText = isOnline ? "在线串门中" : (p.status === "paused" ? "已暂停接待" : "离线 · 栅栏边小憩");
-              const subParts = [statusText];
-              if (p.mode) subParts.push(peerModeLabel(p.mode));
-              if (p.note) subParts.push(p.note);
-              setHeader(
-                `狗友私信 · ${p.name}`,
-                subParts.join(" · "),
-                el("span", `badge ${isOnline ? "working" : "idle"}`, isOnline ? "在线" : "离线"),
-                "mail"
-              );
-            }
-          }
+        if (["whistle", "agent", "windmill"].includes(currentView.type)) {
           return;
         }
         // Decision popover: auto-close cleanly when 0 pending cards remain, or refresh only when card set changed!

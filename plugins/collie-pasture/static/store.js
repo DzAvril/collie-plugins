@@ -441,10 +441,13 @@
       const latestMsg = (latestMap[id] && typeof latestMap[id] === "object") ? latestMap[id] : null;
       const latestMsgMs = latestMsg && latestMsg.created_at ? (Date.parse(latestMsg.created_at) || 0) : 0;
       const latestInbound = Boolean(latestMsg && String(latestMsg.direction || "") === "in");
-      const effectiveActivityMs = Math.max(lastActiveMs, latestInbound ? latestMsgMs : 0);
+      const latestOutbound = Boolean(latestMsg && String(latestMsg.direction || "") === "out");
+      const effectiveActivityMs = latestOutbound
+        ? 0
+        : Math.max(lastActiveMs, latestInbound ? latestMsgMs : 0);
       const hasUnread = Boolean(
         (latestInbound && latestMsgMs > readAtMs && (now - latestMsgMs) <= 24 * HOUR_MS)
-        || (effectiveActivityMs > readAtMs && readAtMs > 0 && (now - effectiveActivityMs) <= 6 * HOUR_MS)
+        || (!latestOutbound && effectiveActivityMs > readAtMs && readAtMs > 0 && (now - effectiveActivityMs) <= 6 * HOUR_MS)
         || (readAtMs === 0 && latestInbound && latestMsgMs > 0 && (now - latestMsgMs) <= 2 * HOUR_MS)
       );
       let greetingText = "";

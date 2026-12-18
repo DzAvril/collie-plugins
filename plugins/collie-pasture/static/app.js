@@ -1735,16 +1735,25 @@
       if (!q) { hideSearchDropdown(); return; }
       const model = store.getModel();
       const res = Store.searchTopics(model, q);
+      const recentBarn = (res.barn || []).filter((t) => !t.isArchive);
+      const titleArchive = (res.barn || []).filter((t) => Boolean(t.isArchive));
       const localMatchedKeys = new Set([
         ...(res.meadow || []).map((t) => t.key),
-        ...(res.barn || []).map((t) => t.key),
+        ...recentBarn.map((t) => t.key),
+        ...titleArchive.map((t) => t.key),
       ]);
       const remote = getArchiveSearchMatches(model, q, localMatchedKeys);
-      const archiveItems = remote.items;
+      const seenArchiveKeys = new Set();
+      const archiveItems = [];
+      for (const tp of [...titleArchive, ...(remote.items || [])]) {
+        if (!tp || !tp.key || seenArchiveKeys.has(tp.key)) continue;
+        seenArchiveKeys.add(tp.key);
+        archiveItems.push(tp);
+      }
       searchDropdown.replaceChildren();
       searchDropdown.classList.remove("hidden");
 
-      const totalCombined = res.total + archiveItems.length;
+      const totalCombined = res.meadow.length + recentBarn.length + archiveItems.length;
       if (!totalCombined && remote.status !== "loading") {
         const emp = document.createElement("div");
         emp.className = "search-drop-empty";
@@ -1773,8 +1782,8 @@
           tSpan.textContent = tp.title;
           tSpan.title = tp.title;
           const bSpan = document.createElement("span");
-          bSpan.className = "badge barn-topic-time " + (isMeadow ? (tp.state || "") : (tp.isArchive ? "archive" : ""));
-          bSpan.textContent = isMeadow ? (tp.stateLabel || "草地") : (tp.isArchive ? "历史归档" : "羊圈");
+          bSpan.className = "badge barn-topic-time " + (isMeadow ? (tp.state || "") : "");
+          bSpan.textContent = isMeadow ? (tp.stateLabel || "草地") : "羊圈";
           btn.append(tSpan, bSpan);
           btn.addEventListener("mousedown", (ev) => {
             ev.preventDefault(); // avoid blur hiding dropdown before click runs
@@ -1809,12 +1818,14 @@
           top.append(tSpan, bSpan);
 
           const ago = tp.latestAt ? Store.formatDuration(tp.latestAt) : "";
-          const metaParts = [`命中 ${tp.hitCount} 条`];
+          const metaParts = [];
+          if (tp.hitCount > 0) metaParts.push(`命中 ${tp.hitCount} 条`);
+          else if (tp.entryCount > 0) metaParts.push(`${tp.entryCount} 条对话`);
           if (ago) metaParts.push(`${ago}前`);
           if (tp.latestSummary) metaParts.push(tp.latestSummary);
           const mSpan = document.createElement("span");
           mSpan.className = "search-drop-item-meta";
-          mSpan.textContent = metaParts.join(" · ");
+          mSpan.textContent = metaParts.join(" · ") || "点击加载完整历史对话";
           mSpan.title = tp.latestSummary || tp.title;
 
           btn.append(top, mSpan);
@@ -1827,7 +1838,7 @@
       };
 
       appendGroup(`草地话题 (${res.meadow.length})`, res.meadow, true);
-      appendGroup(`羊圈 (${res.barn.length})`, res.barn, false);
+      appendGroup(`羊圈 (${recentBarn.length})`, recentBarn, false);
       appendArchiveGroup(archiveItems);
 
       if (remote.status === "loading") {

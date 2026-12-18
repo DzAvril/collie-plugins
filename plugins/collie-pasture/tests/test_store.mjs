@@ -4259,5 +4259,318 @@ test("R23: Full historical topics in 羊圈 default list — /api/super/topics m
   }
 });
 
+test("PR #8 review fixes: CSS vars & barn clipping, peer spacing, DM race/unread/no-local-probe, peer revocation & barn summary", async () => {
+  const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const Store = store;
+  const Layout = layout;
+  const Markdown = markdown;
+  const Drawer = drawer;
+
+  // 1. CSS hygiene: zero undefined CSS custom properties + dark-mode contrast + barn clipping guards
+  const css = fs.readFileSync(path.join(ROOT, "static/style.css"), "utf8");
+  const definedVars = new Set(Array.from(css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g), (m) => m[1]));
+  const undefinedVars = Array.from(css.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g), (m) => m[1]).filter(
+    (name) => !definedVars.has(name)
+  );
+  assert.deepEqual(undefinedVars, [], `style.css must have zero undefined CSS custom properties, found: ${undefinedVars.join(", ")}`);
+  assert.match(css, /\.barn-range-pill\.active\s*\{[^}]*color:\s*var\(--on-accent\)/, ".barn-range-pill.active must use var(--on-accent)");
+  assert.match(css, /\.btn\.barn-archive-row\s*\{[^}]*height:\s*auto[^}]*min-height:\s*44px[^}]*justify-content:\s*flex-start[^}]*align-items:\s*stretch/s);
+  assert.match(css, /\.barn-autopen-bar\s*\{[^}]*flex-shrink:\s*0/s, ".barn-autopen-bar must set flex-shrink: 0");
+  assert.match(css, /\.popover-body\s*>\s*\*\s*\{[^}]*flex-shrink:\s*0/s, ".popover-body direct children must not shrink");
+
+  // 2. Peer layout: 2 online + 1 offline peers stay well-separated and clear of trough & sheep
+  const peerNodes = Layout.computePeerNodes(
+    [
+      { id: "p_on_1", name: "小柴一号", online: true, status: "active" },
+      { id: "p_on_2", name: "二哈二号", online: true, status: "active" },
+      { id: "p_off_1", name: "布偶离线", online: false, status: "active" },
+    ],
+    {
+      sheepNodes: [{ x: 560, y: 878 }, { x: 455, y: 718 }],
+      islands: [],
+      hostCoat: "border-collie",
+    }
+  );
+  assert.equal(peerNodes.length, 3);
+  for (const pn of peerNodes) {
+    assert.ok(pn.y >= 742, `Peer ${pn.id} y=${pn.y} must stay clear below water-trough (y=657)`);
+  }
+  for (let i = 0; i < peerNodes.length; i++) {
+    for (let j = i + 1; j < peerNodes.length; j++) {
+      const dx = Math.abs(peerNodes[i].x - peerNodes[j].x);
+      const dy = Math.abs(peerNodes[i].y - peerNodes[j].y);
+      const ell = Math.hypot(dx / 120, dy / 64);
+      assert.ok(ell >= 0.95, `Peers ${peerNodes[i].id} and ${peerNodes[j].id} overlap too closely (dx=${dx.toFixed(1)}, dy=${dy.toFixed(1)})`);
+    }
+  }
+
+  // 3. Self-sent outbound DM never triggers false unread via last_active_at fallback
+  const nowMs = Date.parse("2026-12-18T10:00:00Z");
+  const modelOut = Store.computePastureModel({
+    superSnap: { workers: [], entries: [], pending: [] },
+    stateSnap: { agents: [] },
+    peersSnap: {
+      enabled: true,
+      peers: [
+        {
+          id: "alice",
+          name: "Alice 的小柴",
+          status: "active",
+          link_mode: "push",
+          last_ok_at: "2026-12-18T09:58:00Z",
+          last_active_at: "2026-12-18T09:59:30Z",
+        },
+      ],
+    },
+    peerLastRead: { alice: Date.parse("2026-12-18T09:55:00Z") },
+    peerLatestMessages: {
+      alice: {
+        msg_id: "m_out_1",
+        direction: "out",
+        kind: "fyi",
+        body: "我自己刚发的消息",
+        created_at: "2026-12-18T09:59:30Z",
+      },
+    },
+    nowMs,
+  });
+  assert.equal(modelOut.peers[0].hasUnread, false, "Outbound self-sent DM must NOT trigger hasUnread via last_active_at");
+
+  // 4. Markdown local media guard: allowLocalMedia: false blocks local image extraction & fetchImageBlobUrl
+  const fakeDom = () => {
+    const makeEl = (tag) => {
+      const node = {
+        tagName: String(tag).toUpperCase(),
+        className: "",
+        textContent: "",
+        innerHTML: "",
+        title: "",
+        value: "",
+        disabled: false,
+        placeholder: "",
+        style: {},
+        dataset: {},
+        attrs: {},
+        children: [],
+        parentNode: null,
+        listeners: {},
+        isConnected: true,
+        classList: {
+          _set: new Set(),
+          add(...c) { c.forEach((x) => this._set.add(x)); },
+          remove(...c) { c.forEach((x) => this._set.delete(x)); },
+          toggle(c, f) { if (f === undefined) { if (this._set.has(c)) this._set.delete(c); else this._set.add(c); } else if (f) this._set.add(c); else this._set.delete(c); },
+          contains(c) { return this._set.has(c); },
+        },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k] || null; },
+        appendChild(ch) { ch.parentNode = this; this.children.push(ch); return ch; },
+        append(...chs) { chs.forEach((c) => this.appendChild(typeof c === "string" ? { tagName: "#TEXT", textContent: c, children: [] } : c)); },
+        replaceChildren(...chs) { this.children = []; this.append(...chs); },
+        addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+        dispatchEvent(ev) {
+          for (const fn of (this.listeners[ev.type] || [])) fn(ev);
+        },
+        querySelectorAll(sel) {
+          const out = [];
+          const cls = sel.startsWith(".") ? sel.slice(1) : null;
+          const walk = (n) => {
+            for (const c of (n.children || [])) {
+              const classes = String(c.className || "").split(/\s+/).filter(Boolean);
+              if (cls ? classes.includes(cls) : c.tagName === sel.toUpperCase()) out.push(c);
+              walk(c);
+            }
+          };
+          walk(this);
+          return out;
+        },
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        contains(target) {
+          let cur = target;
+          while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+          return false;
+        },
+        focus() {},
+        blur() {},
+        getBoundingClientRect() { return { left: 0, top: 0, width: 420, height: 420, right: 420, bottom: 420 }; },
+      };
+      return node;
+    };
+    return makeEl;
+  };
+  const makeEl = fakeDom();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRAF = globalThis.requestAnimationFrame;
+  globalThis.document = {
+    body: makeEl("body"),
+    createElement: makeEl,
+    createElementNS: (_ns, t) => makeEl(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? ""), children: [] }),
+    createDocumentFragment: () => ({ _isFrag: true, children: [], append(...xs) { this.children.push(...xs); }, appendChild(x) { this.children.push(x); return x; } }),
+    getElementById: () => null,
+    activeElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = { innerWidth: 1440, innerHeight: 900, addEventListener() {} };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+
+  try {
+    let probeCalls = 0;
+    const mdBox = makeEl("div");
+    Markdown.renderMarkdownInto(mdBox, "看看这张图 /tmp/secret.png\n\n[附件: /Users/test/private.png]", {
+      allowLocalMedia: false,
+      fetchImageBlobUrl: async () => { probeCalls++; return "blob:evil"; },
+    });
+    assert.equal(probeCalls, 0, "allowLocalMedia:false must never call fetchImageBlobUrl");
+    assert.equal(mdBox.querySelectorAll(".md-gallery").length, 0, "allowLocalMedia:false must not render .md-gallery");
+
+    // 5. Drawer peer DM: no local image probe, cross-view send race safety, markPeerRead on send/load, & peer revocation in refreshIfOpen
+    const liveStore = Store.createLiveStore({ storage: null, now: () => nowMs });
+    liveStore.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+    liveStore.state.superSnap = { workers: [], entries: [], pending: [] };
+    liveStore.state.peersSnap = {
+      enabled: true,
+      hub_name: "本机边牧",
+      peers: [
+        { id: "alice", name: "Alice", status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:58:00Z" },
+        { id: "bob", name: "Bob", status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:58:00Z" },
+      ],
+    };
+    liveStore.recompute("seed-peers");
+
+    let resolveSend = null;
+    const fetchCalls = [];
+    const imageFetchCalls = [];
+    const root = makeEl("div");
+    root.parentElement = makeEl("div");
+    const titleEl = makeEl("div");
+    const subEl = makeEl("div");
+    const extraEl = makeEl("div");
+    const bodyEl = makeEl("div");
+    const footEl = makeEl("div");
+
+    const peerDrawer = Drawer.createDrawer({
+      root,
+      arrowEl: makeEl("div"),
+      titleEl,
+      subEl,
+      extraEl,
+      bodyEl,
+      footEl,
+      closeBtn: makeEl("button"),
+      storage: null,
+      store: liveStore,
+      actions: {
+        fetchImageBlobUrl: async (p) => { imageFetchCalls.push(p); return "blob:never"; },
+        fetchPeerMessages: async (pid) => {
+          fetchCalls.push(pid);
+          return {
+            peer: { id: pid, name: pid === "alice" ? "Alice" : "Bob", status: "active" },
+            messages: [
+              {
+                msg_id: `msg_${pid}_1`,
+                direction: "in",
+                kind: "fyi",
+                body: `来自 ${pid} 的探测 /etc/hosts.png`,
+                created_at: "2026-12-18T09:59:00Z",
+              },
+            ],
+            total: 1,
+            has_more: false,
+          };
+        },
+        sendPeerMessage: async () => new Promise((res) => { resolveSend = res; }),
+      },
+      toast: () => {},
+    });
+
+    peerDrawer.open("peer", "alice", { anchor: { x: 300, y: 400 } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(imageFetchCalls.length, 0, "Peer DM rendering must NEVER probe local /api/file images");
+    assert.equal(liveStore.getModel().peers.find((p) => p.id === "alice").hasUnread, false, "loadPeerMessages must mark open peer read");
+
+    // Start sending to Alice, then switch to Bob BEFORE Alice's send resolves
+    const taAlice = footEl.querySelector(".peer-dm-input");
+    const sendBtnAlice = footEl.querySelector(".peer-dm-send");
+    taAlice.value = "你好 Alice";
+    taAlice.dispatchEvent({ type: "input" });
+    sendBtnAlice.dispatchEvent({ type: "click", isTrusted: true });
+
+    const collectText = (n) => {
+      if (!n) return "";
+      let s = String(n.textContent || "");
+      for (const c of (n.children || [])) s += collectText(c);
+      return s;
+    };
+
+    // Switch to Bob while Alice's send is in-flight
+    peerDrawer.open("peer", "bob", { anchor: { x: 360, y: 400 } });
+    await new Promise((r) => setTimeout(r, 15));
+    const fetchCountBeforeResolve = fetchCalls.length;
+    assert.ok(collectText(titleEl).includes("Bob"), "Drawer must now show Bob");
+
+    // Resolve Alice's in-flight send
+    resolveSend({ msg_id: "sent_alice_1", status: "delivered", created_at: "2026-12-18T10:00:00Z" });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(collectText(titleEl).includes("Bob"), "Stale Alice send resolve must not overwrite Bob popover");
+    assert.equal(fetchCalls.length, fetchCountBeforeResolve, "Stale Alice send resolve must not trigger loadPeerMessages('alice')");
+    assert.equal(liveStore.getModel().peers.find((p) => p.id === "alice").hasUnread, false, "Completed outbound send to Alice must keep hasUnread=false");
+
+    // Revoke Bob while Bob's popover is open -> refreshIfOpen updates header and disables composer
+    liveStore.state.peersSnap = {
+      enabled: true,
+      hub_name: "本机边牧",
+      peers: [{ id: "alice", name: "Alice", status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:58:00Z" }],
+    };
+    liveStore.recompute("revoke-bob");
+    peerDrawer.refreshIfOpen();
+    assert.ok(collectText(subEl).includes("已解除"), "refreshIfOpen must show revoked subtitle when open peer disappears");
+    assert.equal(footEl.querySelector(".peer-dm-input").disabled, true, "refreshIfOpen must disable DM input when open peer disappears");
+    assert.equal(footEl.querySelector(".peer-dm-send").disabled, true, "refreshIfOpen must disable DM send button when open peer disappears");
+
+    // 6. Barn search summaryEl includes remote archive hit count
+    const barnRoot = makeEl("div");
+    barnRoot.parentElement = makeEl("div");
+    const barnDrawer = Drawer.createDrawer({
+      root: barnRoot,
+      arrowEl: makeEl("div"),
+      titleEl: makeEl("div"),
+      subEl: makeEl("div"),
+      extraEl: makeEl("div"),
+      bodyEl,
+      footEl: makeEl("div"),
+      closeBtn: makeEl("button"),
+      storage: null,
+      store: liveStore,
+      actions: {
+        searchSuperHistory: async (q) => ({
+          query: q,
+          total: 2,
+          results: [
+            { id: "r1", topic: "远程冷话题A", at: "2026-11-01T10:00:00Z", text: "命中关键字alpha" },
+            { id: "r2", topic: "远程冷话题B", at: "2026-11-02T10:00:00Z", text: "再次命中alpha" },
+          ],
+        }),
+      },
+      toast: () => {},
+    });
+    barnDrawer.open("barn", "", { tab: "topics", anchor: { x: 400, y: 200 } });
+    const filterInput = bodyEl.querySelector(".input");
+    filterInput.value = "alpha";
+    filterInput.dispatchEvent({ type: "input" });
+    await new Promise((r) => setTimeout(r, 320));
+    const summaryEl = bodyEl.querySelector(".barn-list-summary");
+    assert.ok(summaryEl && summaryEl.textContent.includes("命中 2") && summaryEl.textContent.includes("全库正文 2"),
+      `Barn summaryEl must include remote archive hits, got: ${summaryEl ? summaryEl.textContent : null}`);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRAF;
+  }
+});
+
+
 
 

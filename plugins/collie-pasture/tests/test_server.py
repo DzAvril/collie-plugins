@@ -339,6 +339,15 @@ class TestLifecycleAndStrictValidate(unittest.TestCase):
             f"Undeclared outbound hosts in permissions.network: {hosts_in_code - declared}",
         )
 
+    def test_service_version_matches_plugin_manifest(self) -> None:
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest.get("version"), "plugin.json must define a non-empty version")
+        self.assertEqual(
+            service.VERSION,
+            manifest["version"],
+            f"service.VERSION ({service.VERSION!r}) drifted from plugin.json ({manifest['version']!r})",
+        )
+
     def test_plugin_manifest_validate_strict(self) -> None:
         collie_bin = Path.home() / ".local/bin/collie"
         if not collie_bin.exists():
