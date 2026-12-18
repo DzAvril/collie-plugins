@@ -149,6 +149,179 @@
     { id: "camp-remote-3", grazeX: 1030, grazeY: 560, rx: 140, ry: 52 },
   ]);
 
+  // Dedicated sunlit foreground-left Visitor Meadow for online peer dogs (clear of sheep, camps & mailbox).
+  const PEER_VISITOR_SLOTS = Object.freeze([
+    { id: "peer-1", x: 318, y: 862, rx: 30, ry: 14 },
+    { id: "peer-2", x: 252, y: 904, rx: 26, ry: 12 },
+    { id: "peer-3", x: 386, y: 918, rx: 28, ry: 12 },
+    { id: "peer-4", x: 286, y: 948, rx: 26, ry: 10 },
+    { id: "peer-5", x: 422, y: 952, rx: 24, ry: 10 },
+    { id: "peer-6", x: 356, y: 826, rx: 24, ry: 10 },
+  ]);
+
+  // Low-key quiet fence-side rest strip for offline/paused paired peers.
+  const PEER_OFFLINE_SLOTS = Object.freeze([
+    { id: "peer-off-1", x: 236, y: 794, rx: 8, ry: 4 },
+    { id: "peer-off-2", x: 284, y: 808, rx: 8, ry: 4 },
+    { id: "peer-off-3", x: 232, y: 836, rx: 8, ry: 4 },
+    { id: "peer-off-4", x: 278, y: 844, rx: 8, ry: 4 },
+  ]);
+
+  const PEER_COAT_ORDER = Object.freeze([
+    "shiba",
+    "husky",
+    "ragdoll",
+    "russian-blue",
+    "black-cat",
+    "border-collie",
+  ]);
+
+  function pickPeerCoat(peerId, hostCoat) {
+    const h = hashStr(String(peerId || "peer"));
+    const host = String(hostCoat || "border-collie").trim();
+    const preferred = PEER_COAT_ORDER.filter((c) => c !== host);
+    const pool = preferred.length ? preferred : PEER_COAT_ORDER;
+    return pool[h % pool.length];
+  }
+
+  /**
+   * Place paired visitor peer dogs in the dedicated visitor meadow (online) or quiet fence strip (offline),
+   * strictly avoiding colliders, mailbox, topic sheep, machine camps, and pairwise overlap.
+   */
+  function computePeerNodes(peers, opts) {
+    const list = Array.isArray(peers) ? peers : [];
+    if (!list.length) return [];
+    const cfg = opts || {};
+    const sheepNodes = Array.isArray(cfg.sheepNodes) ? cfg.sheepNodes : [];
+    const islands = Array.isArray(cfg.islands) ? cfg.islands : [];
+    const mailbox = cfg.mailbox || LANDMARKS.mailbox;
+    const hostCoat = cfg.hostCoat || "border-collie";
+    const nodes = [];
+    let onlineIdx = 0;
+    let offlineIdx = 0;
+
+    for (const p of list) {
+      if (!p || !p.id) continue;
+      const isOnline = Boolean(p.online);
+      const h = hashStr(`peer:${p.id}:${p.hubId || ""}`);
+      let base;
+      if (isOnline) {
+        if (onlineIdx < PEER_VISITOR_SLOTS.length) {
+          base = PEER_VISITOR_SLOTS[onlineIdx];
+        } else {
+          const extra = onlineIdx - PEER_VISITOR_SLOTS.length;
+          base = {
+            x: 245 + (extra % 4) * 58,
+            y: 845 + Math.floor(extra / 4) * 44,
+            rx: 20,
+            ry: 10,
+          };
+        }
+        onlineIdx++;
+      } else {
+        if (offlineIdx < PEER_OFFLINE_SLOTS.length) {
+          base = PEER_OFFLINE_SLOTS[offlineIdx];
+        } else {
+          const extra = offlineIdx - PEER_OFFLINE_SLOTS.length;
+          base = {
+            x: 224 + (extra % 3) * 44,
+            y: 792 + Math.floor(extra / 3) * 34,
+            rx: 6,
+            ry: 4,
+          };
+        }
+        offlineIdx++;
+      }
+
+      let px = base.x;
+      let py = base.y;
+
+      // Push clear of mailbox, machine camps, sheep, and previously placed peer dogs
+      for (let iter = 0; iter < 12; iter++) {
+        let moved = false;
+        // Mailbox clearance (>= 135px)
+        const mbx = mailbox.footX ?? 760;
+        const mby = mailbox.footY ?? 636;
+        const mdx = px - mbx;
+        const mdy = py - mby;
+        const mdist = Math.hypot(mdx, mdy) || 1;
+        if (mdist < 135) {
+          px += (mdx / mdist) * (135 - mdist + 4);
+          py += (mdy / mdist) * (135 - mdist + 4);
+          moved = true;
+        }
+        // Machine camp ellipse clearance
+        for (const isl of islands) {
+          const rx = (isl.rx || 140) + 46;
+          const ry = (isl.ry || 64) + 34;
+          const dx = (px - isl.centerX) / rx;
+          const dy = (py - isl.centerY) / ry;
+          const d = Math.hypot(dx, dy);
+          if (d < 1) {
+            const nx = d > 0.001 ? dx / d : -1;
+            const ny = d > 0.001 ? dy / d : 0.4;
+            px = isl.centerX + nx * rx;
+            py = isl.centerY + ny * ry;
+            moved = true;
+          }
+        }
+        // Sheep clearance (>= 86px)
+        for (const sn of sheepNodes) {
+          const dx = px - sn.x;
+          const dy = py - sn.y;
+          const dist = Math.hypot(dx, dy) || 1;
+          if (dist < 86) {
+            const push = (86 - dist) + 4;
+            px += (dx / dist) * push;
+            py += (dy / dist) * push;
+            moved = true;
+          }
+        }
+        // Pairwise peer separation (>= 68px horizontal / 40px vertical)
+        for (const other of nodes) {
+          const dx = px - other.x;
+          const dy = py - other.y;
+          const ell = Math.hypot(dx / 68, dy / 40);
+          if (ell < 1) {
+            const ang = (Math.abs(dx) + Math.abs(dy) > 1) ? Math.atan2(dy, dx) : ((h % 628) / 100);
+            px += Math.cos(ang) * 18;
+            py += Math.sin(ang) * 12;
+            moved = true;
+          }
+        }
+        const safe = resolveCollision(
+          clamp(px, WALKABLE_BOUNDS.minX + 26, 470),
+          clamp(py, 782, WALKABLE_BOUNDS.maxY - 10),
+          24
+        );
+        px = safe.x;
+        py = safe.y;
+        if (!moved) break;
+      }
+
+      const facing = (h % 2 === 0) ? 1 : -1;
+      nodes.push({
+        kind: "peer",
+        id: p.id,
+        peer: p,
+        name: p.name,
+        online: isOnline,
+        coatId: pickPeerCoat(p.id, hostCoat),
+        x: px,
+        y: py,
+        homeX: px,
+        homeY: py,
+        roamRx: isOnline ? (base.rx || 26) : 0,
+        roamRy: isOnline ? (base.ry || 12) : 0,
+        scale: depthScale(py) * 0.88,
+        facing,
+        dir: facing >= 0 ? "SE" : "SW",
+        phase: (h % 628) / 100,
+      });
+    }
+    return nodes;
+  }
+
   function machineSlotForIndex(idx) {
     if (idx < MACHINE_CAMP_SLOTS.length) return MACHINE_CAMP_SLOTS[idx];
     return slotForIndex(idx);
@@ -786,6 +959,13 @@
       n.homeY = n.y;
     }
 
+    const peerNodes = computePeerNodes(model.peers, {
+      sheepNodes,
+      islands,
+      mailbox,
+      hostCoat: opts && opts.hostCoat ? opts.hostCoat : "border-collie",
+    });
+
     return {
       mode,
       width: WORLD_W,
@@ -801,6 +981,7 @@
       pens,
       islands,
       sheepNodes,
+      peerNodes,
       walkableBounds: WALKABLE_BOUNDS,
       colliders: COLLIDERS,
     };
@@ -847,6 +1028,17 @@
         isl.agents = (model.liveAgents || []).filter((a) => a.machine === isl.machine.id);
       }
     }
+
+    const nextPeers = Array.isArray(model.peers) ? model.peers : [];
+    const prevPeerNodes = Array.isArray(prevLayout.peerNodes) ? prevLayout.peerNodes : [];
+    if (prevPeerNodes.length !== nextPeers.length) return null;
+    const peerById = new Map(nextPeers.map((p) => [p.id, p]));
+    for (const pn of prevPeerNodes) {
+      const np = peerById.get(pn.id);
+      if (!np || Boolean(np.online) !== Boolean(pn.online)) return null;
+      pn.peer = np;
+      pn.name = np.name;
+    }
     return prevLayout;
   }
 
@@ -863,6 +1055,11 @@
     IDLE_GRAZE_SLOTS,
     ATTENTION_SLOTS,
     MEADOW_ROAM_SLOTS,
+    PEER_VISITOR_SLOTS,
+    PEER_OFFLINE_SLOTS,
+    PEER_COAT_ORDER,
+    pickPeerCoat,
+    computePeerNodes,
     depthScale,
     isWalkable,
     resolveCollision,

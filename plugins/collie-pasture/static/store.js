@@ -11,10 +11,12 @@
   const STORAGE_LAST_READ = "collie.pasture.lastReadAt";
   const STORAGE_LAST_READ_ENTRY = "collie.pasture.lastReadEntryId";
   const STORAGE_UNREAD_DONE = "collie.pasture.unreadFinishedTopics";
+  const STORAGE_PEER_LAST_READ = "collie.pasture.peerLastReadAt";
   const MAIN_READ_CURSOR_KEY = "collie.chatReadEntryId";
   const MINUTE_MS = 60 * 1000;
   const HOUR_MS = 60 * MINUTE_MS;
   const DAY_MS = 24 * HOUR_MS;
+  const PEER_ONLINE_WINDOW_MS = 15 * MINUTE_MS;
   const DEFAULT_RECENT_IDLE_WINDOW_MS = 6 * HOUR_MS;
   const DEFAULT_AUTO_PEN_IDLE_MS = DEFAULT_RECENT_IDLE_WINDOW_MS;
   const DEFAULT_MAX_INITIAL_RECENT_IDLE = 6;
@@ -385,14 +387,216 @@
   }
 
   /**
-   * Compute full normalized pasture domain model from native Collie Hub super + state + quota + timers + identity.
+   * Determine if a paired peer is online, matching Collie internal/collie/peer.go Summary() verbatim:
+   * - status === "active" and global peers inbox enabled !== false
+   * - pull_server / pull_client: pull_online === true
+   * - push / default: last_ok_at within 15 minutes
+   */
+  function isPeerOnline(peer, peersEnabled, nowMs) {
+    if (!peer || peersEnabled === false) return false;
+    if (String(peer.status || "").toLowerCase() !== "active") return false;
+    const linkMode = String(peer.link_mode || peer.linkMode || "").trim().toLowerCase();
+    if (linkMode === "pull_server" || linkMode === "pull_client") {
+      return Boolean(peer.pull_online ?? peer.pullOnline);
+    }
+    const okRaw = peer.last_ok_at || peer.lastOkAt || "";
+    const okMs = okRaw ? Date.parse(okRaw) : NaN;
+    if (!Number.isFinite(okMs) || okMs <= 0) return false;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    return (now - okMs) <= PEER_ONLINE_WINDOW_MS;
+  }
+
+  /**
+   * Normalize Collie native GET /api/super/peers payload into visitor peer dogs.
+   * Strictly excludes unapproved (pending_incoming/pending_outgoing) and revoked peers.
+   * Never pollutes local Collie or topic sheep counts.
+   */
+  function normalizePeers(peersSnap, opts) {
+    const cfg = opts || {};
+    const now = Number.isFinite(Number(cfg.nowMs)) ? Number(cfg.nowMs) : Date.now();
+    const superSummary = (cfg.superSummary && typeof cfg.superSummary === "object") ? cfg.superSummary : null;
+    const snap = (peersSnap && typeof peersSnap === "object") ? peersSnap : null;
+    const enabled = snap ? (snap.enabled !== false) : (superSummary ? superSummary.enabled !== false : true);
+    const hubName = String(snap?.hub_name || "").trim();
+    const summary = (snap && snap.summary && typeof snap.summary === "object")
+      ? snap.summary
+      : (superSummary || { total: 0, active: 0, online: 0, paused: 0, enabled });
+    const rawList = Array.isArray(snap?.peers) ? snap.peers : [];
+    const readMap = (cfg.peerLastRead && typeof cfg.peerLastRead === "object") ? cfg.peerLastRead : {};
+    const latestMap = (cfg.peerLatestMessages && typeof cfg.peerLatestMessages === "object") ? cfg.peerLatestMessages : {};
+    const peers = [];
+    for (const p of rawList) {
+      if (!p || !p.id) continue;
+      const st = String(p.status || "").toLowerCase();
+      // Only paired peers (active / paused) appear on pasture; pending/revoked stay out
+      if (st !== "active" && st !== "paused") continue;
+      const id = String(p.id).trim();
+      if (!id) continue;
+      const online = isPeerOnline(p, enabled, now);
+      const lastOkAt = p.last_ok_at || "";
+      const lastOkMs = lastOkAt ? (Date.parse(lastOkAt) || 0) : 0;
+      const lastActiveAt = p.last_active_at || "";
+      const lastActiveMs = lastActiveAt ? (Date.parse(lastActiveAt) || 0) : 0;
+      const readAtMs = Number(readMap[id] || 0);
+      const latestMsg = (latestMap[id] && typeof latestMap[id] === "object") ? latestMap[id] : null;
+      const latestMsgMs = latestMsg && latestMsg.created_at ? (Date.parse(latestMsg.created_at) || 0) : 0;
+      const latestInbound = Boolean(latestMsg && String(latestMsg.direction || "") === "in");
+      const effectiveActivityMs = Math.max(lastActiveMs, latestInbound ? latestMsgMs : 0);
+      const hasUnread = Boolean(
+        (latestInbound && latestMsgMs > readAtMs && (now - latestMsgMs) <= 24 * HOUR_MS)
+        || (effectiveActivityMs > readAtMs && readAtMs > 0 && (now - effectiveActivityMs) <= 6 * HOUR_MS)
+        || (readAtMs === 0 && latestInbound && latestMsgMs > 0 && (now - latestMsgMs) <= 2 * HOUR_MS)
+      );
+      let greetingText = "";
+      if (latestInbound && latestMsg) {
+        const preview = String(latestMsg.body || latestMsg.title || latestMsg.subject || "").replace(/\s+/g, " ").trim();
+        if (preview) {
+          greetingText = preview.length > 26 ? preview.slice(0, 25).trimEnd() + "…" : preview;
+        }
+      }
+      if (!greetingText && hasUnread) {
+        greetingText = "汪~ 发来新私信啦";
+      }
+      peers.push({
+        id,
+        hubId: String(p.hub_id || "").trim(),
+        name: String(p.name || id).trim() || id,
+        note: String(p.note || "").trim(),
+        avatar: String(p.avatar || "").trim(),
+        mode: String(p.mode || "advise").trim().toLowerCase(),
+        status: st,
+        linkMode: String(p.link_mode || "push").trim().toLowerCase(),
+        pullOnline: Boolean(p.pull_online),
+        outboxPending: Number(p.outbox_pending || 0),
+        todayCount: Number(p.today_count || 0),
+        lastOkAt,
+        lastOkMs,
+        lastActiveAt,
+        lastActiveMs,
+        online,
+        hasUnread,
+        latestMessage: latestMsg,
+        greetingText,
+      });
+    }
+    peers.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.hasUnread !== b.hasUnread) return a.hasUnread ? -1 : 1;
+      const diff = (b.lastActiveMs || b.lastOkMs || 0) - (a.lastActiveMs || a.lastOkMs || 0);
+      if (diff !== 0) return diff;
+      return a.name.localeCompare(b.name);
+    });
+    return { enabled, hubName, summary, peers };
+  }
+
+  const BARN_TIME_RANGES = Object.freeze([
+    { key: "all",   label: "全部",   windowMs: 0 },
+    { key: "24h",   label: "24小时", windowMs: 24 * HOUR_MS },
+    { key: "7d",    label: "7天",    windowMs: 7 * DAY_MS },
+    { key: "30d",   label: "30天",   windowMs: 30 * DAY_MS },
+    { key: "older", label: "更早",   windowMs: -30 * DAY_MS },
+  ]);
+
+  /**
+   * Normalize Collie Hub native GET /api/super/topics?limit=... payload into deduplicated
+   * historical topic records sorted by last_at descending.
+   * Ignores blank / reserved "__free__" topics.
+   */
+  function normalizeAllHistoryTopics(allTopicsSnap) {
+    const rawList = Array.isArray(allTopicsSnap)
+      ? allTopicsSnap
+      : (Array.isArray(allTopicsSnap?.topics) ? allTopicsSnap.topics : []);
+    if (!rawList.length) return [];
+    const byName = new Map();
+    for (const item of rawList) {
+      if (!item || typeof item !== "object") continue;
+      const name = String(item.topic || item.title || "").trim();
+      if (!name || name === "__free__") continue;
+      const lastAt = String(item.last_at || item.latest_at || "").trim();
+      const lastMs = lastAt ? (Date.parse(lastAt) || 0) : 0;
+      const entries = Math.max(0, Number(item.entries || 0) || 0);
+      const workers = Math.max(0, Number(item.workers || 0) || 0);
+      const timers = Math.max(0, Number(item.timers || 0) || 0);
+      const pinned = Boolean(item.pinned);
+      const prev = byName.get(name);
+      if (!prev || lastMs > prev.latestMsgMs || (lastMs === prev.latestMsgMs && entries > prev.entryCount)) {
+        byName.set(name, {
+          key: name,
+          title: name,
+          isArchive: true,
+          isColdHistory: true,
+          state: "archive",
+          stateLabel: "历史归档",
+          entryCount: entries,
+          workerCount: workers,
+          timerCount: timers,
+          pinned,
+          latestAt: lastAt,
+          latestMsgMs: lastMs,
+          latestSummary: "",
+          preview: "",
+          entries: [],
+          agents: [],
+          barnAgents: [],
+          attentionCards: [],
+          reviewCards: [],
+          hasUnread: false,
+          unreadCount: 0,
+          inManualPen: false,
+          inManualMeadow: false,
+          isFreePasture: false,
+          isTimerOnly: false,
+          timerCountdown: "",
+        });
+      }
+    }
+    const result = Array.from(byName.values());
+    result.sort((a, b) => {
+      if (b.latestMsgMs !== a.latestMsgMs) return b.latestMsgMs - a.latestMsgMs;
+      return a.title.localeCompare(b.title);
+    });
+    return result;
+  }
+
+  /**
+   * Filter barn topics by time-range key ("all" | "24h" | "7d" | "30d" | "older").
+   */
+  function filterBarnTopicsByRange(topics, rangeKey, nowMs) {
+    const arr = Array.isArray(topics) ? topics : [];
+    const key = String(rangeKey || "all").trim();
+    if (!key || key === "all") return arr;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const spec = BARN_TIME_RANGES.find((r) => r.key === key);
+    if (!spec || spec.windowMs === 0) return arr;
+    if (spec.windowMs < 0) {
+      const cutoff = now - Math.abs(spec.windowMs);
+      return arr.filter((tp) => {
+        if (!tp) return false;
+        const ts = Number(tp.latestMsgMs || 0) || (tp.latestAt ? (Date.parse(tp.latestAt) || 0) : 0);
+        return ts <= 0 || ts < cutoff;
+      });
+    }
+    const cutoff = now - spec.windowMs;
+    return arr.filter((tp) => {
+      if (!tp) return false;
+      const ts = Number(tp.latestMsgMs || 0) || (tp.latestAt ? (Date.parse(tp.latestAt) || 0) : 0);
+      return ts > 0 && ts >= cutoff;
+    });
+  }
+
+  /**
+   * Compute full normalized pasture domain model from native Collie Hub super + state + quota + timers + identity + peers + allTopicsSnap.
    */
   function computePastureModel({
     superSnap,
     stateSnap,
     quotaSnap,
     timersSnap,
+    allTopicsSnap,
     identitySnap,
+    peersSnap,
+    peerLastRead,
+    peerLatestMessages,
     resolvedCardIds,
     manualPenTopics,
     manualMeadowTopics,
@@ -936,6 +1140,46 @@
       }
     }
 
+    // Merge full historical topic index (from GET /api/super/topics) strictly into 羊圈 (barnTopics),
+    // deduplicating by canonical topic name so recent /api/super topics retain live state/unread/pinned metadata
+    // and cold historical topics NEVER pollute meadowTopics / allPens or main pasture sheep rendering.
+    const recentBarnTopics = barnTopics.slice();
+    const normalizedHistory = normalizeAllHistoryTopics(allTopicsSnap);
+    const historyByName = new Map();
+    for (const h of normalizedHistory) historyByName.set(h.key, h);
+
+    // Enrich recent barn topics with exact DB entryCount when available (without overwriting live fields)
+    for (const p of recentBarnTopics) {
+      const h = historyByName.get(p.key) || historyByName.get(p.title);
+      if (h) {
+        if (h.entryCount > 0) p.entryCount = h.entryCount;
+        if (h.workerCount > 0 && !p.workerCount) p.workerCount = h.workerCount;
+      }
+    }
+
+    const liveTopicKeys = new Set();
+    for (const pen of allPens) {
+      if (!pen || pen.isFreePasture || pen.isTimerOnly) continue;
+      if (pen.key) liveTopicKeys.add(pen.key);
+      if (pen.title) liveTopicKeys.add(pen.title);
+    }
+    const archiveTopics = [];
+    for (const h of normalizedHistory) {
+      if (liveTopicKeys.has(h.key) || liveTopicKeys.has(h.title)) continue;
+      archiveTopics.push(h);
+    }
+
+    if (archiveTopics.length > 0) {
+      for (const h of archiveTopics) barnTopics.push(h);
+      barnTopics.sort((a, b) => {
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        const tDiff = (b.latestMsgMs || 0) - (a.latestMsgMs || 0);
+        if (tDiff !== 0) return tDiff;
+        if (Boolean(a.isArchive) !== Boolean(b.isArchive)) return a.isArchive ? 1 : -1;
+        return a.title.localeCompare(b.title);
+      });
+    }
+
     const activePens = meadowTopics;
     const quietPens = barnTopics;
 
@@ -962,6 +1206,9 @@
       barn: barnTopics.length,
       barnAgents: Math.max(barnAgents.length, Number(superData.ended_workers_total || 0)),
       barnTopics: barnTopics.length,
+      barnRecentTopics: recentBarnTopics.length,
+      barnArchiveTopics: archiveTopics.length,
+      allTopicsTotal: meadowTopics.length + barnTopics.length,
       meadowTopics: meadowTopics.length,
       live: liveAgents.length,
     };
@@ -994,14 +1241,27 @@
       defaultName: String(identitySnap?.default_name || "").trim() || "Collie",
     };
 
+    const peerData = normalizePeers(peersSnap, {
+      superSummary: superData.peers_summary || null,
+      peerLastRead,
+      peerLatestMessages,
+      nowMs: now,
+    });
+
     return {
       now,
       identity,
       router,
+      peers: peerData.peers,
+      peersSummary: peerData.summary,
+      peersEnabled: peerData.enabled,
+      peersHubName: peerData.hubName,
       liveAgents,
       barnAgents,
       meadowTopics,
       barnTopics,
+      recentBarnTopics,
+      archiveTopics,
       autoPennedKeys,
       autoPenIdleMs: effectiveAutoPenMs,
       pens: activePens,
@@ -1076,6 +1336,9 @@
     const unreadFinishedTopics = loadJsonSet(STORAGE_UNREAD_DONE);
     const lastReadAt = loadJsonMap(STORAGE_LAST_READ);
     const lastReadEntryId = loadJsonMap(STORAGE_LAST_READ_ENTRY);
+    const peerLastRead = loadJsonMap(STORAGE_PEER_LAST_READ);
+    const peerLatestMessages = {};
+    const peerPreviewFetchedAt = new Map(); // peerId -> { activeAt, todayCount, at }
     const hydratedTopicEntries = new Map(); // topicKey -> Entry[] (persisted in-memory across SSE ticks)
     const hydratedTopicMeta = new Map();    // topicKey -> { fetchedAtMs, latestAt }
     const hydratedEntriesById = new Map();  // entryId -> Entry (full entries from topics/view & on-demand earlier/entry lookups)
@@ -1129,13 +1392,16 @@
       stateSnap: null,
       quotaSnap: null,
       timersSnap: null,
+      allTopicsSnap: null,
+      allTopicsLoading: false,
+      peersSnap: null,
       identitySnap: null,
       config: { default_view: "topic" },
       model: null,
       lastLayoutSig: "",
     };
 
-    const lastRaw = { superSnap: "", stateSnap: "", quotaSnap: "" };
+    const lastRaw = { superSnap: "", stateSnap: "", quotaSnap: "", allTopicsSnap: "" };
     const optimisticResolved = new Map(); // cardId -> expiresAtMs (15s TTL, pruned when server confirms gone)
     const STORAGE_RESOLVED_CHOICES = "collie.pasture.resolvedChoices";
     const resolvedChoices = new Map(); // cardId -> { state, text, at }
@@ -1169,10 +1435,15 @@
 
     let es = null;
     let autoPenTimer = null;
+    let peersTimer = null;
     let initialGraceTimer = null;
     let lastIdentityFetchAt = 0;
     let lastTimersFetchAt = 0;
     let timersFetchFailedAt = 0;
+    let lastPeersFetchAt = 0;
+    let peersFetchFailedAt = 0;
+    let lastAllTopicsFetchAt = 0;
+    let allTopicsFetchFailedAt = 0;
 
     function activeResolvedSet() {
       if (!optimisticResolved.size) return null;
@@ -1322,16 +1593,34 @@
       return added > 0;
     }
 
-    function setHydratedTopicEntries(topicKey, entries, latestAt) {
+    function setHydratedTopicEntries(topicKey, entries, latestAt, topicMeta) {
       const k = String(topicKey || "").trim();
       if (!k) return false;
       // Record ALL returned entries by ID BEFORE slicing so even older pending cards in long topics get full body!
       recordHydratedEntries(entries);
       const arr = Array.isArray(entries) ? entries.slice(-40) : [];
       hydratedTopicEntries.set(k, arr);
-      hydratedTopicMeta.set(k, { fetchedAtMs: Date.now(), latestAt: String(latestAt || "") });
+      const prevMeta = hydratedTopicMeta.get(k);
+      hydratedTopicMeta.set(k, {
+        fetchedAtMs: Date.now(),
+        latestAt: String(latestAt || (topicMeta && topicMeta.latest_at) || ""),
+        topicMeta: (topicMeta && typeof topicMeta === "object") ? topicMeta : (prevMeta ? prevMeta.topicMeta : null),
+      });
       recompute("topic-hydrated");
       return true;
+    }
+
+    function getHydratedTopicEntries(topicKey) {
+      const k = String(topicKey || "").trim();
+      if (!k) return [];
+      const arr = hydratedTopicEntries.get(k);
+      return Array.isArray(arr) ? arr : [];
+    }
+
+    function getHydratedTopicMeta(topicKey) {
+      const k = String(topicKey || "").trim();
+      if (!k) return null;
+      return hydratedTopicMeta.get(k) || null;
     }
 
     function needsTopicHydration(topicKey) {
@@ -1339,6 +1628,8 @@
       if (!k || k === "__free__") return false;
       const meta = hydratedTopicMeta.get(k);
       if (!meta) return true;
+      const cachedEntries = hydratedTopicEntries.get(k);
+      if ((!cachedEntries || cachedEntries.length === 0) && (Date.now() - meta.fetchedAtMs) > 10000) return true;
       const pen = state.model?.allPens?.find((p) => p.key === k);
       if (pen && pen.entries.length === 0 && (Date.now() - meta.fetchedAtMs) > 10000) return true;
       if (pen && pen.latestAt && pen.latestAt !== meta.latestAt && (Date.now() - meta.fetchedAtMs) > 5000) return true;
@@ -1356,11 +1647,35 @@
       };
     }
 
+    function markPeerRead(peerId, explicitReadMs) {
+      const k = String(peerId || "").trim();
+      if (!k) return;
+      const ts = Number.isFinite(Number(explicitReadMs)) ? Number(explicitReadMs) : nowFn();
+      if (ts > Number(peerLastRead[k] || 0)) {
+        peerLastRead[k] = ts;
+        saveJsonMap(STORAGE_PEER_LAST_READ, peerLastRead);
+        recompute("mark-peer-read");
+      }
+    }
+
+    function recordPeerLatestMessage(peerId, msg) {
+      const k = String(peerId || "").trim();
+      if (!k || !msg || typeof msg !== "object") return;
+      const prev = peerLatestMessages[k];
+      const nextTs = msg.created_at ? (Date.parse(msg.created_at) || 0) : 0;
+      const prevTs = prev && prev.created_at ? (Date.parse(prev.created_at) || 0) : 0;
+      if (!prev || nextTs >= prevTs) {
+        peerLatestMessages[k] = msg;
+        recompute("peer-latest-msg");
+      }
+    }
+
     function layoutSignature(m) {
       if (!m) return "";
       const pSig = m.pens.map(p => `${p.key}:${p.state}:${p.agents.length}:${p.attentionTotal}:${p.hasWaitingTimer ? 1 : 0}:${p.timerCount || 0}:${p.pinned ? 1 : 0}`).join("|");
       const mSig = m.machines.map(x => `${x.id}:${x.online ? 1 : 0}`).join("|");
-      return pSig + "#" + mSig;
+      const peerSig = list(m.peers).map(p => `${p.id}:${p.online ? 1 : 0}:${p.status}`).join("|");
+      return pSig + "#" + mSig + "#" + peerSig;
     }
 
     function recompute(reason) {
@@ -1375,7 +1690,11 @@
         stateSnap: state.stateSnap,
         quotaSnap: state.quotaSnap,
         timersSnap: state.timersSnap,
+        allTopicsSnap: state.allTopicsSnap,
         identitySnap: state.identitySnap,
+        peersSnap: state.peersSnap,
+        peerLastRead,
+        peerLatestMessages,
         resolvedCardIds: activeResolvedSet(),
         manualPenTopics,
         manualMeadowTopics,
@@ -1465,7 +1784,11 @@
           stateSnap: state.stateSnap,
           quotaSnap: state.quotaSnap,
           timersSnap: state.timersSnap,
+          allTopicsSnap: state.allTopicsSnap,
           identitySnap: state.identitySnap,
+          peersSnap: state.peersSnap,
+          peerLastRead,
+          peerLatestMessages,
           resolvedCardIds: activeResolvedSet(),
           manualPenTopics,
           manualMeadowTopics,
@@ -1552,6 +1875,83 @@
       }
     }
 
+    async function loadPeerLatestPreviews(rawPeers) {
+      const candidates = list(rawPeers).filter((p) => {
+        if (!p || !p.id) return false;
+        const st = String(p.status || "").toLowerCase();
+        if (st !== "active" && st !== "paused") return false;
+        return Number(p.today_count || 0) > 0 || Boolean(p.last_active_at);
+      }).slice(0, 6);
+      if (!candidates.length) return;
+      let changed = false;
+      for (const p of candidates) {
+        const pid = String(p.id).trim();
+        const prev = peerPreviewFetchedAt.get(pid);
+        const activeAt = String(p.last_active_at || "");
+        const todayCount = Number(p.today_count || 0);
+        if (prev && prev.activeAt === activeAt && prev.todayCount === todayCount) continue;
+        peerPreviewFetchedAt.set(pid, { activeAt, todayCount, at: Date.now() });
+        try {
+          const page = await fetchJson(`../../api/super/peers/${encodeURIComponent(pid)}/messages?limit=1`);
+          const latest = Array.isArray(page?.messages) && page.messages.length ? page.messages[0] : null;
+          if (latest && typeof latest === "object") {
+            peerLatestMessages[pid] = latest;
+            changed = true;
+          }
+        } catch (_) {
+          // Graceful ignore on single peer preview failure
+        }
+      }
+      if (changed) recompute("peer-previews");
+    }
+
+    async function loadAllTopics(force) {
+      const now = Date.now();
+      if (!force && allTopicsFetchFailedAt && (now - allTopicsFetchFailedAt) < 30000) return;
+      if (!force && lastAllTopicsFetchAt && (now - lastAllTopicsFetchAt) < 30000) return;
+      lastAllTopicsFetchAt = now;
+      state.allTopicsLoading = true;
+      try {
+        const data = await fetchJson("../../api/super/topics?limit=1000");
+        const norm = (data && typeof data === "object" && Array.isArray(data.topics))
+          ? { topics: data.topics }
+          : { topics: [] };
+        const fp = JSON.stringify(norm);
+        allTopicsFetchFailedAt = 0;
+        state.allTopicsLoading = false;
+        if (fp !== lastRaw.allTopicsSnap) {
+          lastRaw.allTopicsSnap = fp;
+          state.allTopicsSnap = norm;
+          recompute("all-topics");
+        }
+      } catch (err) {
+        state.allTopicsLoading = false;
+        allTopicsFetchFailedAt = Date.now();
+      }
+    }
+
+    async function loadPeers(force) {
+      const now = Date.now();
+      if (!force && peersFetchFailedAt && (now - peersFetchFailedAt) < 30000) return;
+      if (!force && lastPeersFetchAt && (now - lastPeersFetchAt) < 4000) return;
+      lastPeersFetchAt = now;
+      try {
+        const data = await fetchJson("../../api/super/peers");
+        state.peersSnap = (data && typeof data === "object") ? data : { enabled: true, peers: [] };
+        peersFetchFailedAt = 0;
+        recompute("peers");
+        if (Array.isArray(state.peersSnap.peers) && state.peersSnap.peers.length > 0) {
+          loadPeerLatestPreviews(state.peersSnap.peers);
+        }
+      } catch (err) {
+        peersFetchFailedAt = Date.now();
+        if (err && (err.status === 404 || err.status === 503)) {
+          state.peersSnap = { enabled: false, peers: [] };
+          recompute("peers-unavailable");
+        }
+      }
+    }
+
     function connect() {
       if (es) { try { es.close(); } catch (_) {} }
       if (initialGraceTimer) { clearTimeout(initialGraceTimer); initialGraceTimer = null; }
@@ -1569,6 +1969,8 @@
         recompute("sse-open");
         loadIdentity(false);
         loadTimers();
+        loadAllTopics(false);
+        loadPeers(false);
       });
 
       const handle = (key) => (ev) => {
@@ -1586,10 +1988,17 @@
           }
           lastRaw[key] = rawStr;
           const prevTimers = state.superSnap?.timers_count;
+          const prevPeersSum = state.superSnap?.peers_summary ? JSON.stringify(state.superSnap.peers_summary) : "";
           state[key] = JSON.parse(rawStr);
           recompute(key);
-          if (key === "superSnap" && (state.superSnap?.timers_count !== prevTimers || (!state.timersSnap && (state.superSnap?.timers_count || 0) > 0))) {
-            loadTimers();
+          if (key === "superSnap") {
+            if (state.superSnap?.timers_count !== prevTimers || (!state.timersSnap && (state.superSnap?.timers_count || 0) > 0)) {
+              loadTimers();
+            }
+            const nextPeersSum = state.superSnap?.peers_summary ? JSON.stringify(state.superSnap.peers_summary) : "";
+            if (nextPeersSum !== prevPeersSum) {
+              loadPeers(true);
+            }
           }
         } catch (_) { /* malformed frame */ }
       };
@@ -1634,6 +2043,11 @@
       recompute("init");
       connect();
       loadIdentity(true);
+      loadAllTopics(false);
+      loadPeers(true);
+      peersTimer = setInterval(() => {
+        if (!document.hidden) loadPeers(false);
+      }, 30000);
       autoPenTimer = setInterval(() => {
         if (!document.hidden && autoPenIdleMs > 0) recompute("auto-pen-tick");
       }, 30000);
@@ -1641,6 +2055,8 @@
         document.addEventListener("visibilitychange", () => {
           if (!document.hidden) {
             loadIdentity(false);
+            loadAllTopics(false);
+            loadPeers(false);
             recompute("visibility");
           }
         });
@@ -1664,6 +2080,7 @@
     function stop() {
       if (es) es.close();
       if (autoPenTimer) clearInterval(autoPenTimer);
+      if (peersTimer) clearInterval(peersTimer);
     }
 
     return {
@@ -1672,7 +2089,11 @@
       start,
       stop,
       loadTimers,
+      loadAllTopics,
       loadIdentity,
+      loadPeers,
+      markPeerRead,
+      recordPeerLatestMessage,
       markCardResolved,
       getResolvedChoice,
       getResolvedChoices,
@@ -1685,12 +2106,16 @@
       markTopicRead,
       setHydratedEntries,
       setHydratedTopicEntries,
+      getHydratedTopicEntries,
+      getHydratedTopicMeta,
       needsTopicHydration,
       getPersistenceState,
       recompute,
       getModel: () => state.model,
     };
   }
+
+  const HISTORY_SEARCH_DEBOUNCE_MS = 260;
 
   /**
    * Search meadow active topics and barn historical topics cleanly for HUD spotlight + dropdown.
@@ -1710,6 +2135,297 @@
     const meadow = (model.meadowTopics || []).filter(matches).slice(0, 6);
     const barn = (model.barnTopics || []).filter(matches).slice(0, 6);
     return { meadow, barn, total: meadow.length + barn.length };
+  }
+
+  /**
+   * Deduplicate & aggregate Collie Hub /api/super/search results by canonical `topic` field,
+   * keeping ONLY historical cold topics not already covered by the local pasture model.
+   * Never mutates or pollutes model.meadowTopics / model.barnTopics.
+   */
+  function aggregateSearchHistoryTopics(searchData, model, rawQuery, opts) {
+    const cfg = opts || {};
+    const results = Array.isArray(searchData?.results) ? searchData.results : [];
+    if (!results.length) return [];
+
+    const excludeLocal = cfg.excludeLocal !== false;
+    const maxItems = Math.max(1, Math.min(50, Number(cfg.maxItems) || 8));
+    const qLower = String(rawQuery || searchData?.query || "").trim().toLowerCase();
+
+    const localKeys = new Set();
+    if (cfg.excludeKeys) {
+      for (const k of toStringSet(cfg.excludeKeys)) localKeys.add(k);
+    }
+    if (excludeLocal && model && typeof model === "object") {
+      const addLocal = (arr, skipColdArchive) => {
+        if (!Array.isArray(arr)) return;
+        for (const tp of arr) {
+          if (!tp || tp.isFreePasture || tp.isTimerOnly) continue;
+          if (skipColdArchive && tp.isArchive) continue;
+          const k = String(tp.key || "").trim();
+          const t = String(tp.title || "").trim();
+          if (k) localKeys.add(k);
+          if (t) localKeys.add(t);
+        }
+      };
+      addLocal(model.allPens, false);
+      addLocal(model.meadowTopics, false);
+      // Exclude recent /api/super barn topics (they already have full preview/entries locally),
+      // while allowing cold archive topics from /api/super/topics to surface body-text hits via /api/super/search
+      // unless already matched & passed in cfg.excludeKeys!
+      addLocal(model.barnTopics, true);
+    }
+
+    const buckets = new Map();
+    for (const item of results) {
+      if (!item || typeof item !== "object") continue;
+      const kind = String(item.kind || "entry").toLowerCase();
+      // Only chat entries and topic summaries map cleanly to historical conversation topics
+      if (kind !== "entry" && kind !== "topic") continue;
+      const routeTopic = item.route && typeof item.route === "object" ? item.route.topic : "";
+      const topicName = String(
+        item.topic
+        || routeTopic
+        || (kind === "topic" ? (item.title || item.id) : "")
+        || ""
+      ).trim();
+      if (!topicName || topicName === "__free__") continue;
+      if (excludeLocal && localKeys.has(topicName)) continue;
+
+      let bucket = buckets.get(topicName);
+      if (!bucket) {
+        bucket = {
+          key: topicName,
+          title: topicName,
+          isArchive: true,
+          state: "archive",
+          stateLabel: "历史归档",
+          hitCount: 0,
+          latestAt: "",
+          latestMsgMs: 0,
+          latestSummary: "",
+          preview: "",
+          maxScore: -Infinity,
+          titleExact: Boolean(qLower && topicName.toLowerCase() === qLower),
+          titleMatch: Boolean(qLower && topicName.toLowerCase().includes(qLower)),
+          seenIds: new Set(),
+          hits: [],
+        };
+        buckets.set(topicName, bucket);
+      }
+
+      const rawId = String(item.id || "").trim();
+      const at = String(item.at || "").trim();
+      const atMs = Date.parse(at) || 0;
+      const snippet = String(item.snippet || item.text || "").replace(/\s+/g, " ").trim();
+      const score = Number.isFinite(Number(item.score)) ? Number(item.score) : 0;
+      if (score > bucket.maxScore) bucket.maxScore = score;
+
+      if (kind === "entry") {
+        const dedupKey = rawId || `${at}:${snippet.slice(0, 48)}`;
+        if (!bucket.seenIds.has(dedupKey)) {
+          bucket.seenIds.add(dedupKey);
+          bucket.hitCount += 1;
+          bucket.hits.push({
+            id: rawId || `search_${bucket.hitCount}`,
+            role: String(item.role || "collie").toLowerCase(),
+            at,
+            text: snippet,
+            topic: topicName,
+          });
+        }
+      } else if (bucket.hitCount === 0) {
+        bucket.hitCount = 1;
+      }
+
+      if (atMs > bucket.latestMsgMs || (!bucket.latestAt && at)) {
+        bucket.latestMsgMs = atMs;
+        bucket.latestAt = at;
+        if (snippet && (kind === "entry" || !bucket.latestSummary)) {
+          bucket.latestSummary = snippet;
+          bucket.preview = snippet;
+        }
+      } else if (!bucket.latestSummary && snippet && kind === "entry") {
+        bucket.latestSummary = snippet;
+        bucket.preview = snippet;
+      }
+    }
+
+    const items = Array.from(buckets.values()).map((b) => {
+      b.hits.sort((a, c) => (Date.parse(a.at || 0) || 0) - (Date.parse(c.at || 0) || 0));
+      if (!b.latestSummary && b.hits.length) {
+        const lastSnippet = b.hits[b.hits.length - 1].text || "";
+        b.latestSummary = lastSnippet;
+        b.preview = lastSnippet;
+      }
+      return {
+        key: b.key,
+        title: b.title,
+        isArchive: true,
+        state: "archive",
+        stateLabel: "历史归档",
+        hitCount: Math.max(1, b.hitCount),
+        latestAt: b.latestAt,
+        latestMsgMs: b.latestMsgMs,
+        latestSummary: b.latestSummary,
+        preview: b.preview,
+        maxScore: Number.isFinite(b.maxScore) ? b.maxScore : 0,
+        titleExact: b.titleExact,
+        titleMatch: b.titleMatch,
+        hits: b.hits.slice(-24),
+      };
+    });
+
+    items.sort((a, b) => {
+      if (a.titleExact !== b.titleExact) return a.titleExact ? -1 : 1;
+      if (a.titleMatch !== b.titleMatch) return a.titleMatch ? -1 : 1;
+      if (b.latestMsgMs !== a.latestMsgMs) return b.latestMsgMs - a.latestMsgMs;
+      if (b.hitCount !== a.hitCount) return b.hitCount - a.hitCount;
+      return b.maxScore - a.maxScore;
+    });
+
+    return items.slice(0, maxItems);
+  }
+
+  /**
+   * Race-free debounced controller for Collie Hub /api/super/search fallback queries.
+   * Combines debounce timer + AbortController cancellation + monotonic request sequence guard.
+   */
+  function createHistorySearchController(opts) {
+    const cfg = opts || {};
+    const searchFn = typeof cfg.searchFn === "function" ? cfg.searchFn : null;
+    const debounceMs = Math.max(0, Number.isFinite(Number(cfg.debounceMs)) ? Number(cfg.debounceMs) : HISTORY_SEARCH_DEBOUNCE_MS);
+    const onUpdate = typeof cfg.onUpdate === "function" ? cfg.onUpdate : () => {};
+    const setTimer = typeof cfg.setTimeout === "function" ? cfg.setTimeout : setTimeout;
+    const clearTimer = typeof cfg.clearTimeout === "function" ? cfg.clearTimeout : clearTimeout;
+    const AbortCtor = cfg.AbortController || (typeof AbortController !== "undefined" ? AbortController : null);
+
+    let timer = null;
+    let activeController = null;
+    let seq = 0;
+    let state = {
+      query: "",
+      status: "idle", // "idle" | "loading" | "done" | "error"
+      rawData: null,
+      error: "",
+      seq: 0,
+    };
+
+    function snapshot() {
+      return { ...state };
+    }
+
+    function abortInFlight() {
+      if (activeController) {
+        try { activeController.abort(); } catch (_) {}
+        activeController = null;
+      }
+    }
+
+    function clearPendingTimer() {
+      if (timer !== null) {
+        clearTimer(timer);
+        timer = null;
+      }
+    }
+
+    function emit() {
+      onUpdate(snapshot());
+    }
+
+    async function execute(cleanQuery, reqSeq) {
+      if (!searchFn) {
+        if (reqSeq !== seq) return null;
+        state = { query: cleanQuery, status: "done", rawData: { query: cleanQuery, results: [], total: 0 }, error: "", seq: reqSeq };
+        emit();
+        return state.rawData;
+      }
+      abortInFlight();
+      const ctrl = AbortCtor ? new AbortCtor() : null;
+      activeController = ctrl;
+      try {
+        const data = await searchFn(cleanQuery, ctrl ? ctrl.signal : undefined);
+        if (reqSeq !== seq || (ctrl && ctrl.signal && ctrl.signal.aborted)) {
+          return null;
+        }
+        if (activeController === ctrl) activeController = null;
+        state = {
+          query: cleanQuery,
+          status: "done",
+          rawData: data && typeof data === "object" ? data : { query: cleanQuery, results: [], total: 0 },
+          error: "",
+          seq: reqSeq,
+        };
+        emit();
+        return state.rawData;
+      } catch (err) {
+        if (activeController === ctrl) activeController = null;
+        if (reqSeq !== seq || (ctrl && ctrl.signal && ctrl.signal.aborted) || (err && err.name === "AbortError")) {
+          return null;
+        }
+        state = {
+          query: cleanQuery,
+          status: "error",
+          rawData: null,
+          error: (err && err.message) ? String(err.message) : "历史检索失败",
+          seq: reqSeq,
+        };
+        emit();
+        return null;
+      }
+    }
+
+    function cancel(cancelOpts) {
+      const silent = Boolean(cancelOpts && cancelOpts.silent);
+      clearPendingTimer();
+      abortInFlight();
+      const wasActive = state.status !== "idle" || state.query !== "";
+      seq += 1;
+      state = { query: "", status: "idle", rawData: null, error: "", seq };
+      if (!silent && wasActive) emit();
+    }
+
+    function schedule(rawQuery) {
+      const q = String(rawQuery || "").trim();
+      clearPendingTimer();
+      if (!q) {
+        cancel();
+        return;
+      }
+      if (q === state.query && (state.status === "loading" || state.status === "done")) {
+        return;
+      }
+      abortInFlight();
+      const reqSeq = ++seq;
+      state = { query: q, status: "loading", rawData: null, error: "", seq: reqSeq };
+      emit();
+      timer = setTimer(() => {
+        timer = null;
+        execute(q, reqSeq);
+      }, debounceMs);
+    }
+
+    async function runNow(rawQuery) {
+      const q = String(rawQuery || "").trim();
+      clearPendingTimer();
+      if (!q) {
+        cancel();
+        return null;
+      }
+      if (q === state.query && state.status === "done") {
+        return state.rawData;
+      }
+      const reqSeq = ++seq;
+      state = { query: q, status: "loading", rawData: null, error: "", seq: reqSeq };
+      emit();
+      return execute(q, reqSeq);
+    }
+
+    return {
+      schedule,
+      runNow,
+      cancel,
+      getState: snapshot,
+    };
   }
 
   /**
@@ -1755,16 +2471,22 @@
     STORAGE_LAST_READ,
     STORAGE_LAST_READ_ENTRY,
     STORAGE_UNREAD_DONE,
+    STORAGE_PEER_LAST_READ,
     MAIN_READ_CURSOR_KEY,
     MINUTE_MS,
     HOUR_MS,
     DAY_MS,
+    PEER_ONLINE_WINDOW_MS,
     DEFAULT_RECENT_IDLE_WINDOW_MS,
     DEFAULT_AUTO_PEN_IDLE_MS,
     DEFAULT_MAX_INITIAL_RECENT_IDLE,
+    HISTORY_SEARCH_DEBOUNCE_MS,
     AUTO_PEN_CUSTOM_VALUE,
     AUTO_PEN_UNITS,
     AUTO_PEN_OPTIONS,
+    BARN_TIME_RANGES,
+    normalizeAllHistoryTopics,
+    filterBarnTopicsByRange,
     normalizeAutoPenIdleMs,
     isPresetAutoPenMs,
     parseCustomAutoPenInput,
@@ -1785,9 +2507,13 @@
     classifyPending,
     extractPrimaryQuota,
     extractTokenSummary,
+    isPeerOnline,
+    normalizePeers,
     computePastureModel,
     detectNewAttentionAlerts,
     searchTopics,
+    aggregateSearchHistoryTopics,
+    createHistorySearchController,
     createLiveStore,
   };
 
