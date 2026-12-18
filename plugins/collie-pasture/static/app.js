@@ -44,6 +44,7 @@
     let activeFilter = null; // null | "working" | "scheduled" | "attention" | "idle"
     let expandedTopicKey = null;
     let searchFilterTimer = 0;
+    let historySearch = null;
     let attentionCycleIdx = 0;
     let currentLayout = null;
     const attentionTracker = { initialized: false, knownCardIds: new Set(), knownAgentNames: new Set() };
@@ -157,7 +158,8 @@
     function recomputeAndDraw(shouldFit) {
       const model = store.getModel();
       if (!model) return;
-      currentLayout = Layout.computeLayout(model, viewMode, { expandedTopicKey });
+      const hostCoat = Appearance ? Appearance.getState().coat : "border-collie";
+      currentLayout = Layout.computeLayout(model, viewMode, { expandedTopicKey, hostCoat });
       renderer.setData(model, currentLayout, viewMode);
       if (shouldFit) renderer.fitWorld(true);
     }
@@ -410,6 +412,17 @@
         title = `${m.name}`;
         meta = `${m.local ? "本机 Hub" : "远端节点"} · ${m.online ? "在线" : "离线"} · ${(hit.data.topics || []).length} 话题`;
         body = "点击查看该机器 Agent 或定向派活";
+      } else if (hit.kind === "peer") {
+        const p = hit.data || {};
+        title = `${p.name || hit.id} [${p.online ? "在线串门" : "离线小憩"}]`;
+        const metaParts = [p.online ? "已配对狗友 · 在线" : "已配对狗友 · 离线"];
+        if (Number(p.todayCount || 0) > 0) metaParts.push(`今日往来 ${p.todayCount} 条`);
+        meta = metaParts.join(" · ");
+        const bodyParts = [];
+        if (p.note) bodyParts.push(p.note);
+        if (p.greetingText) bodyParts.push(`最新来信：${p.greetingText}`);
+        bodyParts.push("点击打开狗友私信（手动发送，不自动回复）");
+        body = bodyParts.join("\n");
       }
 
       tooltip.replaceChildren();
@@ -475,6 +488,9 @@
           drawer.open("trough", "", popOpts);
         } else if (hit.kind === "silo") {
           drawer.open("silo", "", popOpts);
+        } else if (hit.kind === "peer") {
+          renderer.setSelected({ kind: "peer", id: hit.id });
+          drawer.open("peer", hit.id, popOpts);
         }
       },
       onDoubleClick: (hit, worldPt, screenInfo) => {
@@ -498,6 +514,11 @@
         } else if (hit.kind === "island") {
           const rect = hit.data.focusRect || hit.data;
           renderer.focusWorldRect(rect.x, rect.y, rect.w, rect.h);
+        } else if (hit.kind === "peer") {
+          const rx = renderer.petEntity("peer", hit.id);
+          if (typeof sound.playDogBark === "function") sound.playDogBark({ force: true });
+          else sound.playPet();
+          if (rx) showToast(`摸了摸串门狗友「${hit.data?.name || hit.id}」：${rx.bubble}`);
         }
       },
       onStats: ({ scale, tier }) => {
@@ -639,6 +660,7 @@
     function clearAllSpotlightFilters() {
       clearTimeout(searchFilterTimer);
       searchFilterTimer = 0;
+      if (historySearch) historySearch.cancel({ silent: true });
       activeFilter = null;
       syncFilterPills();
       const si = $("search-input");
@@ -775,9 +797,11 @@
       }
       if (!terrainDirty && currentLayout && currentLayout.mode === viewMode && typeof Layout.syncLayoutData === "function") {
         const synced = Layout.syncLayoutData(currentLayout, model);
-        currentLayout = synced || Layout.computeLayout(model, viewMode, { expandedTopicKey });
+        const hostCoat = Appearance ? Appearance.getState().coat : "border-collie";
+        currentLayout = synced || Layout.computeLayout(model, viewMode, { expandedTopicKey, hostCoat });
       } else {
-        currentLayout = Layout.computeLayout(model, viewMode, { expandedTopicKey });
+        const hostCoat = Appearance ? Appearance.getState().coat : "border-collie";
+        currentLayout = Layout.computeLayout(model, viewMode, { expandedTopicKey, hostCoat });
       }
       renderer.setData(model, currentLayout, viewMode);
       drawer.refreshIfOpen();
@@ -1628,6 +1652,20 @@
     const searchClear = $("search-clear");
     const searchDropdown = $("search-dropdown");
 
+    historySearch = (typeof Store.createHistorySearchController === "function" && typeof Actions.searchSuperHistory === "function")
+      ? Store.createHistorySearchController({
+          searchFn: (q, signal) => Actions.searchSuperHistory(q, { signal, limit: 50 }),
+          debounceMs: Store.HISTORY_SEARCH_DEBOUNCE_MS || 260,
+          onUpdate: () => {
+            if (!searchInput || !searchInput.value.trim()) return;
+            const dropdownVisible = searchDropdown && !searchDropdown.classList.contains("hidden");
+            if (document.activeElement === searchInput || dropdownVisible) {
+              renderSearchDropdown(searchInput.value);
+            }
+          },
+        })
+      : null;
+
     function hideSearchDropdown() {
       if (searchDropdown) {
         searchDropdown.classList.add("hidden");
@@ -1638,6 +1676,7 @@
     function clearSearchAll() {
       clearTimeout(searchFilterTimer);
       searchFilterTimer = 0;
+      if (historySearch) historySearch.cancel({ silent: true });
       searchInput.value = "";
       searchClear.classList.remove("visible");
       hideSearchDropdown();
@@ -1655,9 +1694,39 @@
           anchorClearance: 64,
         });
       } else {
-        drawer.open("topic", tp.key, { anchor: anchorFromElement(searchInput) });
+        drawer.open("topic", tp.key, {
+          anchor: anchorFromElement(searchInput),
+          ...(tp.isArchive ? { archiveTopic: tp } : {}),
+        });
       }
       searchInput.blur();
+    }
+
+    function openArchiveTopic(tp) {
+      if (!tp || !tp.key) return;
+      clearSearchAll();
+      drawer.open("topic", tp.key, {
+        anchor: anchorFromElement(searchInput),
+        archiveTopic: tp,
+      });
+      searchInput.blur();
+    }
+
+    function getArchiveSearchMatches(model, q, excludeKeys) {
+      if (!historySearch || typeof Store.aggregateSearchHistoryTopics !== "function") {
+        return { items: [], status: "idle" };
+      }
+      const hs = historySearch.getState();
+      if (hs.query !== q) {
+        return { items: [], status: "idle" };
+      }
+      if (hs.status === "done") {
+        return {
+          items: Store.aggregateSearchHistoryTopics(hs.rawData, model, q, { maxItems: 8, excludeKeys }),
+          status: "done",
+        };
+      }
+      return { items: [], status: hs.status };
     }
 
     function renderSearchDropdown(rawQuery) {
@@ -1666,13 +1735,31 @@
       if (!q) { hideSearchDropdown(); return; }
       const model = store.getModel();
       const res = Store.searchTopics(model, q);
+      const recentBarn = (res.barn || []).filter((t) => !t.isArchive);
+      const titleArchive = (res.barn || []).filter((t) => Boolean(t.isArchive));
+      const localMatchedKeys = new Set([
+        ...(res.meadow || []).map((t) => t.key),
+        ...recentBarn.map((t) => t.key),
+        ...titleArchive.map((t) => t.key),
+      ]);
+      const remote = getArchiveSearchMatches(model, q, localMatchedKeys);
+      const seenArchiveKeys = new Set();
+      const archiveItems = [];
+      for (const tp of [...titleArchive, ...(remote.items || [])]) {
+        if (!tp || !tp.key || seenArchiveKeys.has(tp.key)) continue;
+        seenArchiveKeys.add(tp.key);
+        archiveItems.push(tp);
+      }
       searchDropdown.replaceChildren();
       searchDropdown.classList.remove("hidden");
 
-      if (!res.total) {
+      const totalCombined = res.meadow.length + recentBarn.length + archiveItems.length;
+      if (!totalCombined && remote.status !== "loading") {
         const emp = document.createElement("div");
         emp.className = "search-drop-empty";
-        emp.textContent = `未找到包含「${q}」的话题`;
+        emp.textContent = remote.status === "error"
+          ? `本地未找到「${q}」，全库历史检索暂不可用`
+          : `未找到包含「${q}」的话题`;
         searchDropdown.appendChild(emp);
         return;
       }
@@ -1693,6 +1780,7 @@
           const tSpan = document.createElement("span");
           tSpan.className = "barn-topic-title";
           tSpan.textContent = tp.title;
+          tSpan.title = tp.title;
           const bSpan = document.createElement("span");
           bSpan.className = "badge barn-topic-time " + (isMeadow ? (tp.state || "") : "");
           bSpan.textContent = isMeadow ? (tp.stateLabel || "草地") : "羊圈";
@@ -1705,8 +1793,65 @@
         }
       };
 
+      const appendArchiveGroup = (items) => {
+        if (!items.length) return;
+        const g = document.createElement("div");
+        g.className = "search-drop-group";
+        g.textContent = `历史归档 (${items.length})`;
+        searchDropdown.appendChild(g);
+        for (const tp of items) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "search-drop-item is-archive" + (isFirst ? " first" : "");
+          btn.setAttribute("role", "option");
+          isFirst = false;
+
+          const top = document.createElement("span");
+          top.className = "search-drop-item-top";
+          const tSpan = document.createElement("span");
+          tSpan.className = "barn-topic-title";
+          tSpan.textContent = tp.title;
+          tSpan.title = tp.title;
+          const bSpan = document.createElement("span");
+          bSpan.className = "badge barn-topic-time archive";
+          bSpan.textContent = "历史归档";
+          top.append(tSpan, bSpan);
+
+          const ago = tp.latestAt ? Store.formatDuration(tp.latestAt) : "";
+          const metaParts = [];
+          if (tp.hitCount > 0) metaParts.push(`命中 ${tp.hitCount} 条`);
+          else if (tp.entryCount > 0) metaParts.push(`${tp.entryCount} 条对话`);
+          if (ago) metaParts.push(`${ago}前`);
+          if (tp.latestSummary) metaParts.push(tp.latestSummary);
+          const mSpan = document.createElement("span");
+          mSpan.className = "search-drop-item-meta";
+          mSpan.textContent = metaParts.join(" · ") || "点击加载完整历史对话";
+          mSpan.title = tp.latestSummary || tp.title;
+
+          btn.append(top, mSpan);
+          btn.addEventListener("mousedown", (ev) => {
+            ev.preventDefault();
+            openArchiveTopic(tp);
+          });
+          searchDropdown.appendChild(btn);
+        }
+      };
+
       appendGroup(`草地话题 (${res.meadow.length})`, res.meadow, true);
-      appendGroup(`羊圈 (${res.barn.length})`, res.barn, false);
+      appendGroup(`羊圈 (${recentBarn.length})`, recentBarn, false);
+      appendArchiveGroup(archiveItems);
+
+      if (remote.status === "loading") {
+        const st = document.createElement("div");
+        st.className = "search-drop-status";
+        st.textContent = "正在检索全库历史归档…";
+        searchDropdown.appendChild(st);
+      } else if (remote.status === "error" && totalCombined > 0) {
+        const st = document.createElement("div");
+        st.className = "search-drop-status";
+        st.textContent = "全库历史检索暂不可用";
+        searchDropdown.appendChild(st);
+      }
     }
 
     function syncSearchFilterNow() {
@@ -1714,13 +1859,17 @@
       searchFilterTimer = 0;
       const val = searchInput.value;
       searchClear.classList.toggle("visible", val.length > 0);
-      if (!val.trim()) hideSearchDropdown();
+      if (!val.trim()) {
+        if (historySearch) historySearch.cancel({ silent: true });
+        hideSearchDropdown();
+      }
       renderer.setFilter(activeFilter, val);
     }
 
     searchInput.addEventListener("input", () => {
       const val = searchInput.value;
       searchClear.classList.toggle("visible", val.length > 0);
+      if (historySearch) historySearch.schedule(val);
       renderSearchDropdown(val);
       clearTimeout(searchFilterTimer);
       searchFilterTimer = 0;
@@ -1737,7 +1886,10 @@
     searchInput.addEventListener("change", syncSearchFilterNow);
     searchInput.addEventListener("search", syncSearchFilterNow);
     searchInput.addEventListener("focus", () => {
-      if (searchInput.value.trim()) renderSearchDropdown(searchInput.value);
+      if (searchInput.value.trim()) {
+        if (historySearch) historySearch.schedule(searchInput.value);
+        renderSearchDropdown(searchInput.value);
+      }
     });
     searchInput.addEventListener("blur", () => {
       setTimeout(hideSearchDropdown, 120);
@@ -1745,17 +1897,30 @@
         syncSearchFilterNow();
       }
     });
-    searchInput.addEventListener("keydown", (ev) => {
+    searchInput.addEventListener("keydown", async (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter") {
         const q = searchInput.value.trim();
         if (!q) return;
         ev.preventDefault();
-        const res = Store.searchTopics(store.getModel(), q);
+        const model = store.getModel();
+        const res = Store.searchTopics(model, q);
         if (res.meadow.length) {
           openSearchedTopic(res.meadow[0], true);
-        } else if (res.barn.length) {
+          return;
+        }
+        if (res.barn.length) {
           openSearchedTopic(res.barn[0], false);
+          return;
+        }
+        let archiveItems = getArchiveSearchMatches(model, q).items;
+        if (!archiveItems.length && historySearch) {
+          await historySearch.runNow(q);
+          if (searchInput.value.trim() !== q) return;
+          archiveItems = getArchiveSearchMatches(store.getModel(), q).items;
+        }
+        if (archiveItems.length) {
+          openArchiveTopic(archiveItems[0]);
         } else {
           showToast(`未找到包含「${q}」的话题`);
         }
@@ -1842,7 +2007,7 @@
 
     // Keyboard shortcuts (100% pass-through when any input/textarea/IME is active)
     global.addEventListener("keydown", (e) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const typing = isEditableTarget(e.target) || isEditableTarget(document.activeElement);
       if (typing) {
         if (e.key === "Escape") {
@@ -1852,7 +2017,8 @@
         return;
       }
       if (e.key === "Escape") {
-        if (renderer.isDragging && renderer.isDragging()) renderer.cancelDrag();
+        if (drawer.hasOpenSelectionQuote && drawer.hasOpenSelectionQuote()) drawer.dismissSelectionQuote();
+        else if (renderer.isDragging && renderer.isDragging()) renderer.cancelDrag();
         else if (weatherPopoverOpen) closeWeatherPopover();
         else if (drawer.isLightboxOpen && drawer.isLightboxOpen()) drawer.closeLightbox();
         else if (drawer.isOpen()) drawer.close();

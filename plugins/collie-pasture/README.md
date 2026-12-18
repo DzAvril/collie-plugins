@@ -6,7 +6,7 @@ Standalone, zero-external-dependency Topic-first 2.5D interactive meadow plugin 
 
 Each sheep on the sunlit 2.5D meadow represents an active Collie topic, while the Border Collie patrols the hub, the Windmill tracks scheduled timers, the Mailbox highlights pending decisions, the Barn (`羊圈`) archives idle topics, and the Silo summarizes native Collie Hub token usage & rolling quota.
 
-纯单机版 Collie Topic-first 2.5D 可视化交互草原插件（支持 **Linux** 与 **macOS**）：每只羊代表一个活跃话题，边牧居中巡场，风车承载定时任务，信箱提示待拍板决策，羊圈归档历史话题，谷仓与狗粮盆呈现 Collie Hub 原生单机 Token 与滚动额度水位。浏览与控制不唤醒 Router，不上传对话、代码或工作区数据。
+Collie Topic-first 2.5D 可视化交互草原插件（支持 **Linux** 与 **macOS**）：每只羊代表一个活跃话题，边牧居中巡场，风车承载定时任务，信箱提示待拍板决策，羊圈归档全库历史话题，谷仓与狗粮盆呈现 Collie Hub 原生单机 Token 与滚动额度水位，并可选在草原边缘展示已配对狗友与手动双人私信。浏览与控制不唤醒 Router，不上传对话、代码或工作区数据。
 
 ## Screenshots / 演示截图
 
@@ -27,10 +27,16 @@ Each sheep on the sunlit 2.5D meadow represents an active Collie topic, while th
   - Automatically adapts sky, lighting, clouds, rain, snow, fog, thunder, and wind to your local time of day and weather via HTTPS public weather/geocoding APIs (gracefully falls back to local system clock offline).
   - Supports **Pinned City** search & server-side persistence (`location.json` in `${COLLIE_DIR}/collie-pasture/`, never committed), plus 9 one-click weather/time-of-day preview presets and an Eco Mode toggle.
   - Browser geolocation (`navigator.geolocation`) is **never** prompted automatically on page load — it is only requested when you explicitly click the locate/refresh button in the weather popover.
-- **Widenable Topic Popover & In-Place Decisions**:
+- **Widenable Topic Popover, Selection-Quote Reply & In-Place Decisions**:
   - Click any sheep to open a nearby non-overlapping chat & decision popover with full GFM Markdown (tables, code blocks, callouts, image attachments), one-click **Widen / Restore** & edge drag-resize, auto-scroll to latest message, and multi-option decision approval cards.
-- **Configurable Auto-Pen Barn (`羊圈`)**:
+  - **Native-Parity Selection Quote Reply**: Select any text inside a topic message bubble to reveal a floating `引用回复` button; sends structured `re` + `quote_text` fields via Collie Hub `/api/super/say` (matching Collie's native quote reply protocol rather than prepending `> quote` to the message text).
+- **Full-DB Historical Search & Configurable Auto-Pen Barn (`羊圈`)**:
   - Idle completed topics automatically return to the Barn after a configurable threshold (hours, days, or custom duration), while active/open-dialog topics are shielded; release any archived topic back to the meadow in one click.
+  - The Barn default list loads full historical topics via Collie Hub native `GET /api/super/topics?limit=1000` with time-range filter pills (`全部` / `24小时` / `7天` / `30天` / `更早`) and client-side pagination, without polluting the active meadow flock.
+  - Both the top-bar meadow search and the Barn search automatically fall back to Collie Hub native `GET /api/super/search` (debounced, race-safe) so cold historical topics outside the active SSE window remain searchable and openable with on-demand conversation hydration.
+- **Visiting Paired Peer Dogs & Manual-Only DM Popover (`在线狗友串门`)**:
+  - Paired Collie peers (`GET /api/super/peers`) appear as visiting dogs at the pasture edge with online/offline indicators, unread badges, and zero-overlap positioning (unapproved/revoked peers are excluded and never pollute local sheep counts).
+  - Click a visiting peer dog to inspect recent DM history and send a direct message via native Collie peer APIs — strictly **manual-only** (explicit user submission with `event.isTrusted` guard; never auto-sends messages).
 - **Native Appearance & Coat Sync**:
   - Syncs with Collie's light/dark theme and all 6 native coats (Border Collie, Shiba, Husky, Blue Cat, Ragdoll, Black Cat).
 - **Loopback-Only Local Backend & Zero Router Wake**:
@@ -42,6 +48,7 @@ Each sheep on the sunlit 2.5D meadow represents an active Collie topic, while th
 All network hosts are explicitly declared in `plugin.json` (`permissions.network`):
 
 - **Local loopback (`127.0.0.1`)**: Local health probes and Collie Hub plugin cache refresh.
+- **Same-origin Collie Hub peer APIs (`/api/super/peers*`, optional & manual-only)**: When paired peers are configured on your Collie Hub, the frontend reads `GET /api/super/peers` and `GET /api/super/peers/:id/messages` over the same-origin Hub connection, and only invokes `POST /api/super/peers/:id/send` on an explicit, user-trusted (`event.isTrusted`) send action. Unapproved/revoked peers are excluded, local topics are never shared, and the plugin never contacts external peer hosts directly.
 - **Live weather & geocoding (HTTPS-only, redirects disabled, zero API keys)**:
   - `api.open-meteo.com` & `wttr.in` — live weather and sunrise/sunset window for the active or pinned coordinates.
   - `geocoding-api.open-meteo.com` — city search in the Pinned City picker (with built-in offline city fallback).

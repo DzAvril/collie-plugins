@@ -2445,3 +2445,2160 @@ test("PR #4 review fixes: renameTopic protocol, WebP-only sprites, embed back-li
   );
 });
 
+
+test("R20: Full-DB /api/super/search fallback — dedup/aggregation, debounce/race cancel, empty/error states & cold-topic drawer hydration", async () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const htmlSrc = fs.readFileSync(path.join(dir, "../static/index.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(dir, "../static/style.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(dir, "../static/app.js"), "utf8");
+  const drawerSrc = fs.readFileSync(path.join(dir, "../static/drawer.js"), "utf8");
+
+  // 1. Build local pasture model containing only recent topics (cold topic '示例历史归档Alpha' is outside local window)
+  const nowMs = Date.parse("2026-12-18T16:10:00+08:00");
+  const localModel = store.computePastureModel({
+    nowMs,
+    superSnap: {
+      router: { alive: true, status: "idle" },
+      topics: [
+        { topic: "Agent可视化办公室", root_id: "e7000", preview: "草原搜索框改造", latest_at: "2026-12-18T16:05:00+08:00" },
+        { topic: "本地旧羊圈话题", root_id: "e6000", preview: "在羊圈里", latest_at: "2026-12-17T01:00:00+08:00" },
+      ],
+      workers: [{ name: "w-active", status: "working", kind: "claude", topic: "Agent可视化办公室" }],
+      entries: [],
+    },
+    stateSnap: { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] },
+  });
+  assert.equal(localModel.meadowTopics.length, 1);
+  assert.equal(localModel.barnTopics.length, 1);
+  assert.equal(store.searchTopics(localModel, "示例历史归档Alpha").total, 0);
+
+  // 2. aggregateSearchHistoryTopics deduplicates by topic, excludes local meadow+barn topics, ignores non-chat kinds & sorts cleanly
+  const searchResp = {
+    query: "Alpha",
+    total: 8,
+    has_more: false,
+    scope: "chat",
+    results: [
+      { id: "e7088", kind: "entry", role: "collie", topic: "Agent可视化办公室", at: "2026-12-18T16:06:55+08:00", snippet: "已派工接入搜索", score: 0.9 },
+      { id: "e6001", kind: "entry", role: "user", topic: "本地旧羊圈话题", at: "2026-12-17T01:00:00+08:00", snippet: "已在本地羊圈", score: 0.8 },
+      { id: "e5461", kind: "entry", role: "user", topic: "示例历史归档Alpha", at: "2026-12-17T15:48:37+08:00", snippet: "评估迁移旧节点至 Alpha", score: 0.5 },
+      { id: "e5910", kind: "entry", role: "collie", topic: "示例历史归档Alpha", at: "2026-12-17T19:31:48+08:00", snippet: "已完成归档与清理   Alpha", score: 0.7 },
+      { id: "e5910", kind: "entry", role: "collie", topic: "示例历史归档Alpha", at: "2026-12-17T19:31:48+08:00", snippet: "重复条目应去重", score: 0.7 },
+      { id: "e5800", kind: "entry", role: "collie", topic: "季度资源盘点清单", at: "2026-12-17T18:37:21+08:00", snippet: "盘点 63 条 Alpha 记录", score: 0.6 },
+      { id: "w-noise", kind: "worker", role: "", topic: "示例历史归档Alpha", at: "2026-12-18T16:00:00+08:00", snippet: "worker 噪音", score: 99 },
+      { id: "messages.md", kind: "memory", role: "", topic: "", at: "2026-12-18T16:00:00+08:00", snippet: "memory 噪音", score: 99 },
+    ],
+  };
+  const agg = store.aggregateSearchHistoryTopics(searchResp, localModel, "Alpha");
+  assert.equal(agg.length, 2, "Must exclude local meadow+barn topics and non-chat kinds");
+  assert.equal(agg[0].key, "示例历史归档Alpha", "Topic title match ('Alpha') must rank before body-only match");
+  assert.equal(agg[0].hitCount, 2, "Duplicate entry id e5910 must be deduplicated");
+  assert.equal(agg[0].latestAt, "2026-12-17T19:31:48+08:00");
+  assert.equal(agg[0].latestSummary, "已完成归档与清理 Alpha");
+  assert.equal(agg[0].state, "archive");
+  assert.equal(agg[0].stateLabel, "历史归档");
+  assert.equal(agg[0].hits.length, 2);
+  assert.equal(agg[0].hits[0].id, "e5461", "Hits must be sorted chronologically oldest -> newest");
+  assert.equal(agg[0].hits[1].id, "e5910");
+  assert.equal(agg[1].key, "季度资源盘点清单");
+  assert.equal(agg[1].hitCount, 1);
+
+  // Empty & null payloads degrade cleanly
+  assert.deepEqual(store.aggregateSearchHistoryTopics(null, localModel, "xyz"), []);
+  assert.deepEqual(store.aggregateSearchHistoryTopics({ results: [] }, localModel, "xyz"), []);
+  // Main meadow sheep count remains strictly unpolluted
+  assert.equal(localModel.meadowTopics.length, 1);
+  assert.equal(localModel.barnTopics.length, 1);
+
+  // 3. createHistorySearchController: debounce coalescing, AbortController cancellation, out-of-order race guard, clear & error
+  const fakeTimers = new Map();
+  let nextTimerId = 1;
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    fakeTimers.set(id, { fn, ms });
+    return id;
+  };
+  const fakeClearTimeout = (id) => { fakeTimers.delete(id); };
+  const flushTimers = () => {
+    const pending = Array.from(fakeTimers.entries());
+    fakeTimers.clear();
+    for (const [, entry] of pending) entry.fn();
+  };
+
+  const calls = [];
+  const deferreds = [];
+  const updates = [];
+  const ctrl = store.createHistorySearchController({
+    debounceMs: 260,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    onUpdate: (snap) => updates.push(snap),
+    searchFn: (q, signal) => new Promise((resolve, reject) => {
+      const rec = { q, signal, aborted: false, resolve, reject };
+      if (signal) signal.addEventListener("abort", () => { rec.aborted = true; });
+      calls.push(rec);
+      deferreds.push(rec);
+    }),
+  });
+
+  // Rapid typing within 260ms debounce -> only final query executes
+  ctrl.schedule("卡");
+  ctrl.schedule("示例");
+  ctrl.schedule("示例历史归档Alpha");
+  assert.equal(calls.length, 0, "No fetch should fire before debounce timer expires");
+  assert.equal(ctrl.getState().status, "loading");
+  assert.equal(ctrl.getState().query, "示例历史归档Alpha");
+  flushTimers();
+  assert.equal(calls.length, 1, "Debounced rapid typing must fire exactly 1 request");
+  assert.equal(calls[0].q, "示例历史归档Alpha");
+
+  // Start a newer search while req #1 is still in flight -> req #1 must be aborted & late resolution ignored!
+  ctrl.schedule("季度资源盘点清单");
+  assert.equal(calls[0].aborted, true, "New search must abort previous in-flight request");
+  flushTimers();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].q, "季度资源盘点清单");
+
+  // Fast req #2 resolves FIRST, then stale req #1 resolves LATE
+  calls[1].resolve({ query: "季度资源盘点清单", results: [{ id: "e5800", topic: "季度资源盘点清单", snippet: "ok" }] });
+  await Promise.resolve();
+  assert.equal(ctrl.getState().status, "done");
+  assert.equal(ctrl.getState().query, "季度资源盘点清单");
+  assert.equal(ctrl.getState().rawData.query, "季度资源盘点清单");
+
+  calls[0].resolve({ query: "示例历史归档Alpha", results: [{ id: "e5910", topic: "示例历史归档Alpha", snippet: "stale" }] });
+  await Promise.resolve();
+  assert.equal(ctrl.getState().query, "季度资源盘点清单", "Stale out-of-order response must never overwrite newer results");
+  assert.equal(ctrl.getState().rawData.query, "季度资源盘点清单");
+
+  // Clearing query cancels pending timers & resets to idle
+  ctrl.schedule("将要取消");
+  assert.equal(fakeTimers.size, 1);
+  ctrl.schedule("");
+  assert.equal(fakeTimers.size, 0);
+  assert.equal(ctrl.getState().status, "idle");
+  assert.equal(ctrl.getState().query, "");
+
+  // Network error degrades cleanly to status="error" without throwing
+  const errCtrl = store.createHistorySearchController({
+    debounceMs: 0,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    searchFn: async () => { throw new Error("Hub offline"); },
+  });
+  await errCtrl.runNow("断网测试");
+  assert.equal(errCtrl.getState().status, "error");
+  assert.equal(errCtrl.getState().error, "Hub offline");
+
+  // 4. actions.searchSuperHistory uses same-origin read-only GET /api/super/search?q=...&limit=...
+  const origFetch = globalThis.fetch;
+  const fetchLog = [];
+  globalThis.fetch = async (url, init) => {
+    fetchLog.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (h) => (String(h).toLowerCase() === "content-type" ? "application/json" : null) },
+      json: async () => ({ query: "示例历史归档Alpha", results: [], total: 0, has_more: false, scope: "chat" }),
+    };
+  };
+  try {
+    const emptyOut = await actions.searchSuperHistory("   ");
+    assert.equal(emptyOut.results.length, 0);
+    assert.equal(fetchLog.length, 0, "Empty query must not issue HTTP request");
+
+    const ac = new AbortController();
+    const out = await actions.searchSuperHistory("示例历史归档Alpha", { limit: 50, signal: ac.signal });
+    assert.equal(out.query, "示例历史归档Alpha");
+    assert.equal(fetchLog.length, 1);
+    assert.equal(fetchLog[0].url, "../../api/super/search?q=%E7%A4%BA%E4%BE%8B%E5%8E%86%E5%8F%B2%E5%BD%92%E6%A1%A3Alpha&limit=50");
+    assert.equal(fetchLog[0].init.method, "GET");
+    assert.equal(fetchLog[0].init.credentials, "same-origin");
+    assert.equal(fetchLog[0].init.mode, "same-origin");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 5. Clicking a historical cold topic opens the topic drawer, hydrates real messages via /api/super/topics/view, and falls back to search hits on error
+  const makeClassList = (initial = []) => {
+    const set = new Set(initial);
+    return {
+      add: (...cs) => cs.forEach((c) => set.add(c)),
+      remove: (...cs) => cs.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (set.has(c)) { set.delete(c); return false; }
+          set.add(c); return true;
+        }
+        if (force) set.add(c); else set.delete(c);
+        return Boolean(force);
+      },
+      contains: (c) => set.has(c),
+    };
+  };
+  const makeNode = (tag = "div") => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      classList: makeClassList(),
+      dataset: {},
+      style: {},
+      children: [],
+      textContent: "",
+      value: "",
+      scrollTop: 0,
+      scrollHeight: 600,
+      clientHeight: 420,
+      offsetWidth: 410,
+      offsetHeight: 540,
+      parentElement: null,
+      append(...items) {
+        for (const it of items) {
+          if (typeof it === "string") {
+            node.children.push({ nodeType: 3, textContent: it });
+          } else if (it && typeof it === "object") {
+            if (it._isFrag) {
+              for (const ch of it.children) { ch.parentNode = node; node.children.push(ch); }
+            } else {
+              it.parentNode = node;
+              node.children.push(it);
+            }
+          }
+        }
+      },
+      appendChild(it) { node.append(it); return it; },
+      prepend(it) { if (it && typeof it === "object") { it.parentNode = node; node.children.unshift(it); } },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() {
+        if (node.parentNode) {
+          const i = node.parentNode.children.indexOf(node);
+          if (i >= 0) node.parentNode.children.splice(i, 1);
+          node.parentNode = null;
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      querySelector(sel) {
+        const match = (n) => {
+          if (!n || typeof n !== "object") return false;
+          if (sel.startsWith(".")) return String(n.className || "").split(/\s+/).includes(sel.slice(1));
+          return false;
+        };
+        const walk = (n) => {
+          for (const ch of (n.children || [])) {
+            if (match(ch)) return ch;
+            const found = walk(ch);
+            if (found) return found;
+          }
+          return null;
+        };
+        return walk(node);
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const cls = sel.startsWith(".") ? sel.slice(1) : "";
+        const walk = (n) => {
+          for (const ch of (n.children || [])) {
+            if (cls && String(ch.className || "").split(/\s+/).includes(cls)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      contains(target) {
+        if (target === node) return true;
+        return node.children.some((c) => c && typeof c.contains === "function" && c.contains(target));
+      },
+      scrollTo(arg) { node.scrollTop = typeof arg === "object" ? Number(arg.top || 0) : Number(arg || 0); },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 800 }; },
+    };
+    return node;
+  };
+  const collectText = (n) => {
+    if (!n) return "";
+    if (typeof n === "string") return n;
+    let out = n.textContent ? String(n.textContent) : "";
+    if (n.innerHTML) out += " " + String(n.innerHTML);
+    for (const ch of (n.children || [])) out += " " + collectText(ch);
+    return out;
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const fakeDoc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    activeElement: null,
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? "") }),
+    createDocumentFragment: () => {
+      const f = {
+        _isFrag: true,
+        children: [],
+        append(...xs) {
+          for (const x of xs) {
+            if (typeof x === "string") f.children.push({ nodeType: 3, textContent: x });
+            else if (x && x._isFrag) f.children.push(...x.children);
+            else if (x) f.children.push(x);
+          }
+        },
+        appendChild(x) { f.append(x); return x; },
+      };
+      return f;
+    },
+    getElementById: () => null,
+  };
+  globalThis.document = fakeDoc;
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {} };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+
+  try {
+    const liveStore = store.createLiveStore({ storage: null, now: () => nowMs });
+    liveStore.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+    liveStore.state.superSnap = {
+      router: { alive: true, status: "idle" },
+      topics: [{ topic: "Agent可视化办公室", root_id: "e7000", preview: "主草原活跃话题", latest_at: "2026-12-18T16:05:00+08:00" }],
+      workers: [{ name: "w-active", status: "working", kind: "claude", topic: "Agent可视化办公室" }],
+      entries: [],
+    };
+    liveStore.recompute("seed");
+    assert.equal(liveStore.getModel().meadowTopics.length, 1);
+
+    const rootEl = makeNode("div");
+    rootEl.parentElement = makeNode("div");
+    const titleEl = makeNode("h2");
+    const subEl = makeNode("div");
+    const extraEl = makeNode("span");
+    const bodyEl = makeNode("div");
+    const footEl = makeNode("div");
+
+    const fetchedTopics = [];
+    const coldDrawer = drawer.createDrawer({
+      root: rootEl,
+      arrowEl: makeNode("div"),
+      titleEl,
+      subEl,
+      extraEl,
+      bodyEl,
+      footEl,
+      closeBtn: makeNode("button"),
+      storage: null,
+      store: liveStore,
+      actions: {
+        fetchTopicView: async (topicTitle) => {
+          fetchedTopics.push(topicTitle);
+          if (topicTitle === "示例历史归档Alpha") {
+            return {
+              topic: {
+                root_id: "e5461",
+                latest_at: "2026-12-17T19:31:48+08:00",
+                topic: "示例历史归档Alpha",
+                title: "示例历史归档Alpha",
+                preview: "已完成归档与清理",
+              },
+              entries: [
+                { id: "e5461", role: "user", topic: "示例历史归档Alpha", at: "2026-12-17T15:48:37+08:00", text: "评估示例归档 Alpha 迁移方案的可行性" },
+                { id: "e5910", role: "collie", topic: "示例历史归档Alpha", at: "2026-12-17T19:31:48+08:00", text: "sample-archive-alpha 已完成归档与清理" },
+              ],
+            };
+          }
+          throw Object.assign(new Error("topic not found"), { status: 404 });
+        },
+        fetchTopicViewByEntry: async () => {
+          throw Object.assign(new Error("not found"), { status: 404 });
+        },
+      },
+      toast: () => {},
+    });
+
+    // Open cold topic '示例历史归档Alpha' (NOT in liveStore.getModel().allPens!)
+    coldDrawer.open("topic", "示例历史归档Alpha", { anchor: { x: 400, y: 200 }, archiveTopic: agg[0] });
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(coldDrawer.isOpen(), true, "Opening historical cold topic must keep drawer open");
+    assert.deepEqual(fetchedTopics, ["示例历史归档Alpha"]);
+    assert.ok(collectText(titleEl).includes("示例历史归档Alpha"));
+    assert.ok(collectText(extraEl).includes("历史归档"));
+    assert.ok(collectText(subEl).includes("共 2 条消息"), `Expected message count in subtitle, got: ${subEl.textContent}`);
+    const renderedMsgs = bodyEl.querySelectorAll(".chat-msg");
+    assert.equal(renderedMsgs.length, 2, "Must render full real conversation entries from /api/super/topics/view");
+    assert.ok(collectText(renderedMsgs[0]).includes("评估示例归档 Alpha 迁移方案"));
+    assert.ok(collectText(renderedMsgs[1]).includes("sample-archive-alpha 已完成归档与清理"));
+    assert.equal(liveStore.getModel().meadowTopics.length, 1, "Opening cold topic must never pollute main meadow sheep count");
+
+    // Fallback when /api/super/topics/view returns 404: render search hit snippets instead of empty screen
+    coldDrawer.open("topic", "季度资源盘点清单", { anchor: { x: 400, y: 200 }, archiveTopic: agg[1] });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(coldDrawer.isOpen(), true);
+    const fbMsgs = bodyEl.querySelectorAll(".chat-msg");
+    assert.equal(fbMsgs.length, 1, "404 fallback must display search hit snippets rather than blank drawer");
+    assert.ok(collectText(fbMsgs[0]).includes("盘点 63 条 Alpha 记录"));
+    assert.equal(liveStore.getModel().meadowTopics.length, 1);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRAF;
+  }
+
+  // 6. Security & UI guardrails (CSP-clean, zero innerHTML, archive badge styling)
+  assert.equal(/\sstyle=/.test(htmlSrc), false, "index.html must remain free of inline styles");
+  assert.equal(/\.\s*innerHTML\b/.test(appSrc), false, "app.js must never assign/read .innerHTML (XSS guard)");
+  assert.equal(/\.\s*innerHTML\b/.test(drawerSrc), false, "drawer.js must never assign/read .innerHTML (XSS guard)");
+  assert.ok(cssSrc.includes(".badge.archive") && cssSrc.includes(".search-drop-item.is-archive") && cssSrc.includes(".barn-archive-row"));
+  assert.ok(appSrc.includes("createHistorySearchController") && appSrc.includes("aggregateSearchHistoryTopics"));
+  assert.ok(drawerSrc.includes("barnHistorySearch") && drawerSrc.includes("buildArchiveTopicPen"));
+});
+
+test("R21: Topic Popover selection-quote reply (1:1 Collie native cleaning, ownership, positioning, draft bar, payload & lifecycle)", async () => {
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const htmlSrc = fs.readFileSync(path.join(dir, "../static/index.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(dir, "../static/style.css"), "utf8");
+  const drawerSrc = fs.readFileSync(path.join(dir, "../static/drawer.js"), "utf8");
+  const actionsSrc = fs.readFileSync(path.join(dir, "../static/actions.js"), "utf8");
+  const appSrc = fs.readFileSync(path.join(dir, "../static/app.js"), "utf8");
+
+  // 1. cleanSelectionQuoteText & formatExcerptQuotes (1:1 parity with Collie Go cleanQuoteExcerpt & JS helper)
+  assert.equal(drawer.cleanSelectionQuoteText(""), "");
+  assert.equal(drawer.cleanSelectionQuoteText("   \r\n\t \x00\x07\x1b  "), "");
+  assert.equal(
+    drawer.cleanSelectionQuoteText("  缓存淘汰阈值建议设为 256MB，\r\n\t避免高频抖动。\x00   "),
+    "缓存淘汰阈值建议设为 256MB， 避免高频抖动。"
+  );
+  assert.equal(
+    actions.cleanSelectionQuoteText("  第一行\n\t第二行\x00   第三列  "),
+    "第一行 第二行 第三列"
+  );
+  const exact300 = "测".repeat(300);
+  assert.equal(drawer.cleanSelectionQuoteText(exact300), exact300);
+  assert.equal(Array.from(drawer.cleanSelectionQuoteText(exact300)).length, 300);
+
+  const over340 = "字".repeat(340);
+  const clipped = drawer.cleanSelectionQuoteText(over340);
+  assert.equal(Array.from(clipped).length, 300, "Overlong excerpt must cap at 300 runes");
+  assert.ok(clipped.endsWith("…"), "Truncated excerpt must end with ellipsis");
+
+  // Surrogate-pair safe rune slicing (e.g. astral code points)
+  const overEmoji = "😀".repeat(305);
+  const clippedEmoji = drawer.cleanSelectionQuoteText(overEmoji);
+  assert.equal(Array.from(clippedEmoji).length, 300);
+  assert.ok(clippedEmoji.endsWith("…"));
+
+  assert.equal(drawer.formatExcerptQuotes("256MB 阈值"), "“256MB 阈值”");
+  assert.equal(drawer.formatExcerptQuotes("   "), "");
+
+  // 2. actions.buildSayPayload (100% Collie POST /api/super/say protocol parity)
+  const plainPayload = actions.buildSayPayload({
+    text: "普通回复",
+    topic: "缓存优化",
+    clientMsgId: "cid-plain",
+  });
+  assert.deepEqual(plainPayload, {
+    text: "普通回复",
+    topic: "缓存优化",
+    client_msg_id: "cid-plain",
+  });
+  assert.equal("re" in plainPayload, false);
+  assert.equal("quote_text" in plainPayload, false);
+
+  const quotePayload = actions.buildSayPayload({
+    text: "为什么是 256MB 而不是 512MB？",
+    re: "e101",
+    quoteText: "  缓存淘汰阈值建议设为 256MB，\n\t避免高频抖动。\x00 ",
+    topic: "缓存优化",
+    clientMsgId: "cid-quote",
+  });
+  assert.deepEqual(quotePayload, {
+    text: "为什么是 256MB 而不是 512MB？",
+    re: "e101",
+    quote_text: "缓存淘汰阈值建议设为 256MB， 避免高频抖动。",
+    topic: "缓存优化",
+    client_msg_id: "cid-quote",
+  });
+
+  // Coexistence with image attachments (and attachments-only + quote)
+  const quoteWithFiles = actions.buildSayPayload({
+    text: "看下截图",
+    files: [{ path: "/tmp/a.png" }],
+    re: "e101",
+    quoteText: "高并发查询与缓存失效",
+    topic: "示例服务拆分排查",
+    clientMsgId: "cid-qfile",
+  });
+  assert.equal(quoteWithFiles.text, "看下截图\n\n附件：\n/tmp/a.png");
+  assert.equal(quoteWithFiles.re, "e101");
+  assert.equal(quoteWithFiles.quote_text, "高并发查询与缓存失效");
+
+  const filesOnlyQuote = actions.buildSayPayload({
+    text: "",
+    files: [{ path: "/tmp/b.png" }],
+    re: "e101",
+    quoteText: "高并发查询与缓存失效",
+    clientMsgId: "cid-fonly",
+  });
+  assert.equal(filesOnlyQuote.text, "附件：\n/tmp/b.png");
+  assert.equal(filesOnlyQuote.re, "e101");
+  assert.equal(filesOnlyQuote.quote_text, "高并发查询与缓存失效");
+
+  // Whitespace-only quote_text degrades to re-only; orphan quote_text without re is omitted
+  const blankQuote = actions.buildSayPayload({ text: "收到", re: "e101", quoteText: "  \n\t\x00 ", clientMsgId: "cid-blank" });
+  assert.equal(blankQuote.re, "e101");
+  assert.equal("quote_text" in blankQuote, false);
+
+  const orphanQuote = actions.buildSayPayload({ text: "收到", quoteText: "孤立摘录", clientMsgId: "cid-orphan" });
+  assert.equal("re" in orphanQuote, false);
+  assert.equal("quote_text" in orphanQuote, false);
+
+  // Empty text + no files must still throw even with re + quoteText (matches Collie Hub 400)
+  assert.throws(() => actions.buildSayPayload({ text: "   ", files: [], re: "e101", quoteText: "摘录" }));
+
+  // 3. computeSelectionPopPosition (viewport boundary clamping & top/bottom flip)
+  const topPos = drawer.computeSelectionPopPosition({
+    rect: { left: 400, top: 260, bottom: 280, width: 120, height: 20 },
+    scrollRect: { top: 100, bottom: 600 },
+    popW: 104,
+    popH: 34,
+    viewW: 1280,
+    viewH: 800,
+  });
+  assert.equal(topPos.placement, "top");
+  assert.equal(topPos.left, 408);
+  assert.equal(topPos.top, 218);
+
+  const flipBottom = drawer.computeSelectionPopPosition({
+    rect: { left: 30, top: 108, bottom: 128, width: 40, height: 20 },
+    scrollRect: { top: 100, bottom: 600 },
+    popW: 104,
+    popH: 34,
+    viewW: 1280,
+    viewH: 800,
+  });
+  assert.equal(flipBottom.placement, "bottom", "Must flip below selection when top room is insufficient");
+  assert.equal(flipBottom.left, 12, "Must clamp left within viewport margin");
+  assert.equal(flipBottom.top, 136);
+
+  const rightClamp = drawer.computeSelectionPopPosition({
+    rect: { left: 1220, top: 300, bottom: 320, width: 50, height: 20 },
+    scrollRect: { top: 100, bottom: 600 },
+    popW: 104,
+    popH: 34,
+    viewW: 1280,
+    viewH: 800,
+  });
+  assert.equal(rightClamp.left, 1280 - 104 - 12, "Must clamp right within viewport margin");
+
+  const outOfScroll = drawer.computeSelectionPopPosition({
+    rect: { left: 400, top: 50, bottom: 80, width: 120, height: 30 },
+    scrollRect: { top: 100, bottom: 600 },
+    popW: 104,
+    popH: 34,
+    viewW: 1280,
+    viewH: 800,
+  });
+  assert.equal(outOfScroll, null, "Must hide floating button when selection scrolls outside scroll container");
+
+  // 4. resolveSelectionQuoteTarget & end-to-end Topic Popover DOM lifecycle
+  const makeNode = (tag) => {
+    const cls = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      nodeType: 1,
+      tagName: String(tag || "div").toUpperCase(),
+      className: "",
+      dataset: {},
+      style: {},
+      children: [],
+      childNodes: [],
+      parentNode: null,
+      parentElement: null,
+      previousSibling: null,
+      lastChild: null,
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      title: "",
+      scrollTop: 0,
+      scrollHeight: 240,
+      clientHeight: 240,
+      offsetWidth: 104,
+      offsetHeight: 34,
+      focused: false,
+      classList: {
+        add: (...xs) => { for (const x of xs) if (x) cls.add(x); node.className = [...cls].join(" "); },
+        remove: (...xs) => { for (const x of xs) cls.delete(x); node.className = [...cls].join(" "); },
+        toggle: (x, f) => {
+          const on = f === undefined ? !cls.has(x) : Boolean(f);
+          if (on) cls.add(x); else cls.delete(x);
+          node.className = [...cls].join(" ");
+          return on;
+        },
+        contains: (x) => cls.has(x),
+      },
+      setAttribute: (k, v) => {
+        attrs.set(k, String(v));
+        if (k === "class") { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => cls.add(c)); node.className = [...cls].join(" "); }
+      },
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatchEvent: (ev) => {
+        const evt = {
+          defaultPrevented: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this._stopped = true; },
+          ...ev,
+        };
+        for (const fn of (listeners.get(evt.type) || [])) fn(evt);
+        return evt;
+      },
+      focus: () => { node.focused = true; },
+      syncLinks: () => {
+        node.childNodes = node.children;
+        for (let i = 0; i < node.children.length; i++) {
+          const ch = node.children[i];
+          ch.parentNode = node;
+          ch.parentElement = node;
+          ch.previousSibling = i > 0 ? node.children[i - 1] : null;
+        }
+        node.lastChild = node.children.length ? node.children[node.children.length - 1] : null;
+      },
+      append: (...xs) => {
+        for (const x of xs) {
+          if (x && x._isFrag) {
+            for (const fx of x.children) node.children.push(fx);
+          } else if (x) {
+            node.children.push(x);
+          }
+        }
+        node.syncLinks();
+      },
+      appendChild: (x) => { node.append(x); return x; },
+      replaceChildren: (...xs) => { node.children = []; node.append(...xs); },
+      matches: (sel) => {
+        const parts = String(sel || "").split(",").map((p) => p.trim()).filter(Boolean);
+        return parts.some((part) => {
+          const tokens = part.split(/\s+/).filter(Boolean);
+          const matchSingle = (el, tok) => {
+            if (!el || el.nodeType !== 1) return false;
+            const clsList = String(el.className || "").split(/\s+/).filter(Boolean);
+            let rest = tok;
+            const attrMatch = rest.match(/\[([^\]=]+)\]/g) || [];
+            for (const am of attrMatch) {
+              const attrName = am.slice(1, -1);
+              if (attrName === "data-entry-id" && !el.dataset?.entryId) return false;
+              if (attrName === "contenteditable" && !el.isContentEditable) return false;
+              rest = rest.replace(am, "");
+            }
+            const dotParts = rest.split(".");
+            const tagPart = dotParts[0];
+            if (tagPart && tagPart.toUpperCase() !== el.tagName) return false;
+            for (let i = 1; i < dotParts.length; i++) {
+              if (dotParts[i] && !clsList.includes(dotParts[i])) return false;
+            }
+            return true;
+          };
+          if (!matchSingle(node, tokens[tokens.length - 1])) return false;
+          let cur = node.parentElement;
+          for (let i = tokens.length - 2; i >= 0; i--) {
+            let hit = false;
+            while (cur) {
+              if (matchSingle(cur, tokens[i])) { hit = true; cur = cur.parentElement; break; }
+              cur = cur.parentElement;
+            }
+            if (!hit) return false;
+          }
+          return true;
+        });
+      },
+      closest: (sel) => {
+        let cur = node;
+        while (cur) {
+          if (cur.nodeType === 1 && typeof cur.matches === "function" && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        const out = [];
+        const walk = (cur) => {
+          for (const ch of (cur.children || [])) {
+            if (ch.nodeType === 1 && typeof ch.matches === "function" && ch.matches(sel)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      querySelector: (sel) => node.querySelectorAll(sel)[0] || null,
+      contains: (target) => {
+        if (target === node) return true;
+        return (node.children || []).some((c) => c === target || (c && typeof c.contains === "function" && c.contains(target)));
+      },
+      scrollTo: (arg) => { node.scrollTop = typeof arg === "object" ? Number(arg.top || 0) : Number(arg || 0); },
+      getBoundingClientRect: () => ({ left: 100, top: 80, width: 410, height: 500, bottom: 580, right: 510 }),
+    };
+    const origClassSetter = Object.getOwnPropertyDescriptor(node, "className");
+    Object.defineProperty(node, "className", {
+      get: () => [...cls].join(" "),
+      set: (v) => {
+        cls.clear();
+        String(v || "").split(/\s+/).filter(Boolean).forEach((c) => cls.add(c));
+      },
+      enumerable: true,
+    });
+    void origClassSetter;
+    return node;
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const selPopEl = makeNode("div");
+  selPopEl.className = "sel-quote-pop";
+  const selBtnEl = makeNode("button");
+  selBtnEl.className = "sel-quote-btn";
+  selPopEl.append(selBtnEl);
+
+  const docListeners = new Map();
+  const fakeDoc = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    activeElement: null,
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? ""), parentElement: null, parentNode: null }),
+    createDocumentFragment: () => {
+      const f = {
+        _isFrag: true,
+        children: [],
+        append(...xs) {
+          for (const x of xs) {
+            if (x && x._isFrag) f.children.push(...x.children);
+            else if (x) f.children.push(x);
+          }
+        },
+        appendChild(x) { f.append(x); return x; },
+      };
+      return f;
+    },
+    getElementById: (id) => (id === "sel-quote-pop" ? selPopEl : id === "sel-quote-btn" ? selBtnEl : null),
+    addEventListener: (ev, fn) => {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+  let mockSelection = null;
+  globalThis.document = fakeDoc;
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener() {},
+    getSelection: () => mockSelection,
+    matchMedia: () => ({ matches: false }),
+  };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+
+  try {
+    const liveStore = store.createLiveStore({ storage: null });
+    liveStore.state.identitySnap = { assistant_name: "Nexus", default_name: "Collie" };
+    liveStore.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+    liveStore.state.superSnap = {
+      router: { alive: true, status: "idle" },
+      topics: [
+        { topic: "示例服务拆分排查", root_id: "e1", preview: "已量化闭环", latest_at: "2026-12-18T16:00:00+08:00" },
+        { topic: "另一话题", root_id: "e9", preview: "别的话题", latest_at: "2026-12-18T15:50:00+08:00" },
+      ],
+      workers: [],
+      entries: [
+        { id: "e0", role: "event", topic: "示例服务拆分排查", at: "2026-12-18T15:55:00+08:00", text: "sample-worker-cpu-rca 已停止" },
+        { id: "e1", role: "collie", topic: "示例服务拆分排查", at: "2026-12-18T15:56:00+08:00", text: "高并发查询与缓存失效是主要瓶颈。" },
+        {
+          id: "e2",
+          role: "user",
+          topic: "示例服务拆分排查",
+          at: "2026-12-18T15:58:00+08:00",
+          text: "那优先调 EMR 需要改配置吗？",
+          re: { entry: "e1", who: "Collie", text: "高并发查询与缓存失效", excerpt: true },
+        },
+        { id: "e9", role: "collie", topic: "另一话题", at: "2026-12-18T15:50:00+08:00", text: "另一话题内容" },
+      ],
+    };
+    liveStore.recompute("seed");
+
+    const rootEl = makeNode("div");
+    rootEl.parentElement = makeNode("div");
+    const titleEl = makeNode("h2");
+    const subEl = makeNode("div");
+    const extraEl = makeNode("span");
+    const bodyEl = makeNode("div");
+    const footEl = makeNode("div");
+
+    const sayCalls = [];
+    let failNextSay = false;
+    const d = drawer.createDrawer({
+      root: rootEl,
+      arrowEl: makeNode("div"),
+      titleEl,
+      subEl,
+      extraEl,
+      bodyEl,
+      footEl,
+      closeBtn: makeNode("button"),
+      storage: null,
+      store: liveStore,
+      actions: {
+        fetchTopicView: async () => ({ entries: [] }),
+        whistleSay: async (_ev, params) => {
+          const payload = actions.buildSayPayload(params);
+          if (failNextSay) {
+            failNextSay = false;
+            throw new Error("模拟网络抖动");
+          }
+          sayCalls.push({ params, payload });
+          return { entry: "e99" };
+        },
+      },
+      toast: () => {},
+    });
+
+    d.open("topic", "示例服务拆分排查", { anchor: { x: 400, y: 200 } });
+    const feedEl = bodyEl.querySelector(".chat-feed");
+    const msgs = feedEl.querySelectorAll(".chat-msg");
+    assert.equal(msgs.length, 3);
+
+    // Excerpt quote pill rendered on message e2 (with petName "Nexus" and “...”)
+    const reChip = msgs[2].querySelector(".chat-msg-re.is-excerpt");
+    assert.ok(reChip, "Message with e.re.excerpt must render .chat-msg-re.is-excerpt");
+    assert.equal(reChip.querySelector(".re-who").textContent, "Nexus");
+    assert.equal(reChip.querySelector(".re-snip").textContent, "“高并发查询与缓存失效”");
+
+    const eventBody = msgs[0].querySelector(".chat-msg-body");
+    const collieBody = msgs[1].querySelector(".chat-msg-body");
+    const userBody = msgs[2].querySelector(".chat-msg-body");
+    const collieHead = msgs[1].querySelector(".chat-msg-head");
+
+    const makeSel = (text, startContainer, endContainer, startOffset = 0, endOffset = 5, commonAncestor = collieBody) => ({
+      isCollapsed: false,
+      rangeCount: 1,
+      anchorNode: startContainer,
+      toString: () => text,
+      getRangeAt: () => ({
+        startContainer,
+        endContainer,
+        startOffset,
+        endOffset,
+        commonAncestorContainer: commonAncestor,
+        getBoundingClientRect: () => ({ left: 160, top: 220, bottom: 240, width: 140, height: 20 }),
+      }),
+      removeAllRanges() { this.isCollapsed = true; this.rangeCount = 0; },
+    });
+
+    const penEntries = liveStore.getModel().allPens.find((p) => p.key === "示例服务拆分排查").entries;
+
+    // 4a. Reject single-char selection (< 2 runes)
+    assert.equal(
+      drawer.resolveSelectionQuoteTarget({
+        selection: makeSel("混", collieBody, collieBody),
+        activeElement: null,
+        feedEl,
+        entries: penEntries,
+        petName: "Nexus",
+        topicTitle: "示例服务拆分排查",
+        isOpen: true,
+      }),
+      null,
+      "Single character selection must be ignored"
+    );
+
+    // 4b. Reject event message ("动态", role="event") matching Hub sayQuoteLocked
+    assert.equal(
+      drawer.resolveSelectionQuoteTarget({
+        selection: makeSel("sample-worker-cpu-rca 已停止", eventBody, eventBody),
+        activeElement: null,
+        feedEl,
+        entries: penEntries,
+        petName: "Nexus",
+        topicTitle: "示例服务拆分排查",
+        isOpen: true,
+      }),
+      null,
+      "Event entries (动态) must not be quotable"
+    );
+
+    // 4c. Reject excluded chrome (.chat-msg-head, .chat-msg-re)
+    assert.equal(
+      drawer.resolveSelectionQuoteTarget({
+        selection: makeSel("Nexus 3m前", collieHead, collieHead),
+        activeElement: null,
+        feedEl,
+        entries: penEntries,
+        petName: "Nexus",
+        topicTitle: "示例服务拆分排查",
+        isOpen: true,
+      }),
+      null,
+      "Selection inside .chat-msg-head must be rejected"
+    );
+    assert.equal(
+      drawer.resolveSelectionQuoteTarget({
+        selection: makeSel("高并发查询与缓存失效", reChip, reChip),
+        activeElement: null,
+        feedEl,
+        entries: penEntries,
+        petName: "Nexus",
+        topicTitle: "示例服务拆分排查",
+        isOpen: true,
+      }),
+      null,
+      "Selection inside .chat-msg-re must be rejected"
+    );
+
+    // 4d. Reject cross-message selection
+    assert.equal(
+      drawer.resolveSelectionQuoteTarget({
+        selection: makeSel("跨两条消息的内容", collieBody, userBody, 0, 5, feedEl),
+        activeElement: null,
+        feedEl,
+        entries: penEntries,
+        petName: "Nexus",
+        topicTitle: "示例服务拆分排查",
+        isOpen: true,
+      }),
+      null,
+      "Cross-message selection must be rejected"
+    );
+
+    // 4e. Reject while activeElement is textarea with selection, or during drag-resize / lightbox
+    assert.equal(
+      drawer.resolveSelectionQuoteTarget({
+        selection: makeSel("高并发查询", collieBody, collieBody),
+        activeElement: { tagName: "TEXTAREA", selectionStart: 0, selectionEnd: 3 },
+        feedEl,
+        entries: penEntries,
+        petName: "Nexus",
+        topicTitle: "示例服务拆分排查",
+        isOpen: true,
+      }),
+      null
+    );
+    assert.equal(
+      drawer.resolveSelectionQuoteTarget({
+        selection: makeSel("高并发查询", collieBody, collieBody),
+        activeElement: null,
+        feedEl,
+        entries: penEntries,
+        petName: "Nexus",
+        topicTitle: "示例服务拆分排查",
+        isOpen: true,
+        isResizing: true,
+      }),
+      null
+    );
+
+    // 4f. Valid selection inside Collie message -> resolves cleanly with petName "Nexus"
+    const colTarget = drawer.resolveSelectionQuoteTarget({
+      selection: makeSel("高并发查询与缓存失效", collieBody, collieBody),
+      activeElement: null,
+      feedEl,
+      entries: penEntries,
+      petName: "Nexus",
+      topicTitle: "示例服务拆分排查",
+      isOpen: true,
+    });
+    assert.ok(colTarget);
+    assert.equal(colTarget.entryId, "e1");
+    assert.equal(colTarget.who, "Nexus");
+    assert.equal(colTarget.excerpt, "高并发查询与缓存失效");
+    assert.equal(colTarget.topic, "示例服务拆分排查");
+
+    // 4g. Valid selection inside User message -> resolves with who "你"
+    const usrTarget = drawer.resolveSelectionQuoteTarget({
+      selection: makeSel("优先调 EMR", userBody, userBody),
+      activeElement: null,
+      feedEl,
+      entries: penEntries,
+      petName: "Nexus",
+      topicTitle: "示例服务拆分排查",
+      isOpen: true,
+    });
+    assert.ok(usrTarget);
+    assert.equal(usrTarget.entryId, "e2");
+    assert.equal(usrTarget.who, "你");
+
+    // 4h. Triple-click endOffset === 0 boundary resolves cleanly to previous sibling inside .chat-msg-body
+    const p1 = makeNode("p");
+    const t1 = fakeDoc.createTextNode("段落一内容");
+    p1.append(t1);
+    const p2 = makeNode("p");
+    const t2 = fakeDoc.createTextNode("段落二内容");
+    p2.append(t2);
+    collieBody.replaceChildren(p1, p2);
+    const tripleSel = makeSel("段落一内容", t1, t2, 0, 0, collieBody);
+    const tripleTarget = drawer.resolveSelectionQuoteTarget({
+      selection: tripleSel,
+      activeElement: null,
+      feedEl,
+      entries: penEntries,
+      petName: "Nexus",
+      topicTitle: "示例服务拆分排查",
+      isOpen: true,
+    });
+    assert.ok(tripleTarget && tripleTarget.entryId === "e1", "Triple-click endOffset=0 boundary must resolve inside message body");
+
+    // 4i. Floating button appears on mouseup -> click binds .re-draft & focuses replyInput
+    mockSelection = makeSel("高并发查询与缓存失效", t1, t1, 0, 5, collieBody);
+    for (const fn of (docListeners.get("mouseup") || [])) fn({ target: collieBody });
+    assert.equal(selPopEl.classList.contains("is-open"), true, "Floating 引用回复 button must open after valid selection");
+    assert.equal(d.hasOpenSelectionQuote(), true);
+
+    selBtnEl.dispatchEvent({ type: "click" });
+    assert.equal(selPopEl.classList.contains("is-open"), false, "Clicking 引用回复 must close floating capsule");
+    const reDraftEl = footEl.querySelector(".re-draft");
+    const replyInput = footEl.querySelector(".reply-textarea");
+    const replyForm = footEl.querySelector(".reply-composer");
+    assert.equal(reDraftEl.hidden, false, ".re-draft must be visible after quoting");
+    assert.equal(reDraftEl.classList.contains("is-excerpt"), true);
+    assert.equal(reDraftEl.querySelector(".re-who").textContent, "Nexus");
+    assert.equal(reDraftEl.querySelector(".re-t").textContent, "“高并发查询与缓存失效”");
+    assert.equal(replyInput.focused, true, "Quoting must focus composer input");
+    assert.deepEqual(d.getReplyQuote(), {
+      entry: "e1",
+      role: "collie",
+      who: "Nexus",
+      text: "高并发查询与缓存失效",
+      excerpt: true,
+      topic: "示例服务拆分排查",
+      mode: "quote",
+    });
+
+    // 4j. Clicking × clears quote while preserving typed draft
+    replyInput.value = "已经打了一半字";
+    reDraftEl.querySelector(".re-cancel").dispatchEvent({ type: "click" });
+    assert.equal(d.getReplyQuote(), null);
+    assert.equal(reDraftEl.hidden, true);
+    assert.equal(replyInput.value, "已经打了一半字", "Canceling quote must preserve typed draft");
+
+    // 4k. Escape inside replyInput clears active quote without losing draft
+    d.setReplyQuote(usrTarget, { focus: false });
+    assert.equal(d.getReplyQuote()?.entry, "e2");
+    assert.equal(reDraftEl.querySelector(".re-who").textContent, "你");
+    const escEvt = replyInput.dispatchEvent({ type: "keydown", key: "Escape", isComposing: false, keyCode: 27 });
+    assert.equal(escEvt.defaultPrevented, true);
+    assert.equal(d.getReplyQuote(), null, "Escape in composer must clear active quote");
+    assert.equal(replyInput.value, "已经打了一半字");
+
+    // 4l. Failed send preserves active quote (rollback safety); successful send posts exact re + quote_text & clears quote!
+    d.setReplyQuote(colTarget, { focus: false });
+    replyInput.value = "这个争抢怎么治理？";
+    failNextSay = true;
+    replyForm.dispatchEvent({ type: "submit", isTrusted: true });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(d.getReplyQuote()?.entry, "e1", "Failed send must preserve active quote for retry");
+    assert.equal(reDraftEl.hidden, false);
+
+    replyForm.dispatchEvent({ type: "submit", isTrusted: true });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sayCalls.length, 1);
+    assert.equal(sayCalls[0].payload.text, "这个争抢怎么治理？");
+    assert.equal(sayCalls[0].payload.re, "e1");
+    assert.equal(sayCalls[0].payload.quote_text, "高并发查询与缓存失效");
+    assert.equal(sayCalls[0].payload.topic, "示例服务拆分排查");
+    assert.equal(d.getReplyQuote(), null, "Successful send must auto-clear active quote");
+    assert.equal(reDraftEl.hidden, true);
+    assert.equal(replyInput.value, "");
+
+    // 4m. Switching topic & closing popover auto-clear active quote and floating capsule
+    d.setReplyQuote(colTarget, { focus: false });
+    assert.equal(d.getReplyQuote()?.entry, "e1");
+    d.open("topic", "另一话题", { anchor: { x: 400, y: 200 } });
+    assert.equal(d.getReplyQuote(), null, "Switching topic must auto-clear active quote");
+
+    d.setReplyQuote({ entryId: "e9", role: "collie", excerpt: "另一话题内容", topic: "另一话题" }, { focus: false });
+    assert.equal(d.getReplyQuote()?.entry, "e9");
+    d.close();
+    assert.equal(d.getReplyQuote(), null, "Closing popover must auto-clear active quote");
+    assert.equal(d.hasOpenSelectionQuote(), false);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRAF;
+  }
+
+  // 5. Security, CSP & CSS guardrails
+  assert.ok(htmlSrc.includes('id="sel-quote-pop"') && htmlSrc.includes('id="sel-quote-btn"') && htmlSrc.includes("引用回复"));
+  assert.equal(/\sstyle=/.test(htmlSrc), false, "index.html must remain free of inline styles (strict CSP)");
+  assert.equal(/\.\s*innerHTML\b/.test(drawerSrc), false, "drawer.js must never use .innerHTML");
+  assert.equal(/\.\s*innerHTML\b/.test(actionsSrc), false, "actions.js must never use .innerHTML");
+  assert.equal(/\.\s*innerHTML\b/.test(appSrc), false, "app.js must never use .innerHTML");
+  assert.ok(cssSrc.includes(".chat-msg-body {\n  user-select: text;"), "Message body must override .stage-wrap user-select: none");
+  assert.ok(cssSrc.includes(".popover.resizing,\n.popover.resizing *"), "Drag-resize must lock user-select: none so handles never select text");
+  assert.ok(cssSrc.includes(".sel-quote-pop") && cssSrc.includes(".sel-quote-btn") && cssSrc.includes(".re-draft"));
+});
+
+test("R22: Visitor peer dogs — parsing, online/offline, 0-peer empty state, zero-overlap layout, manual DM send & XSS guards", async () => {
+  const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const Store = store;
+  const Layout = layout;
+  const Actions = actions;
+  const Drawer = drawer;
+  const nowMs = Date.parse("2026-12-18T10:00:00Z");
+
+  // 1. Peer online detection matches Collie internal/collie/peer.go Summary() verbatim
+  assert.equal(
+    Store.isPeerOnline({ status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:52:00Z" }, true, nowMs),
+    true,
+    "push peer with last_ok_at within 15m must be online"
+  );
+  assert.equal(
+    Store.isPeerOnline({ status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:40:00Z" }, true, nowMs),
+    false,
+    "push peer with last_ok_at older than 15m must be offline"
+  );
+  assert.equal(
+    Store.isPeerOnline({ status: "active", link_mode: "pull_server", pull_online: true }, true, nowMs),
+    true,
+    "pull_server peer with pull_online=true must be online"
+  );
+  assert.equal(
+    Store.isPeerOnline({ status: "active", link_mode: "pull_client", pull_online: false }, true, nowMs),
+    false,
+    "pull_client peer with pull_online=false must be offline"
+  );
+  assert.equal(
+    Store.isPeerOnline({ status: "paused", link_mode: "push", last_ok_at: "2026-12-18T09:59:00Z" }, true, nowMs),
+    false,
+    "paused peer must not be online"
+  );
+  assert.equal(
+    Store.isPeerOnline({ status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:59:00Z" }, false, nowMs),
+    false,
+    "when global peers inbox is disabled, peers must be offline"
+  );
+
+  // 2. Peer normalization: paired peers only, unread greeting bubble, strict isolation from main pasture counts
+  const peersSnap = {
+    enabled: true,
+    hub_name: "本机边牧",
+    summary: { total: 5, active: 2, online: 1, paused: 1, pending_incoming: 1, revoked: 1, enabled: true },
+    peers: [
+      {
+        id: "alice",
+        hub_id: "hub_alice",
+        name: "Alice 的小柴",
+        note: "前端搭子",
+        mode: "advise",
+        status: "active",
+        link_mode: "push",
+        today_count: 2,
+        last_ok_at: "2026-12-18T09:55:00Z",
+        last_active_at: "2026-12-18T09:56:00Z",
+      },
+      {
+        id: "bob",
+        hub_id: "hub_bob",
+        name: "Bob 的二哈",
+        mode: "notify",
+        status: "active",
+        link_mode: "push",
+        today_count: 0,
+        last_ok_at: "2026-12-18T08:00:00Z",
+      },
+      {
+        id: "carol",
+        hub_id: "hub_carol",
+        name: "Carol（已暂停）",
+        mode: "propose",
+        status: "paused",
+        link_mode: "pull_server",
+        pull_online: true,
+      },
+      {
+        id: "stranger_pending",
+        hub_id: "hub_pending",
+        name: "待审批陌生人",
+        status: "pending_incoming",
+      },
+      {
+        id: "old_revoked",
+        hub_id: "hub_revoked",
+        name: "已解除好友",
+        status: "revoked_by_peer",
+      },
+    ],
+  };
+
+  const modelWithPeers = Store.computePastureModel({
+    superSnap: {
+      workers: [{ name: "w1", label: "任务羊", kind: "claude", status: "working", topic: "主草原话题" }],
+      entries: [],
+      pending: [],
+    },
+    stateSnap: { agents: [] },
+    peersSnap,
+    peerLastRead: { alice: Date.parse("2026-12-18T09:50:00Z") },
+    peerLatestMessages: {
+      alice: {
+        msg_id: "m1",
+        direction: "in",
+        kind: "fyi",
+        body: "汪！今天草原天气真好呀",
+        created_at: "2026-12-18T09:56:00Z",
+      },
+    },
+    nowMs,
+  });
+
+  assert.equal(modelWithPeers.peers.length, 3, "Only active/paused paired peers appear (pending/revoked excluded)");
+  assert.equal(modelWithPeers.peers[0].id, "alice", "Online peer sorts first");
+  assert.equal(modelWithPeers.peers[0].online, true);
+  assert.equal(modelWithPeers.peers[0].hasUnread, true);
+  assert.equal(modelWithPeers.peers[0].greetingText, "汪！今天草原天气真好呀");
+  assert.equal(modelWithPeers.peers[1].online, false);
+  assert.equal(modelWithPeers.peers[2].online, false);
+  // Strict count isolation
+  assert.equal(modelWithPeers.counts.working, 1, "Peers must never pollute working count");
+  assert.equal(modelWithPeers.counts.live, 1, "Peers must never pollute live agent count");
+  assert.equal(modelWithPeers.counts.meadowTopics, 1, "Peers must never pollute meadow topic count");
+  assert.equal(modelWithPeers.counts.barn, 0, "Peers must never pollute barn count");
+
+  // 3. Zero-peer empty state keeps pasture completely clean
+  const modelNoPeers = Store.computePastureModel({
+    superSnap: { workers: [], entries: [], pending: [] },
+    stateSnap: { agents: [] },
+    peersSnap: { enabled: true, peers: [] },
+    nowMs,
+  });
+  assert.deepEqual(modelNoPeers.peers, []);
+  const emptyLayout = Layout.computeLayout(modelNoPeers, "topic", { hostCoat: "border-collie" });
+  assert.deepEqual(emptyLayout.peerNodes, [], "0 peers must produce 0 visitor peerNodes");
+
+  // 4. Spatial layout: online in visitor meadow, offline at fence strip, zero overlap with sheep/camps/mailbox/peers
+  const busyModel = Store.computePastureModel({
+    superSnap: {
+      workers: [
+        { name: "w1", label: "羊1", kind: "claude", status: "working", topic: "话题A", machine: "" },
+        { name: "w2", label: "羊2", kind: "codex", status: "working", topic: "话题B", machine: "remote-1" },
+        { name: "w3", label: "羊3", kind: "agy", status: "idle", topic: "话题C", machine: "" },
+      ],
+      machines: [
+        { id: "", name: "本机", local: true, online: true },
+        { id: "remote-1", name: "远端机", local: false, online: true },
+      ],
+      entries: [],
+      pending: [],
+    },
+    stateSnap: { agents: [] },
+    peersSnap,
+    nowMs,
+  });
+
+  for (const mode of ["topic", "machine"]) {
+    const lay = Layout.computeLayout(busyModel, mode, { hostCoat: "border-collie" });
+    assert.equal(lay.peerNodes.length, 3);
+    const aliceNode = lay.peerNodes.find((n) => n.id === "alice");
+    const bobNode = lay.peerNodes.find((n) => n.id === "bob");
+    assert.ok(aliceNode && aliceNode.online && aliceNode.roamRx > 0, "Online peer should roam in visitor zone");
+    assert.ok(bobNode && !bobNode.online && bobNode.roamRx === 0, "Offline peer should rest quietly with 0 roam radius");
+    assert.notEqual(aliceNode.coatId, "border-collie", "Visitor peer coat prefers distinct coat from host Collie");
+
+    for (const pn of lay.peerNodes) {
+      const distMb = Math.hypot(pn.x - lay.mailbox.footX, pn.y - lay.mailbox.footY);
+      assert.ok(distMb >= 120, `Peer ${pn.id} in ${mode} mode must clear mailbox (dist=${distMb.toFixed(1)})`);
+      for (const sn of lay.sheepNodes) {
+        const distSheep = Math.hypot(pn.x - sn.x, pn.y - sn.y);
+        assert.ok(distSheep >= 80, `Peer ${pn.id} in ${mode} mode must not overlap sheep ${sn.key} (dist=${distSheep.toFixed(1)})`);
+      }
+    }
+    for (let i = 0; i < lay.peerNodes.length; i++) {
+      for (let j = i + 1; j < lay.peerNodes.length; j++) {
+        const a = lay.peerNodes[i];
+        const b = lay.peerNodes[j];
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        assert.ok(dist >= 34, `Peers ${a.id} and ${b.id} must not stack (dist=${dist.toFixed(1)})`);
+      }
+    }
+  }
+
+  // 5. Manual DM sending: strict isTrusted guard, body validation, exact native endpoint & payload
+  const prevFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ ok: true, msg_id: "pm_99", status: "delivered", created_at: "2026-12-18T10:01:00Z" }),
+    };
+  };
+  try {
+    await assert.rejects(
+      () => Actions.sendPeerMessage({ isTrusted: false }, "alice", "hello"),
+      /仅接受页面真实点击/,
+      "Untrusted event must be rejected"
+    );
+    await assert.rejects(
+      () => Actions.sendPeerMessage({ isTrusted: true }, "alice", "   "),
+      /请输入私信内容/,
+      "Empty body must be rejected"
+    );
+    await assert.rejects(
+      () => Actions.sendPeerMessage({ isTrusted: true }, "alice", "x".repeat(16001)),
+      /16 KB/,
+      "Oversized body must be rejected"
+    );
+    assert.equal(fetchCalls.length, 0, "Rejected calls must never hit network");
+
+    const res = await Actions.sendPeerMessage({ isTrusted: true }, "alice", "中午一起吃狗粮吗？");
+    assert.equal(res.msg_id, "pm_99");
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, "../../api/super/peers/alice/send");
+    assert.equal(fetchCalls[0].init.method, "POST");
+    const sentBody = JSON.parse(fetchCalls[0].init.body);
+    assert.deepEqual(sentBody, { kind: "fyi", body: "中午一起吃狗粮吗？", confirm: true });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  // 6. Drawer peer DM modal XSS & safe Markdown rendering + manual-only send verification
+  const makeNode = (tag) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      children: [],
+      textContent: "",
+      value: "",
+      placeholder: "",
+      disabled: false,
+      rows: 2,
+      dataset: {},
+      style: {},
+      className: "",
+      classList: {
+        add: (...cs) => cs.forEach((c) => { if (c) classes.add(c); }),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      append(...xs) {
+        for (const x of xs) {
+          if (x === null || x === undefined) continue;
+          if (typeof x === "string") {
+            node.children.push({ tagName: "#TEXT", textContent: x, children: [] });
+          } else {
+            node.children.push(x);
+          }
+        }
+      },
+      appendChild(x) { node.append(x); return x; },
+      replaceChildren(...xs) { node.children = []; node.append(...xs); },
+      addEventListener(t, fn) {
+        if (!listeners.has(t)) listeners.set(t, []);
+        listeners.get(t).push(fn);
+      },
+      dispatchEvent(ev) {
+        const e = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...ev };
+        for (const fn of listeners.get(ev.type) || []) fn(e);
+        return e;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 420, height: 500, right: 420, bottom: 500 }),
+      scrollTo() {},
+    };
+    return node;
+  };
+  const walkText = (n) => {
+    if (!n) return "";
+    let s = n.textContent || "";
+    for (const c of n.children || []) s += walkText(c);
+    return s;
+  };
+  const walkAll = (n, out = []) => {
+    if (!n) return out;
+    out.push(n);
+    for (const c of n.children || []) walkAll(c, out);
+    return out;
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = {
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => ({ tagName: "#TEXT", textContent: String(t ?? ""), children: [] }),
+    createDocumentFragment: () => makeNode("#FRAGMENT"),
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {} };
+
+  const xssName = "<script>alert('name')</script>小柴";
+  const xssBody = "你好 <img src=x onerror=alert(1)> 以及 [点我](javascript:alert(2)) 和 **安全加粗**";
+  let markedReadPeer = "";
+  const mockStore = {
+    getModel: () => ({
+      ...modelWithPeers,
+      peers: [{ ...modelWithPeers.peers[0], name: xssName }],
+    }),
+    markPeerRead: (pid) => { markedReadPeer = pid; },
+    recordPeerLatestMessage: () => {},
+    setOpenTopicKey: () => {},
+  };
+  const dmSent = [];
+  const mockActions = {
+    fetchPeerMessages: async () => ({
+      peer: { id: "alice", name: xssName, status: "active" },
+      total: 1,
+      has_more: false,
+      messages: [
+        { msg_id: "m_xss", direction: "in", kind: "fyi", body: xssBody, created_at: "2026-12-18T09:56:00Z" },
+      ],
+    }),
+    sendPeerMessage: async (ev, pid, text) => {
+      if (!ev || ev.isTrusted !== true) throw new Error("untrusted");
+      dmSent.push({ pid, text });
+      return { msg_id: "m_out_1", status: "delivered", created_at: "2026-12-18T10:02:00Z" };
+    },
+  };
+
+  try {
+    const root = makeNode("div");
+    const titleEl = makeNode("h2");
+    const subEl = makeNode("div");
+    const extraEl = makeNode("span");
+    const bodyEl = makeNode("div");
+    const footEl = makeNode("div");
+    const d = Drawer.createDrawer({
+      root,
+      arrowEl: makeNode("div"),
+      titleEl,
+      subEl,
+      extraEl,
+      bodyEl,
+      footEl,
+      store: mockStore,
+      actions: mockActions,
+      toast: () => {},
+    });
+
+    assert.equal(Drawer.isWidenableViewType("peer"), true, "Peer DM popover must support widening");
+    d.open("peer", "alice", { anchor: { x: 320, y: 500 } });
+    assert.equal(markedReadPeer, "alice", "Opening peer DM must mark peer read");
+    await new Promise((r) => setTimeout(r, 15));
+
+    const allBodyNodes = walkAll(bodyEl);
+    assert.equal(allBodyNodes.some((n) => n.tagName === "SCRIPT" || n.tagName === "IMG"), false, "XSS tags must never become DOM elements");
+    const mdNode = allBodyNodes.find((n) => n.className === "md-body");
+    assert.ok(mdNode, "Peer DM message must render via safe Markdown container");
+    const renderedHtml = String(mdNode.innerHTML || "");
+    assert.ok(renderedHtml.includes("<strong>安全加粗</strong>"), "Safe Markdown bold must render cleanly");
+    assert.ok(renderedHtml.includes("&lt;img"), "Raw HTML tags must be entity-escaped");
+    assert.equal(/<script\b|<img\b|href\s*=\s*["']?\s*javascript:/i.test(renderedHtml), false, "XSS tags and javascript: links must be neutralized");
+    assert.ok(walkText(titleEl).includes(xssName), "Peer name must render literally via textContent");
+
+    // Manual send only: untrusted click is ignored, trusted click sends once
+    const ta = walkAll(footEl).find((n) => n.tagName === "TEXTAREA");
+    const sendBtn = walkAll(footEl).find((n) => n.tagName === "BUTTON");
+    assert.ok(ta && sendBtn, "DM composer textarea and send button must exist");
+    ta.value = "手动问候一声！";
+    ta.dispatchEvent({ type: "input" });
+    sendBtn.dispatchEvent({ type: "click", isTrusted: false });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(dmSent.length, 0, "Untrusted click must never send peer DM");
+
+    sendBtn.dispatchEvent({ type: "click", isTrusted: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(dmSent.length, 1, "Trusted click must send peer DM once");
+    assert.deepEqual(dmSent[0], { pid: "alice", text: "手动问候一声！" });
+    d.close();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+
+  // 7. Zero innerHTML guard across all modified JS files
+  for (const rel of ["static/actions.js", "static/store.js", "static/layout.js", "static/renderer.js", "static/drawer.js", "static/app.js"]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert.equal(/\.\s*innerHTML\b/.test(src), false, `${rel} must never use .innerHTML`);
+  }
+});
+
+test("R23: Full historical topics in 羊圈 default list — /api/super/topics merge, dedup, zero meadow pollution, time-range filter, pagination & cold hydration", async () => {
+  const nowMs = Date.parse("2026-12-18T18:00:00+08:00");
+  const isoAgo = (ms) => new Date(nowMs - ms).toISOString();
+  const HOUR = 3600 * 1000;
+  const DAY = 24 * HOUR;
+
+  // 1. normalizeAllHistoryTopics filters blanks/__free__, deduplicates, and sorts descending
+  const norm = store.normalizeAllHistoryTopics({
+    topics: [
+      { topic: "", entries: 447, workers: 0, timers: 0, pinned: false, last_at: isoAgo(1000) },
+      { topic: "   ", entries: 10, last_at: isoAgo(2000) },
+      { topic: "__free__", entries: 5, last_at: isoAgo(3000) },
+      { topic: "示例历史归档Alpha", entries: 22, workers: 3, timers: 0, pinned: false, last_at: isoAgo(26 * HOUR) },
+      { topic: "示例历史归档Alpha", entries: 20, workers: 2, timers: 0, pinned: false, last_at: isoAgo(48 * HOUR) },
+      { topic: "古老归档话题", entries: 4, workers: 0, timers: 0, pinned: true, last_at: isoAgo(45 * DAY) },
+    ],
+  });
+  assert.equal(norm.length, 2, "Must ignore blank/__free__ and deduplicate identical topics");
+  assert.equal(norm[0].title, "示例历史归档Alpha");
+  assert.equal(norm[0].entryCount, 22);
+  assert.equal(norm[0].isArchive, true);
+  assert.equal(norm[0].stateLabel, "历史归档");
+  assert.equal(norm[1].title, "古老归档话题");
+  assert.equal(norm[1].pinned, true);
+
+  // 2. computePastureModel merges /api/super + 65 cold historical topics without polluting meadowTopics / allPens
+  const coldList = [];
+  for (let i = 1; i <= 65; i++) {
+    coldList.push({
+      topic: i === 12 ? "示例历史归档Alpha" : `历史冷话题-${String(i).padStart(2, "0")}`,
+      entries: 5 + i,
+      workers: i % 3,
+      timers: 0,
+      pinned: false,
+      last_at: i <= 10 ? isoAgo(12 * HOUR + i * 60000) : (i <= 25 ? isoAgo(3 * DAY + i * 60000) : (i <= 45 ? isoAgo(15 * DAY + i * 60000) : isoAgo(40 * DAY + i * 60000))),
+    });
+  }
+  const allTopicsSnap = {
+    topics: [
+      { topic: "主草原活跃话题", entries: 99, workers: 4, timers: 0, pinned: false, last_at: isoAgo(5 * 60000) },
+      { topic: "近期羊圈话题", entries: 42, workers: 1, timers: 0, pinned: true, last_at: isoAgo(10 * HOUR) },
+      ...coldList,
+    ],
+  };
+
+  const superSnap = {
+    router: { alive: true, status: "idle" },
+    pinned_topics: ["近期羊圈话题"],
+    topics: [
+      { topic: "主草原活跃话题", root_id: "e100", preview: "正在执行", latest_at: isoAgo(5 * 60000) },
+      { topic: "近期羊圈话题", root_id: "e90", preview: "近期已停工", latest_at: isoAgo(10 * HOUR), pinned: true },
+    ],
+    workers: [
+      { name: "w-live", status: "working", kind: "claude", topic: "主草原活跃话题" },
+    ],
+    entries: [
+      { id: "e90", role: "collie", topic: "近期羊圈话题", at: isoAgo(10 * HOUR), text: "近期羊圈完整汇报" },
+    ],
+  };
+
+  const m = store.computePastureModel({
+    superSnap,
+    stateSnap: { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] },
+    allTopicsSnap,
+    nowMs,
+  });
+
+  assert.equal(m.meadowTopics.length, 1, "Cold historical topics must NEVER pollute main meadow sheep count");
+  assert.equal(m.allPens.length, 2, "allPens must stay strictly scoped to /api/super live/recent topics");
+  assert.equal(m.barnTopics.length, 66, "Barn must include 1 recent barn topic + 65 cold historical topics (deduped against meadow)");
+  assert.equal(m.counts.barn, 66);
+  assert.equal(m.counts.barnRecentTopics, 1);
+  assert.equal(m.counts.barnArchiveTopics, 65);
+  assert.equal(m.counts.allTopicsTotal, 67);
+
+  // Recent barn topic retains live metadata (pinned, preview, !isArchive) AND gets enriched entryCount
+  const recentRow = m.barnTopics.find((t) => t.key === "近期羊圈话题");
+  assert.ok(recentRow);
+  assert.equal(Boolean(recentRow.isArchive), false, "Recent /api/super topic must not be overwritten as cold archive");
+  assert.equal(recentRow.pinned, true);
+  assert.equal(recentRow.preview, "近期已停工");
+  assert.equal(recentRow.entryCount, 42);
+  assert.equal(m.barnTopics[0].key, "近期羊圈话题", "Pinned recent topic should lead barn list");
+
+  // Cold topic '示例历史归档Alpha' is present in default barn list with archive badge
+  const alphaTopic = m.barnTopics.find((t) => t.key === "示例历史归档Alpha");
+  assert.ok(alphaTopic, "Cold topic 示例历史归档Alpha must appear in default barn list");
+  assert.equal(alphaTopic.isArchive, true);
+  assert.equal(alphaTopic.stateLabel, "历史归档");
+  assert.equal(alphaTopic.entryCount, 17);
+
+  // Reverse-chronological order among non-pinned barn topics
+  const nonPinned = m.barnTopics.filter((t) => !t.pinned);
+  for (let i = 1; i < nonPinned.length; i++) {
+    assert.ok(nonPinned[i - 1].latestMsgMs >= nonPinned[i].latestMsgMs, "Cold topics must be sorted by last_at descending");
+  }
+
+  // 3. Time-range filter covers all / 24h / 7d / 30d / older cleanly
+  assert.equal(store.filterBarnTopicsByRange(m.barnTopics, "all", nowMs).length, 66);
+  assert.equal(store.filterBarnTopicsByRange(m.barnTopics, "24h", nowMs).length, 11); // 1 recent (10h) + 10 cold (12h+)
+  assert.equal(store.filterBarnTopicsByRange(m.barnTopics, "7d", nowMs).length, 26);  // 11 + 15 cold (3d+)
+  assert.equal(store.filterBarnTopicsByRange(m.barnTopics, "30d", nowMs).length, 46); // 26 + 20 cold (15d+)
+  assert.equal(store.filterBarnTopicsByRange(m.barnTopics, "older", nowMs).length, 20); // 20 cold (40d+)
+
+  // 4. aggregateSearchHistoryTopics with excludeKeys avoids title duplicates while keeping body-only hits in cold topics
+  const searchPayload = {
+    query: "Alpha",
+    results: [
+      { id: "e5461", kind: "entry", topic: "示例历史归档Alpha", role: "user", at: isoAgo(26 * HOUR), snippet: "标题已命中", score: 10 },
+      { id: "e5001", kind: "entry", topic: "历史冷话题-50", role: "collie", at: isoAgo(40 * DAY), snippet: "正文里提到了 Alpha 归档", score: 8 },
+    ],
+  };
+  const bodyOnly = store.aggregateSearchHistoryTopics(searchPayload, m, "Alpha", {
+    maxItems: 20,
+    excludeKeys: new Set(["示例历史归档Alpha"]),
+  });
+  assert.equal(bodyOnly.length, 1, "Title-matched cold topic must be deduped via excludeKeys while body-only hit remains");
+  assert.equal(bodyOnly[0].key, "历史冷话题-50");
+
+  // 5. Barn drawer DOM test: default full list, pagination (>50), time-range pills, XSS safety & click-to-hydrate
+  const makeNode = (tag) => {
+    const cls = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    let _className = "";
+    const node = {
+      nodeType: 1,
+      tagName: String(tag || "div").toUpperCase(),
+      get className() { return _className; },
+      set className(v) {
+        _className = String(v || "");
+        cls.clear();
+        for (const c of _className.split(/\s+/)) if (c) cls.add(c);
+      },
+      dataset: {},
+      style: {},
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      textContent: "",
+      value: "",
+      title: "",
+      isConnected: true,
+      classList: {
+        add: (...xs) => { for (const x of xs) if (x) cls.add(x); _className = [...cls].join(" "); },
+        remove: (...xs) => { for (const x of xs) cls.delete(x); _className = [...cls].join(" "); },
+        toggle: (x, f) => {
+          const on = f === undefined ? !cls.has(x) : Boolean(f);
+          if (on) cls.add(x); else cls.delete(x);
+          _className = [...cls].join(" ");
+          return on;
+        },
+        contains: (x) => cls.has(x),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (t, fn) => {
+        if (!listeners.has(t)) listeners.set(t, []);
+        listeners.get(t).push(fn);
+      },
+      dispatchEvent: (ev) => {
+        const evt = { preventDefault() {}, stopPropagation() {}, ...ev };
+        for (const fn of (listeners.get(evt.type) || [])) fn(evt);
+        return evt;
+      },
+      append: (...xs) => {
+        for (const x of xs) {
+          if (x && x._isFrag) node.children.push(...x.children);
+          else if (x) { x.parentNode = node; x.parentElement = node; node.children.push(x); }
+        }
+      },
+      appendChild: (x) => { node.append(x); return x; },
+      replaceChildren: (...xs) => { node.children = []; node.append(...xs); },
+      remove: () => {
+        if (node.parentNode) {
+          const idx = node.parentNode.children.indexOf(node);
+          if (idx >= 0) node.parentNode.children.splice(idx, 1);
+          node.parentNode = null;
+        }
+      },
+      querySelector: (sel) => {
+        const c = sel.startsWith(".") ? sel.slice(1) : "";
+        const walk = (n) => {
+          for (const ch of (n.children || [])) {
+            if (c && String(ch.className || "").split(/\s+/).includes(c)) return ch;
+            const hit = walk(ch);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(node);
+      },
+      querySelectorAll: (sel) => {
+        const out = [];
+        const c = sel.startsWith(".") ? sel.slice(1) : "";
+        const walk = (n) => {
+          for (const ch of (n.children || [])) {
+            if (c && String(ch.className || "").split(/\s+/).includes(c)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(node);
+        return out;
+      },
+      contains: (t) => t === node || node.children.some((c) => c && typeof c.contains === "function" && c.contains(t)),
+      scrollTo: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800 }),
+    };
+    return node;
+  };
+  const collectText = (n) => {
+    if (!n) return "";
+    if (typeof n === "string") return n;
+    return [n.textContent || "", n.innerHTML || "", ...(n.children || []).map(collectText)].join(" ");
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRAF = globalThis.requestAnimationFrame;
+  globalThis.document = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    activeElement: null,
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? "") }),
+    createDocumentFragment: () => ({ _isFrag: true, children: [], append(...xs) { this.children.push(...xs); }, appendChild(x) { this.children.push(x); return x; } }),
+    getElementById: () => null,
+  };
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {} };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+
+  try {
+    const liveStore = store.createLiveStore({ storage: null, now: () => nowMs });
+    liveStore.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+    liveStore.state.superSnap = superSnap;
+    liveStore.state.allTopicsSnap = {
+      topics: [
+        ...allTopicsSnap.topics,
+        { topic: "<img src=x onerror=alert(1)>恶意话题", entries: 3, last_at: isoAgo(11 * HOUR) },
+      ],
+    };
+    liveStore.recompute("seed-all");
+
+    const rootEl = makeNode("div");
+    rootEl.parentElement = makeNode("div");
+    const titleEl = makeNode("h2");
+    const subEl = makeNode("div");
+    const extraEl = makeNode("span");
+    const bodyEl = makeNode("div");
+    const footEl = makeNode("div");
+    const hydratedCalls = [];
+
+    const barnDrawer = drawer.createDrawer({
+      root: rootEl,
+      arrowEl: makeNode("div"),
+      titleEl,
+      subEl,
+      extraEl,
+      bodyEl,
+      footEl,
+      closeBtn: makeNode("button"),
+      storage: null,
+      store: liveStore,
+      actions: {
+        fetchTopicView: async (topicTitle) => {
+          hydratedCalls.push(topicTitle);
+          return {
+            topic: { topic: topicTitle, latest_at: isoAgo(26 * HOUR) },
+            entries: [{ id: "e5461", role: "user", topic: topicTitle, at: isoAgo(26 * HOUR), text: "冷话题完整对话恢复成功" }],
+          };
+        },
+        searchSuperHistory: async () => ({ query: "", results: [], total: 0 }),
+      },
+      toast: () => {},
+    });
+
+    barnDrawer.open("barn", "", { anchor: { x: 400, y: 200 } });
+    assert.ok(collectText(subEl).includes("67"), "Barn header must reflect full 67 historical topics");
+    assert.equal(bodyEl.querySelectorAll(".barn-archive-row").length, 49, "Initial page must render 1 recent + 49 archive = 50 items");
+    const moreBtn = bodyEl.querySelector(".barn-more-btn");
+    assert.ok(moreBtn && collectText(moreBtn).includes("17"), "Pagination button must show remaining 17 topics");
+
+    // Click '显示更多' to reveal remaining topics
+    moreBtn.dispatchEvent({ type: "click" });
+    assert.equal(bodyEl.querySelectorAll(".barn-archive-row").length, 66, "All 66 archive topics must be browsable without searching");
+    assert.equal(bodyEl.querySelector(".barn-more-btn"), null, "Pagination button disappears once all topics are shown");
+
+    // XSS safety: malicious topic name rendered via textContent, zero IMG nodes
+    assert.ok(collectText(bodyEl).includes("<img src=x onerror=alert(1)>恶意话题"));
+    const allNodes = [];
+    const walkNodes = (n) => { for (const c of (n.children || [])) { allNodes.push(c); walkNodes(c); } };
+    walkNodes(bodyEl);
+    assert.equal(allNodes.some((n) => n.tagName === "IMG" || n.tagName === "SCRIPT"), false);
+
+    // Time-range pill click ('older') filters list accurately
+    const olderPill = bodyEl.querySelectorAll(".barn-range-pill").find((b) => b.dataset.range === "older");
+    assert.ok(olderPill);
+    olderPill.dispatchEvent({ type: "click" });
+    assert.equal(bodyEl.querySelectorAll(".barn-archive-row").length, 20, "'更早' pill must filter to 20 topics >30d old");
+
+    // Switch back to 'all', click '示例历史归档Alpha' row -> hydrates full history via /api/super/topics/view
+    const allPill = bodyEl.querySelectorAll(".barn-range-pill").find((b) => b.dataset.range === "all");
+    allPill.dispatchEvent({ type: "click" });
+    const alphaRow = bodyEl.querySelectorAll(".barn-archive-row").find((b) => collectText(b).includes("示例历史归档Alpha"));
+    assert.ok(alphaRow, "示例历史归档Alpha must be visible in default barn list");
+    alphaRow.dispatchEvent({ type: "click" });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(hydratedCalls, ["示例历史归档Alpha"]);
+    assert.ok(collectText(bodyEl).includes("冷话题完整对话恢复成功"));
+    assert.equal(liveStore.getModel().meadowTopics.length, 1, "Opening cold topic from barn must never pollute meadow sheep count");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRAF;
+  }
+});
+
+test("PR #8 review fixes: CSS vars & barn clipping, peer spacing, DM race/unread/no-local-probe, peer revocation & barn summary", async () => {
+  const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const Store = store;
+  const Layout = layout;
+  const Markdown = markdown;
+  const Drawer = drawer;
+
+  // 1. CSS hygiene: zero undefined CSS custom properties + dark-mode contrast + barn clipping guards
+  const css = fs.readFileSync(path.join(ROOT, "static/style.css"), "utf8");
+  const definedVars = new Set(Array.from(css.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g), (m) => m[1]));
+  const undefinedVars = Array.from(css.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g), (m) => m[1]).filter(
+    (name) => !definedVars.has(name)
+  );
+  assert.deepEqual(undefinedVars, [], `style.css must have zero undefined CSS custom properties, found: ${undefinedVars.join(", ")}`);
+  assert.match(css, /\.barn-range-pill\.active\s*\{[^}]*color:\s*var\(--on-accent\)/, ".barn-range-pill.active must use var(--on-accent)");
+  assert.match(css, /\.btn\.barn-archive-row\s*\{[^}]*height:\s*auto[^}]*min-height:\s*44px[^}]*justify-content:\s*flex-start[^}]*align-items:\s*stretch/s);
+  assert.match(css, /\.barn-autopen-bar\s*\{[^}]*flex-shrink:\s*0/s, ".barn-autopen-bar must set flex-shrink: 0");
+  assert.match(css, /\.popover-body\s*>\s*\*\s*\{[^}]*flex-shrink:\s*0/s, ".popover-body direct children must not shrink");
+
+  // 2. Peer layout: 2 online + 1 offline peers stay well-separated and clear of trough & sheep,
+  // with online[0] and offline[0] horizontally staggered so unread bubbles never cover offline peers
+  assert.ok(Layout.PEER_VISITOR_SLOTS[0].x >= 290, `First online peer slot x (${Layout.PEER_VISITOR_SLOTS[0].x}) must be >= 290`);
+  assert.ok(Layout.PEER_OFFLINE_SLOTS[0].x >= 480, `First offline peer slot x (${Layout.PEER_OFFLINE_SLOTS[0].x}) must be >= 480`);
+  assert.ok(
+    Math.abs(Layout.PEER_OFFLINE_SLOTS[0].x - Layout.PEER_VISITOR_SLOTS[0].x) >= 150,
+    `First online (${Layout.PEER_VISITOR_SLOTS[0].x}) and offline (${Layout.PEER_OFFLINE_SLOTS[0].x}) peer slots must be horizontally staggered`
+  );
+
+  // Speech bubble horizontal viewport clamp prevents left/right clipping under 1440x900 viewport
+  const cam1440 = camera.createCamera({ worldW: Layout.WORLD_W, worldH: Layout.WORLD_H });
+  cam1440.setViewport(1440, 900);
+  cam1440.fitWorld(false);
+  const visLeft = Math.max(0, cam1440.screenToWorld(0, 0).x);
+  const visRight = Math.min(Layout.WORLD_W, cam1440.screenToWorld(1440, 0).x);
+  const wideBubbleW = 280;
+  const clampedLeftBx = rendererMod.clampBubbleX(Layout.PEER_VISITOR_SLOTS[0].x, wideBubbleW, visLeft, visRight, 12);
+  assert.ok(clampedLeftBx >= visLeft + 12, `Bubble left (${clampedLeftBx}) must stay >= visLeft + 12 (${visLeft + 12})`);
+  assert.ok(cam1440.worldToScreen(clampedLeftBx, 740).x >= 0, "Bubble left edge must never clip past 1440x900 canvas left bound");
+  const extremeLeftBx = rendererMod.clampBubbleX(120, wideBubbleW, visLeft, visRight, 12);
+  assert.ok(extremeLeftBx >= visLeft + 12, `Extreme-left bubble (${extremeLeftBx}) must clamp to >= visLeft + 12 (${visLeft + 12})`);
+  const extremeRightBx = rendererMod.clampBubbleX(1850, wideBubbleW, visLeft, visRight, 12);
+  assert.ok(extremeRightBx + wideBubbleW <= visRight - 12, `Extreme-right bubble right edge (${extremeRightBx + wideBubbleW}) must clamp to <= visRight - 12 (${visRight - 12})`);
+
+  const peerNodes = Layout.computePeerNodes(
+    [
+      { id: "p_on_1", name: "小柴一号", online: true, status: "active" },
+      { id: "p_on_2", name: "二哈二号", online: true, status: "active" },
+      { id: "p_off_1", name: "布偶离线", online: false, status: "active" },
+    ],
+    {
+      sheepNodes: [{ x: 560, y: 878 }, { x: 455, y: 718 }],
+      islands: [],
+      hostCoat: "border-collie",
+    }
+  );
+  assert.equal(peerNodes.length, 3);
+  assert.ok(peerNodes[0].x >= 290, `First online peer node x (${peerNodes[0].x}) must stay >= 290`);
+  assert.ok(
+    Math.abs(peerNodes[2].x - peerNodes[0].x) >= 150,
+    `First online (${peerNodes[0].x}) and first offline (${peerNodes[2].x}) peer nodes must stay in distinct columns`
+  );
+  for (const pn of peerNodes) {
+    assert.ok(pn.y >= 742, `Peer ${pn.id} y=${pn.y} must stay clear below water-trough (y=657)`);
+  }
+  for (let i = 0; i < peerNodes.length; i++) {
+    for (let j = i + 1; j < peerNodes.length; j++) {
+      const dx = Math.abs(peerNodes[i].x - peerNodes[j].x);
+      const dy = Math.abs(peerNodes[i].y - peerNodes[j].y);
+      const ell = Math.hypot(dx / 120, dy / 64);
+      assert.ok(ell >= 0.95, `Peers ${peerNodes[i].id} and ${peerNodes[j].id} overlap too closely (dx=${dx.toFixed(1)}, dy=${dy.toFixed(1)})`);
+    }
+  }
+
+  // 3. Self-sent outbound DM never triggers false unread via last_active_at fallback
+  const nowMs = Date.parse("2026-12-18T10:00:00Z");
+  const modelOut = Store.computePastureModel({
+    superSnap: { workers: [], entries: [], pending: [] },
+    stateSnap: { agents: [] },
+    peersSnap: {
+      enabled: true,
+      peers: [
+        {
+          id: "alice",
+          name: "Alice 的小柴",
+          status: "active",
+          link_mode: "push",
+          last_ok_at: "2026-12-18T09:58:00Z",
+          last_active_at: "2026-12-18T09:59:30Z",
+        },
+      ],
+    },
+    peerLastRead: { alice: Date.parse("2026-12-18T09:55:00Z") },
+    peerLatestMessages: {
+      alice: {
+        msg_id: "m_out_1",
+        direction: "out",
+        kind: "fyi",
+        body: "我自己刚发的消息",
+        created_at: "2026-12-18T09:59:30Z",
+      },
+    },
+    nowMs,
+  });
+  assert.equal(modelOut.peers[0].hasUnread, false, "Outbound self-sent DM must NOT trigger hasUnread via last_active_at");
+
+  // 4. Markdown local media guard: allowLocalMedia: false blocks local image extraction & fetchImageBlobUrl
+  const fakeDom = () => {
+    const makeEl = (tag) => {
+      const node = {
+        tagName: String(tag).toUpperCase(),
+        className: "",
+        textContent: "",
+        innerHTML: "",
+        title: "",
+        value: "",
+        disabled: false,
+        placeholder: "",
+        style: {},
+        dataset: {},
+        attrs: {},
+        children: [],
+        parentNode: null,
+        listeners: {},
+        isConnected: true,
+        classList: {
+          _set: new Set(),
+          add(...c) { c.forEach((x) => this._set.add(x)); },
+          remove(...c) { c.forEach((x) => this._set.delete(x)); },
+          toggle(c, f) { if (f === undefined) { if (this._set.has(c)) this._set.delete(c); else this._set.add(c); } else if (f) this._set.add(c); else this._set.delete(c); },
+          contains(c) { return this._set.has(c); },
+        },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k] || null; },
+        appendChild(ch) { ch.parentNode = this; this.children.push(ch); return ch; },
+        append(...chs) { chs.forEach((c) => this.appendChild(typeof c === "string" ? { tagName: "#TEXT", textContent: c, children: [] } : c)); },
+        replaceChildren(...chs) { this.children = []; this.append(...chs); },
+        addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+        dispatchEvent(ev) {
+          for (const fn of (this.listeners[ev.type] || [])) fn(ev);
+        },
+        querySelectorAll(sel) {
+          const out = [];
+          const cls = sel.startsWith(".") ? sel.slice(1) : null;
+          const walk = (n) => {
+            for (const c of (n.children || [])) {
+              const classes = String(c.className || "").split(/\s+/).filter(Boolean);
+              if (cls ? classes.includes(cls) : c.tagName === sel.toUpperCase()) out.push(c);
+              walk(c);
+            }
+          };
+          walk(this);
+          return out;
+        },
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        contains(target) {
+          let cur = target;
+          while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+          return false;
+        },
+        focus() {},
+        blur() {},
+        getBoundingClientRect() { return { left: 0, top: 0, width: 420, height: 420, right: 420, bottom: 420 }; },
+      };
+      return node;
+    };
+    return makeEl;
+  };
+  const makeEl = fakeDom();
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRAF = globalThis.requestAnimationFrame;
+  globalThis.document = {
+    body: makeEl("body"),
+    createElement: makeEl,
+    createElementNS: (_ns, t) => makeEl(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? ""), children: [] }),
+    createDocumentFragment: () => ({ _isFrag: true, children: [], append(...xs) { this.children.push(...xs); }, appendChild(x) { this.children.push(x); return x; } }),
+    getElementById: () => null,
+    activeElement: null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = { innerWidth: 1440, innerHeight: 900, addEventListener() {} };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+
+  try {
+    let probeCalls = 0;
+    const mdBox = makeEl("div");
+    Markdown.renderMarkdownInto(mdBox, "看看这张图 /tmp/secret.png\n\n[附件: /Users/test/private.png]", {
+      allowLocalMedia: false,
+      fetchImageBlobUrl: async () => { probeCalls++; return "blob:evil"; },
+    });
+    assert.equal(probeCalls, 0, "allowLocalMedia:false must never call fetchImageBlobUrl");
+    assert.equal(mdBox.querySelectorAll(".md-gallery").length, 0, "allowLocalMedia:false must not render .md-gallery");
+
+    // 5. Drawer peer DM: no local image probe, cross-view send race safety, markPeerRead on send/load, & peer revocation in refreshIfOpen
+    const liveStore = Store.createLiveStore({ storage: null, now: () => nowMs });
+    liveStore.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+    liveStore.state.superSnap = { workers: [], entries: [], pending: [] };
+    liveStore.state.peersSnap = {
+      enabled: true,
+      hub_name: "本机边牧",
+      peers: [
+        { id: "alice", name: "Alice", status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:58:00Z" },
+        { id: "bob", name: "Bob", status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:58:00Z" },
+      ],
+    };
+    liveStore.recompute("seed-peers");
+
+    let resolveSend = null;
+    const fetchCalls = [];
+    const imageFetchCalls = [];
+    const root = makeEl("div");
+    root.parentElement = makeEl("div");
+    const titleEl = makeEl("div");
+    const subEl = makeEl("div");
+    const extraEl = makeEl("div");
+    const bodyEl = makeEl("div");
+    const footEl = makeEl("div");
+
+    const peerDrawer = Drawer.createDrawer({
+      root,
+      arrowEl: makeEl("div"),
+      titleEl,
+      subEl,
+      extraEl,
+      bodyEl,
+      footEl,
+      closeBtn: makeEl("button"),
+      storage: null,
+      store: liveStore,
+      actions: {
+        fetchImageBlobUrl: async (p) => { imageFetchCalls.push(p); return "blob:never"; },
+        fetchPeerMessages: async (pid) => {
+          fetchCalls.push(pid);
+          return {
+            peer: { id: pid, name: pid === "alice" ? "Alice" : "Bob", status: "active" },
+            messages: [
+              {
+                msg_id: `msg_${pid}_1`,
+                direction: "in",
+                kind: "fyi",
+                body: `来自 ${pid} 的探测 /etc/hosts.png`,
+                created_at: "2026-12-18T09:59:00Z",
+              },
+            ],
+            total: 1,
+            has_more: false,
+          };
+        },
+        sendPeerMessage: async () => new Promise((res) => { resolveSend = res; }),
+      },
+      toast: () => {},
+    });
+
+    peerDrawer.open("peer", "alice", { anchor: { x: 300, y: 400 } });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(imageFetchCalls.length, 0, "Peer DM rendering must NEVER probe local /api/file images");
+    assert.equal(liveStore.getModel().peers.find((p) => p.id === "alice").hasUnread, false, "loadPeerMessages must mark open peer read");
+
+    // Start sending to Alice, then switch to Bob BEFORE Alice's send resolves
+    const taAlice = footEl.querySelector(".peer-dm-input");
+    const sendBtnAlice = footEl.querySelector(".peer-dm-send");
+    taAlice.value = "你好 Alice";
+    taAlice.dispatchEvent({ type: "input" });
+    sendBtnAlice.dispatchEvent({ type: "click", isTrusted: true });
+
+    const collectText = (n) => {
+      if (!n) return "";
+      let s = String(n.textContent || "");
+      for (const c of (n.children || [])) s += collectText(c);
+      return s;
+    };
+
+    // Switch to Bob while Alice's send is in-flight
+    peerDrawer.open("peer", "bob", { anchor: { x: 360, y: 400 } });
+    await new Promise((r) => setTimeout(r, 15));
+    const fetchCountBeforeResolve = fetchCalls.length;
+    assert.ok(collectText(titleEl).includes("Bob"), "Drawer must now show Bob");
+
+    // Resolve Alice's in-flight send
+    resolveSend({ msg_id: "sent_alice_1", status: "delivered", created_at: "2026-12-18T10:00:00Z" });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(collectText(titleEl).includes("Bob"), "Stale Alice send resolve must not overwrite Bob popover");
+    assert.equal(fetchCalls.length, fetchCountBeforeResolve, "Stale Alice send resolve must not trigger loadPeerMessages('alice')");
+    assert.equal(liveStore.getModel().peers.find((p) => p.id === "alice").hasUnread, false, "Completed outbound send to Alice must keep hasUnread=false");
+
+    // Revoke Bob while Bob's popover is open -> refreshIfOpen updates header and disables composer
+    liveStore.state.peersSnap = {
+      enabled: true,
+      hub_name: "本机边牧",
+      peers: [{ id: "alice", name: "Alice", status: "active", link_mode: "push", last_ok_at: "2026-12-18T09:58:00Z" }],
+    };
+    liveStore.recompute("revoke-bob");
+    peerDrawer.refreshIfOpen();
+    assert.ok(collectText(subEl).includes("已解除"), "refreshIfOpen must show revoked subtitle when open peer disappears");
+    assert.equal(footEl.querySelector(".peer-dm-input").disabled, true, "refreshIfOpen must disable DM input when open peer disappears");
+    assert.equal(footEl.querySelector(".peer-dm-send").disabled, true, "refreshIfOpen must disable DM send button when open peer disappears");
+
+    // 6. Barn search summaryEl includes remote archive hit count
+    const barnRoot = makeEl("div");
+    barnRoot.parentElement = makeEl("div");
+    const barnDrawer = Drawer.createDrawer({
+      root: barnRoot,
+      arrowEl: makeEl("div"),
+      titleEl: makeEl("div"),
+      subEl: makeEl("div"),
+      extraEl: makeEl("div"),
+      bodyEl,
+      footEl: makeEl("div"),
+      closeBtn: makeEl("button"),
+      storage: null,
+      store: liveStore,
+      actions: {
+        searchSuperHistory: async (q) => ({
+          query: q,
+          total: 2,
+          results: [
+            { id: "r1", topic: "远程冷话题A", at: "2026-11-01T10:00:00Z", text: "命中关键字alpha" },
+            { id: "r2", topic: "远程冷话题B", at: "2026-11-02T10:00:00Z", text: "再次命中alpha" },
+          ],
+        }),
+      },
+      toast: () => {},
+    });
+    barnDrawer.open("barn", "", { tab: "topics", anchor: { x: 400, y: 200 } });
+    const filterInput = bodyEl.querySelector(".input");
+    filterInput.value = "alpha";
+    filterInput.dispatchEvent({ type: "input" });
+    await new Promise((r) => setTimeout(r, 320));
+    const summaryEl = bodyEl.querySelector(".barn-list-summary");
+    assert.ok(summaryEl && summaryEl.textContent.includes("命中 2") && summaryEl.textContent.includes("全库正文 2"),
+      `Barn summaryEl must include remote archive hits, got: ${summaryEl ? summaryEl.textContent : null}`);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRAF;
+  }
+});
+
+
+
+

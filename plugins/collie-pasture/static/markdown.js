@@ -383,9 +383,10 @@
    */
   function renderMarkdownInto(container, rawText, opts) {
     const o = opts || {};
-    const { body } = splitAttachmentBlock(rawText);
-    const imgPaths = extractImagePaths(rawText, o.files);
-    const otherFiles = extractNonImageFiles(rawText, o.files);
+    const allowLocalMedia = o.allowLocalMedia !== false;
+    const { body } = allowLocalMedia ? splitAttachmentBlock(rawText) : { body: String(rawText || "") };
+    const imgPaths = allowLocalMedia ? extractImagePaths(rawText, o.files) : [];
+    const otherFiles = allowLocalMedia ? extractNonImageFiles(rawText, o.files) : [];
 
     container.replaceChildren();
     const mdWrap = document.createElement("div");

@@ -24,6 +24,14 @@
   async function hubFetch(path, options) {
     const method = (options && options.method) || "GET";
     const hasBody = method === "POST" || method === "PATCH" || method === "PUT";
+    const timeoutMs = (options && Number.isFinite(Number(options.timeoutMs))) ? Number(options.timeoutMs) : 20000;
+    let signal = options && options.signal ? options.signal : undefined;
+    const timeoutSig = global.AbortSignal?.timeout?.(timeoutMs);
+    if (signal && timeoutSig && typeof global.AbortSignal?.any === "function") {
+      signal = global.AbortSignal.any([signal, timeoutSig]);
+    } else if (!signal) {
+      signal = timeoutSig;
+    }
     const res = await fetch(API_BASE + path, {
       method,
       credentials: "same-origin",
@@ -36,7 +44,7 @@
         ...(hasBody ? { "Content-Type": "application/json" } : {}),
       },
       ...(hasBody && options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-      signal: global.AbortSignal?.timeout?.(20000),
+      ...(signal ? { signal } : {}),
     });
     let data = null;
     const ct = res.headers.get("content-type") || "";
@@ -214,20 +222,55 @@
     return url;
   }
 
-  /** Whistle a new task or topic reply to Collie Router (POST /api/super/say), supporting text and/or uploaded attachments. */
-  async function whistleSay(event, { text, files, topic, machine, kind, model, effort }) {
-    requireTrusted(event);
+  const SEL_QUOTE_MAX_RUNES = 300;
+
+  /**
+   * Normalize a user-selected quote excerpt identically to Collie native web & Go cleanQuoteExcerpt:
+   * replaces line breaks/tabs with spaces, strips ASCII control chars, collapses whitespace, trims,
+   * and caps length at 300 Unicode code points (appending "…" when truncated).
+   */
+  function cleanSelectionQuoteText(raw) {
+    const s = String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    if (chars.length <= SEL_QUOTE_MAX_RUNES) return s;
+    return chars.slice(0, SEL_QUOTE_MAX_RUNES - 1).join("").trimEnd() + "…";
+  }
+
+  /**
+   * Build the exact POST /api/super/say request body matching Collie native web composer.
+   * Supports plain text, uploaded attachments, topic anchoring, and selection-quote (`re` + `quote_text`).
+   */
+  function buildSayPayload({ text, files, topic, machine, kind, model, effort, re, quoteText, quote_text, clientMsgId } = {}) {
     const finalText = formatMessageWithFiles(files, text);
     if (!finalText) throw new Error("请输入内容或添加图片附件");
     const body = {
       text: finalText,
-      client_msg_id: newClientMsgId("whistle"),
+      client_msg_id: clientMsgId || newClientMsgId("whistle"),
     };
-    if (topic) body.topic = topic.trim();
+    const reId = String(re || "").trim();
+    if (reId) {
+      body.re = reId;
+      const rawQuote = quote_text !== undefined ? quote_text : quoteText;
+      const cleanedQuote = rawQuote ? cleanSelectionQuoteText(rawQuote) : "";
+      if (cleanedQuote) body.quote_text = cleanedQuote;
+    }
+    if (topic && String(topic).trim()) body.topic = String(topic).trim();
     if (machine) body.machine = machine;
     if (kind) body.kind = kind;
-    if (model) body.model = model.trim();
+    if (model && String(model).trim()) body.model = String(model).trim();
     if (effort) body.effort = effort;
+    return body;
+  }
+
+  /** Whistle a new task or topic reply to Collie Router (POST /api/super/say), supporting text, attachments & selection quotes. */
+  async function whistleSay(event, params) {
+    requireTrusted(event);
+    const body = buildSayPayload(params || {});
     const res = await hubFetch("/super/say", { method: "POST", body });
     return res.data;
   }
@@ -342,6 +385,51 @@
     return res.data;
   }
 
+  /** Fetch full historical topic index via Collie native read-only GET /api/super/topics?limit=... */
+  async function fetchAllTopics(opts) {
+    const cfg = opts || {};
+    const limit = Math.max(1, Math.min(2000, Number(cfg.limit) || 1000));
+    const res = await hubFetch(`/super/topics?limit=${limit}`, {
+      method: "GET",
+      signal: cfg.signal,
+      timeoutMs: Number(cfg.timeoutMs) || 10000,
+    });
+    const data = (res.data && typeof res.data === "object") ? res.data : {};
+    return {
+      topics: Array.isArray(data.topics) ? data.topics : [],
+    };
+  }
+
+  /** Fetch topic history by entry ID fallback (GET /api/super/topics/view?entry=...). */
+  async function fetchTopicViewByEntry(entryId) {
+    const clean = String(entryId || "").trim();
+    if (!clean) throw new Error("缺少消息 ID");
+    const res = await hubFetch(`/super/topics/view?entry=${encodeURIComponent(clean)}`, { method: "GET" });
+    return res.data;
+  }
+
+  /**
+   * Read-only full-database history search via Collie Hub native GET /api/super/search?q=...
+   * Supports caller AbortSignal for race-free debounced cancellation.
+   */
+  async function searchSuperHistory(query, opts) {
+    const clean = String(query || "").trim();
+    if (!clean) {
+      return { query: "", results: [], total: 0, has_more: false, scope: "chat" };
+    }
+    const cfg = opts || {};
+    const limit = Math.max(1, Math.min(50, Number(cfg.limit) || 50));
+    const qs = `?q=${encodeURIComponent(clean)}&limit=${limit}`;
+    const res = await hubFetch(`/super/search${qs}`, {
+      method: "GET",
+      signal: cfg.signal,
+      timeoutMs: Number(cfg.timeoutMs) || 8000,
+    });
+    return (res.data && typeof res.data === "object")
+      ? res.data
+      : { query: clean, results: [], total: 0, has_more: false, scope: "chat" };
+  }
+
   /**
    * Fetch a single full entry by ID when a pending decision card's original message lies outside
    * the current /api/super snapshot or topic view window.
@@ -407,7 +495,79 @@
     return res.data;
   }
 
+  /** Read-only paired peers list via Collie native GET /api/super/peers. */
+  async function fetchPeers(opts) {
+    const cfg = opts || {};
+    const res = await hubFetch("/super/peers", {
+      method: "GET",
+      signal: cfg.signal,
+      timeoutMs: Number(cfg.timeoutMs) || 10000,
+    });
+    return (res.data && typeof res.data === "object")
+      ? res.data
+      : { enabled: true, peers: [], summary: null };
+  }
+
+  /** Read-only 1-on-1 peer correspondence via Collie native GET /api/super/peers/{id}/messages. */
+  async function fetchPeerMessages(peerId, opts) {
+    const cleanId = String(peerId || "").trim();
+    if (!cleanId) throw new Error("缺少狗友 ID");
+    const cfg = opts || {};
+    const limit = Math.max(1, Math.min(80, Number(cfg.limit) || 40));
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (cfg.before && String(cfg.before).trim()) {
+      qs.set("before", String(cfg.before).trim());
+    }
+    const res = await hubFetch(`/super/peers/${encodeURIComponent(cleanId)}/messages?${qs.toString()}`, {
+      method: "GET",
+      signal: cfg.signal,
+      timeoutMs: Number(cfg.timeoutMs) || 12000,
+    });
+    return (res.data && typeof res.data === "object")
+      ? res.data
+      : { peer: null, messages: [], total: 0, has_more: false, next_before: "" };
+  }
+
+  /**
+   * Manually send a direct message to a paired peer via Collie native POST /api/super/peers/{id}/send.
+   * Strictly requires a trusted human UI event (event.isTrusted === true).
+   * Never auto-sends, never auto-replies, and never shares local topics or conversations.
+   */
+  async function sendPeerMessage(event, peerId, text, opts) {
+    requireTrusted(event);
+    const cleanId = String(peerId || "").trim();
+    if (!cleanId) throw new Error("缺少狗友 ID");
+    const cleanText = String(text || "").trim();
+    if (!cleanText) throw new Error("请输入私信内容");
+    if (cleanText.length > 16000) throw new Error("私信正文超过 16 KB 限制");
+    const cfg = opts || {};
+    const allowedKinds = new Set(["ask", "assist", "fyi", "reply", "ack"]);
+    const rawKind = String(cfg.kind || "fyi").trim().toLowerCase();
+    const kind = allowedKinds.has(rawKind) ? rawKind : "fyi";
+    const body = {
+      kind,
+      body: cleanText,
+      confirm: true,
+    };
+    if (cfg.subject && String(cfg.subject).trim()) body.subject = String(cfg.subject).trim();
+    if (cfg.inReplyTo && String(cfg.inReplyTo).trim()) body.in_reply_to = String(cfg.inReplyTo).trim();
+    if (cfg.approvalToken && String(cfg.approvalToken).trim()) {
+      body.approval_token = String(cfg.approvalToken).trim();
+    }
+    return withLock(`collie-pasture-peer-send-${cleanId}`, async () => {
+      const res = await hubFetch(`/super/peers/${encodeURIComponent(cleanId)}/send`, {
+        method: "POST",
+        body,
+        timeoutMs: 18000,
+      });
+      return res.data;
+    });
+  }
+
   const api = Object.freeze({
+    SEL_QUOTE_MAX_RUNES,
+    cleanSelectionQuoteText,
+    buildSayPayload,
     explainHttpError,
     formatMessageWithFiles,
     uploadFile,
@@ -428,9 +588,15 @@
     fetchPaneAsk,
     fetchTimers,
     fetchTopicView,
+    fetchTopicViewByEntry,
+    fetchAllTopics,
     fetchEntryById,
+    searchSuperHistory,
     renameTopic,
     saveCoatPref,
+    fetchPeers,
+    fetchPeerMessages,
+    sendPeerMessage,
   });
 
   global.ColliePastureActions = api;

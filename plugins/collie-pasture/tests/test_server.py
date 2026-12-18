@@ -170,6 +170,41 @@ class TestHTTPServerSecurity(unittest.TestCase):
             self.assertEqual(st304, 304)
             self.assertEqual(body304, b"")
 
+    def test_history_search_assets_and_same_origin_csp(self) -> None:
+        st, hdrs, html_body = self._req("GET", "/", {"X-Forwarded-Prefix": server.PREFIX})
+        self.assertEqual(st, 200)
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertIn("connect-src 'self'", csp)
+        self.assertIn("style-src 'self'", csp)
+        self.assertNotIn("unsafe-inline", csp)
+        self.assertNotIn("style=", html_body.decode("utf-8"))
+
+        _, _, actions_js = self._req("GET", "/actions.js")
+        actions_txt = actions_js.decode("utf-8")
+        self.assertIn("/super/search", actions_txt)
+        self.assertIn("searchSuperHistory", actions_txt)
+        self.assertIn("/super/topics?limit=", actions_txt)
+        self.assertIn("fetchAllTopics", actions_txt)
+
+        _, _, store_js = self._req("GET", "/store.js")
+        store_txt = store_js.decode("utf-8")
+        self.assertIn("aggregateSearchHistoryTopics", store_txt)
+        self.assertIn("createHistorySearchController", store_txt)
+        self.assertIn("normalizeAllHistoryTopics", store_txt)
+        self.assertIn("filterBarnTopicsByRange", store_txt)
+        self.assertIn("loadAllTopics", store_txt)
+
+        _, _, drawer_js = self._req("GET", "/drawer.js")
+        drawer_txt = drawer_js.decode("utf-8")
+        self.assertIn("buildArchiveTopicPen", drawer_txt)
+        self.assertIn("barnHistorySearch", drawer_txt)
+        self.assertIn("barn-range-pill", drawer_txt)
+
+        _, _, style_css = self._req("GET", "/style.css")
+        style_txt = style_css.decode("utf-8")
+        self.assertIn(".badge.archive", style_txt)
+        self.assertIn(".barn-range-pill", style_txt)
+
 
 class TestLifecycleAndStrictValidate(unittest.TestCase):
     def setUp(self) -> None:
@@ -302,6 +337,15 @@ class TestLifecycleAndStrictValidate(unittest.TestCase):
         self.assertTrue(
             hosts_in_code.issubset(declared),
             f"Undeclared outbound hosts in permissions.network: {hosts_in_code - declared}",
+        )
+
+    def test_service_version_matches_plugin_manifest(self) -> None:
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest.get("version"), "plugin.json must define a non-empty version")
+        self.assertEqual(
+            service.VERSION,
+            manifest["version"],
+            f"service.VERSION ({service.VERSION!r}) drifted from plugin.json ({manifest['version']!r})",
         )
 
     def test_plugin_manifest_validate_strict(self) -> None:

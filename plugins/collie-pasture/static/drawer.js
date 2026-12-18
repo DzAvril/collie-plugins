@@ -412,8 +412,188 @@
   const POPOVER_WIDE_VIEWPORT_RATIO = 0.88;
   const POPOVER_EXPANDED_THRESHOLD = 24;
 
+  /* Selection-quote reply constants & pure helpers (1:1 aligned with Collie native web & Go backend) */
+  const SEL_QUOTE_MAX_RUNES = 300;
+  const SEL_QUOTE_MIN_RUNES = 2;
+  const SEL_EXCLUDE_SEL = [
+    "input", "textarea", "select", "button", "[contenteditable]",
+    ".sel-quote-pop", ".sel-quote-bar", ".re-draft",
+    ".popover-head", ".popover-foot", ".popover-resize-handle",
+    ".chat-msg-head", ".chat-msg-re", ".chat-msg-pending-bar", ".decision-picked-bar",
+    ".topic-pending-wrap", ".exec-details", ".rename-bar", ".unread-divider",
+    ".md-gallery", ".md-thumb-btn", ".md-file-chips",
+  ].join(", ");
+
+  function cleanSelectionQuoteText(raw) {
+    const s = String(raw ?? "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return "";
+    const chars = Array.from(s);
+    if (chars.length <= SEL_QUOTE_MAX_RUNES) return s;
+    return chars.slice(0, SEL_QUOTE_MAX_RUNES - 1).join("").trimEnd() + "…";
+  }
+
+  function formatExcerptQuotes(text) {
+    const s = String(text || "").trim();
+    return s ? `“${s}”` : "";
+  }
+
+  function nodeToElement(node) {
+    if (!node) return null;
+    return node.nodeType === 1 ? node : (node.parentElement || null);
+  }
+
+  function effectiveRangeBoundaryNode(range, isEnd) {
+    if (!range) return null;
+    const node = isEnd ? range.endContainer : range.startContainer;
+    const offset = isEnd ? range.endOffset : range.startOffset;
+    if (!node) return null;
+    if (!isEnd) {
+      if (node.nodeType === 1 && offset < (node.childNodes?.length || 0)) {
+        return node.childNodes[offset];
+      }
+      return node;
+    }
+    if (offset === 0) {
+      let cur = node;
+      while (cur && cur !== range.commonAncestorContainer) {
+        if (cur.previousSibling) {
+          cur = cur.previousSibling;
+          while (cur.lastChild) cur = cur.lastChild;
+          return cur;
+        }
+        cur = cur.parentNode;
+      }
+      return node;
+    }
+    if (node.nodeType === 1 && offset > 0 && offset <= (node.childNodes?.length || 0)) {
+      let cur = node.childNodes[offset - 1];
+      while (cur && cur.lastChild) cur = cur.lastChild;
+      return cur || node;
+    }
+    return node;
+  }
+
+  function getSelectionRangeRect(range) {
+    if (!range) return null;
+    const r = typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : null;
+    if (r && (r.width > 0 || r.height > 0)) return r;
+    const rects = typeof range.getClientRects === "function" ? range.getClientRects() : null;
+    if (rects && rects.length) {
+      for (let i = 0; i < rects.length; i++) {
+        if (rects[i].width > 0 || rects[i].height > 0) return rects[i];
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolve a browser Selection into a validated quote target inside Topic Popover.
+   * Mirrors Collie native web/js/20-input-menus-boot.js resolveSelectionTarget() 1:1:
+   * - Requires non-collapsed selection >= 2 Unicode runes after cleaning
+   * - Rejects editable focus selections, excluded chrome/controls, and cross-message selections
+   * - Requires both range boundaries inside the same .chat-msg[data-entry-id] .chat-msg-body
+   * - Restricts to entries with role === "user" || role === "collie" (matching Hub sayQuoteLocked)
+   */
+  function resolveSelectionQuoteTarget({ selection, activeElement, feedEl, entries, petName, topicTitle, isOpen, isLightboxOpen, isResizing }) {
+    if (!isOpen || isLightboxOpen || isResizing) return null;
+    if (activeElement && (activeElement.tagName === "INPUT" || activeElement.tagName === "TEXTAREA")) {
+      if (
+        typeof activeElement.selectionStart === "number"
+        && typeof activeElement.selectionEnd === "number"
+        && activeElement.selectionStart !== activeElement.selectionEnd
+      ) {
+        return null;
+      }
+    } else if (activeElement && activeElement.isContentEditable) {
+      if (selection && selection.anchorNode && typeof activeElement.contains === "function" && activeElement.contains(selection.anchorNode)) {
+        return null;
+      }
+    }
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+    const excerpt = cleanSelectionQuoteText(typeof selection.toString === "function" ? selection.toString() : "");
+    if (Array.from(excerpt).length < SEL_QUOTE_MIN_RUNES) return null;
+    let range = null;
+    try { range = selection.getRangeAt(0); } catch (_) { return null; }
+    if (!range) return null;
+
+    const startEl = nodeToElement(effectiveRangeBoundaryNode(range, false));
+    const endEl = nodeToElement(effectiveRangeBoundaryNode(range, true));
+    if (!startEl || !endEl) return null;
+    if (startEl.closest?.(SEL_EXCLUDE_SEL) || endEl.closest?.(SEL_EXCLUDE_SEL)) return null;
+    if (range.startOffset > 0 && nodeToElement(range.startContainer)?.closest?.(SEL_EXCLUDE_SEL)) return null;
+    if (range.endOffset > 0 && nodeToElement(range.endContainer)?.closest?.(SEL_EXCLUDE_SEL)) return null;
+
+    const sBody = startEl.closest?.(".chat-msg[data-entry-id] .chat-msg-body");
+    const eBody = endEl.closest?.(".chat-msg[data-entry-id] .chat-msg-body");
+    if (!sBody || !eBody || sBody !== eBody) return null;
+    const msgEl = sBody.closest?.(".chat-msg[data-entry-id]");
+    if (!msgEl) return null;
+    if (feedEl && typeof feedEl.contains === "function" && !feedEl.contains(msgEl)) return null;
+
+    const entryId = String(msgEl.dataset?.entryId || "").trim();
+    if (!entryId) return null;
+    const list = Array.isArray(entries) ? entries : [];
+    let entry = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i] && String(list[i].id || "").trim() === entryId) {
+        entry = list[i];
+        break;
+      }
+    }
+    if (!entry || !entry.id || (entry.role !== "user" && entry.role !== "collie")) return null;
+    const who = entry.role === "user" ? "你" : (petName || "Collie");
+    const topic = String(topicTitle || entry.topic || "").trim();
+    return {
+      entryId: String(entry.id),
+      entry,
+      role: entry.role,
+      who,
+      excerpt,
+      topic,
+      range,
+      key: `${entry.id}|${excerpt}`,
+    };
+  }
+
+  /**
+   * Compute viewport-safe coordinates for the floating desktop selection quote capsule.
+   * Mirrors Collie native web/js/20-input-menus-boot.js showForTarget() 1:1.
+   */
+  function computeSelectionPopPosition({ rect, scrollRect, popW, popH, viewW, viewH, pad, gap }) {
+    if (!rect || (!rect.width && !rect.height)) return null;
+    if (scrollRect && (rect.bottom < scrollRect.top + 2 || rect.top > scrollRect.bottom - 2)) {
+      return null;
+    }
+    const p = pad ?? 12;
+    const g = gap ?? 8;
+    const w = popW || 104;
+    const h = popH || 34;
+    const vw = viewW || 1280;
+    const vh = viewH || 800;
+    const minTop = Math.max(p, scrollRect ? Math.round(scrollRect.top) + 6 : p);
+    const maxTop = Math.max(p, vh - h - p);
+    let top = rect.top - h - g;
+    let placement = "top";
+    if (top < minTop) {
+      top = rect.bottom + g;
+      placement = "bottom";
+    }
+    top = Math.max(p, Math.min(top, maxTop));
+    let left = rect.left + rect.width / 2 - w / 2;
+    left = Math.max(p, Math.min(left, vw - w - p));
+    return {
+      left: Math.round(left),
+      top: Math.round(top),
+      placement,
+    };
+  }
+
   function isWidenableViewType(type) {
-    return type === "topic" || type === "pen" || type === "decision" || type === "agent";
+    return type === "topic" || type === "pen" || type === "decision" || type === "agent" || type === "peer";
   }
 
   function getPopoverWidthBounds(viewW) {
@@ -522,12 +702,84 @@
     };
   }
 
+  /**
+   * Build a virtual topic pen object for a historical cold topic found via /api/super/search
+   * that is outside the recent 21-topic /api/super snapshot.
+   * Never mutates model.meadowTopics / model.barnTopics (zero meadow sheep pollution).
+   */
+  function buildArchiveTopicPen(penKey, archiveTopic, store) {
+    const key = String(penKey || archiveTopic?.key || archiveTopic?.title || "").trim();
+    if (!key) return null;
+    const hydratedEntries = (store && typeof store.getHydratedTopicEntries === "function")
+      ? store.getHydratedTopicEntries(key)
+      : [];
+    const hydratedMeta = (store && typeof store.getHydratedTopicMeta === "function")
+      ? store.getHydratedTopicMeta(key)
+      : null;
+    const topicMeta = hydratedMeta && hydratedMeta.topicMeta && typeof hydratedMeta.topicMeta === "object"
+      ? hydratedMeta.topicMeta
+      : null;
+    const hits = Array.isArray(archiveTopic?.hits) ? archiveTopic.hits : [];
+    const entries = hydratedEntries.length > 0
+      ? hydratedEntries.slice(-24)
+      : (archiveTopic && archiveTopic.hydrationFailed && hits.length > 0 ? hits.slice(-24) : []);
+    const title = String(topicMeta?.title || topicMeta?.topic || archiveTopic?.title || key).trim() || key;
+    const latestAt = String(
+      (entries.length && entries[entries.length - 1]?.at)
+      || topicMeta?.latest_at
+      || archiveTopic?.latestAt
+      || ""
+    );
+    const latestSummary = String(
+      (entries.length && entries[entries.length - 1]?.text)
+      || topicMeta?.preview
+      || archiveTopic?.latestSummary
+      || archiveTopic?.preview
+      || ""
+    ).trim();
+    return {
+      key,
+      title,
+      rootId: String(topicMeta?.root_id || ""),
+      preview: String(topicMeta?.preview || archiveTopic?.preview || latestSummary),
+      latestAt,
+      latestMsgMs: Date.parse(latestAt || 0) || Number(archiveTopic?.latestMsgMs || 0),
+      latestSummary,
+      pinned: Boolean(topicMeta?.pinned),
+      routerBusy: false,
+      hasWaitingTimer: false,
+      waitingTimerNextRun: null,
+      timerCount: 0,
+      isTimerOnly: false,
+      isFreePasture: false,
+      isArchive: true,
+      state: "archive",
+      stateLabel: "历史归档",
+      workingCount: 0,
+      attentionAgentCount: 0,
+      scheduledAgentCount: 0,
+      activeAgentCount: 0,
+      attentionTotal: 0,
+      agents: [],
+      barnAgents: [],
+      attentionCards: [],
+      reviewCards: [],
+      entries,
+      usage: null,
+      hitCount: Number(archiveTopic?.hitCount || 0),
+      hits,
+      hydrationFailed: Boolean(archiveTopic?.hydrationFailed),
+      timerCountdown: "",
+    };
+  }
+
   function createDrawer({ root, arrowEl, titleEl, subEl, extraEl, bodyEl, footEl, widenBtn, closeBtn, storage, store, actions, toast, onWhistleEffect, onFlyToTopic, onFocusTopic, onSendToPen, onReleaseToMeadow, onClose }) {
     let currentView = null; // { type, id, opts }
     let currentAnchor = null; // { x, y } relative to stage-wrap / viewport
     let currentAnchorBox = null; // { left, top, right, bottom } entity bounding box to clear
     let currentClearance = 16;
     let paneEs = null;
+    let barnHistorySearch = null;
     let lastRenderedViewSig = "";
     let penDomState = null; // incremental update refs for open topic/pen popover
     let topicHydrateSeq = 0; // monotonic sequence guard to prevent cross-topic race when switching sheep quickly
@@ -540,6 +792,348 @@
     let widthAnimTimer = 0;
     let activeResize = null;
     let programmaticScrollGuard = 0;
+    let peerDmState = null; // active 1-on-1 peer DM popover state
+
+    // Selection-quote reply state (1:1 aligned with Collie native web)
+    let activeReplyQuote = null; // { entry, role, who, text, excerpt: true, topic, mode: "quote" } | null
+    let selQuoteActiveTarget = null;
+    let selQuoteDismissedKey = "";
+    let selQuotePointerDown = false;
+    let selQuoteTouchTimer = 0;
+    let selQuoteEvalRAF = 0;
+
+    const selQuotePop = typeof document !== "undefined" ? document.getElementById("sel-quote-pop") : null;
+    const selQuotePopBtn = typeof document !== "undefined" ? document.getElementById("sel-quote-btn") : null;
+
+    function isTouchQuoteMode() {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+      if (window.matchMedia("(pointer: coarse)").matches) return true;
+      if (window.matchMedia("(hover: none)").matches) {
+        if (!window.matchMedia("(pointer: none)").matches) return true;
+        if (typeof navigator !== "undefined" && (navigator.maxTouchPoints || 0) > 0) return true;
+      }
+      return false;
+    }
+
+    function setSelOpenState(container, btn, open) {
+      if (!container) return;
+      container.classList?.toggle?.("is-open", Boolean(open));
+      container.setAttribute?.("aria-hidden", open ? "false" : "true");
+      if ("inert" in container) container.inert = !open;
+      if (btn) btn.setAttribute?.("tabindex", open ? "0" : "-1");
+    }
+
+    function isSelectionQuoteOpen() {
+      const touchBar = penDomState && penDomState.selQuoteBar;
+      return Boolean(
+        selQuotePop?.classList?.contains("is-open")
+        || touchBar?.classList?.contains("is-open")
+      );
+    }
+
+    function hideSelectionQuotePop() {
+      setSelOpenState(selQuotePop, selQuotePopBtn, false);
+    }
+
+    function hideSelectionQuoteTouchBar() {
+      const touchBar = penDomState && penDomState.selQuoteBar;
+      const touchBtn = penDomState && penDomState.selQuoteBarBtn;
+      setSelOpenState(touchBar, touchBtn, false);
+    }
+
+    function hideSelectionQuoteAll() {
+      selQuoteActiveTarget = null;
+      hideSelectionQuotePop();
+      hideSelectionQuoteTouchBar();
+    }
+
+    function dismissSelectionQuote() {
+      if (!isSelectionQuoteOpen()) return false;
+      selQuoteDismissedKey = selQuoteActiveTarget?.key || "";
+      hideSelectionQuoteAll();
+      return true;
+    }
+
+    function syncReplyQuoteDraftUI() {
+      if (!penDomState || !penDomState.reDraftEl) return;
+      const box = penDomState.reDraftEl;
+      const whoEl = penDomState.reDraftWhoEl;
+      const textEl = penDomState.reDraftTextEl;
+      if (!activeReplyQuote) {
+        box.hidden = true;
+        box.classList?.remove?.("is-excerpt");
+        if (whoEl) whoEl.textContent = "";
+        if (textEl) {
+          textEl.textContent = "";
+          textEl.title = "";
+        }
+        return;
+      }
+      box.hidden = false;
+      box.classList?.toggle?.("is-excerpt", Boolean(activeReplyQuote.excerpt));
+      if (whoEl) whoEl.textContent = activeReplyQuote.who || "";
+      if (textEl) {
+        const display = activeReplyQuote.excerpt
+          ? formatExcerptQuotes(activeReplyQuote.text)
+          : String(activeReplyQuote.text || "");
+        textEl.textContent = display;
+        textEl.title = activeReplyQuote.excerpt ? activeReplyQuote.text : "";
+      }
+    }
+
+    function clearReplyQuote(opts) {
+      const had = Boolean(activeReplyQuote);
+      activeReplyQuote = null;
+      syncReplyQuoteDraftUI();
+      if (had && (!opts || opts.reposition !== false) && currentView) {
+        requestAnimationFrame(() => reposition({ skipWidthSync: true }));
+      }
+    }
+
+    function setReplyQuote(target, opts) {
+      const cfg = opts || {};
+      if (!target || !target.entryId) {
+        clearReplyQuote(cfg);
+        return null;
+      }
+      const rawExcerpt = typeof target.excerpt === "string"
+        ? target.excerpt
+        : (typeof target.text === "string" ? target.text : "");
+      const excerptText = cleanSelectionQuoteText(rawExcerpt);
+      if (!excerptText) {
+        clearReplyQuote(cfg);
+        return null;
+      }
+      const model = store && typeof store.getModel === "function" ? store.getModel() : null;
+      const petName = getPetName(model);
+      const role = String(target.role || target.entry?.role || "");
+      const who = target.who || (role === "user" ? "你" : petName);
+      activeReplyQuote = {
+        entry: String(target.entryId),
+        role,
+        who,
+        text: excerptText,
+        excerpt: true,
+        topic: String(target.topic || "").trim(),
+        mode: "quote",
+      };
+      syncReplyQuoteDraftUI();
+      if (currentView && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => reposition({ skipWidthSync: true }));
+      }
+      if (cfg.focus !== false && penDomState && penDomState.replyInput && typeof penDomState.replyInput.focus === "function") {
+        try { penDomState.replyInput.focus({ preventScroll: true }); } catch (_) { penDomState.replyInput.focus(); }
+      }
+      return { ...activeReplyQuote };
+    }
+
+    function resolveCurrentSelectionTarget() {
+      if (typeof window === "undefined" || typeof window.getSelection !== "function") return null;
+      const isTopicOpen = Boolean(
+        currentView
+        && (currentView.type === "topic" || currentView.type === "pen")
+        && penDomState
+        && root?.classList?.contains("open")
+      );
+      if (!isTopicOpen) return null;
+      const model = store && typeof store.getModel === "function" ? store.getModel() : null;
+      const pen = resolvePenForView(model, currentView.id, currentView.opts);
+      const entries = Array.isArray(pen?.entries) ? pen.entries : [];
+      return resolveSelectionQuoteTarget({
+        selection: window.getSelection(),
+        activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        feedEl: penDomState.feed,
+        entries,
+        petName: getPetName(model),
+        topicTitle: pen && !pen.isFreePasture ? pen.title : "",
+        isOpen: isTopicOpen,
+        isLightboxOpen: Boolean(lightboxEl && lightboxEl.classList.contains("open")),
+        isResizing: Boolean(activeResize),
+      });
+    }
+
+    function showSelectionQuoteForTarget(target) {
+      if (!target) {
+        hideSelectionQuoteAll();
+        return;
+      }
+      if (selQuoteDismissedKey && selQuoteDismissedKey === target.key) {
+        hideSelectionQuoteAll();
+        return;
+      }
+      selQuoteActiveTarget = target;
+      if (isTouchQuoteMode()) {
+        hideSelectionQuotePop();
+        const touchBar = penDomState && penDomState.selQuoteBar;
+        const touchText = penDomState && penDomState.selQuoteBarText;
+        const touchBtn = penDomState && penDomState.selQuoteBarBtn;
+        if (touchBar) {
+          if (touchText) touchText.textContent = formatExcerptQuotes(target.excerpt);
+          setSelOpenState(touchBar, touchBtn, true);
+        }
+        return;
+      }
+      hideSelectionQuoteTouchBar();
+      if (!selQuotePop) return;
+      const rect = getSelectionRangeRect(target.range);
+      if (!rect) {
+        hideSelectionQuoteAll();
+        return;
+      }
+      const scrollRect = bodyEl && typeof bodyEl.getBoundingClientRect === "function"
+        ? bodyEl.getBoundingClientRect()
+        : null;
+      const viewW = (typeof window !== "undefined" && window.innerWidth) || (typeof document !== "undefined" && document.documentElement?.clientWidth) || 1280;
+      const viewH = (typeof window !== "undefined" && window.innerHeight) || (typeof document !== "undefined" && document.documentElement?.clientHeight) || 800;
+      const pos = computeSelectionPopPosition({
+        rect,
+        scrollRect,
+        popW: selQuotePop.offsetWidth || 104,
+        popH: selQuotePop.offsetHeight || 34,
+        viewW,
+        viewH,
+      });
+      if (!pos) {
+        hideSelectionQuoteAll();
+        return;
+      }
+      selQuotePop.style.left = `${pos.left}px`;
+      selQuotePop.style.top = `${pos.top}px`;
+      if (selQuotePop.dataset) selQuotePop.dataset.placement = pos.placement;
+      setSelOpenState(selQuotePop, selQuotePopBtn, true);
+    }
+
+    function evaluateSelectionQuoteNow() {
+      const target = resolveCurrentSelectionTarget();
+      if (!target) {
+        if (selQuoteDismissedKey && typeof window !== "undefined" && typeof window.getSelection === "function") {
+          const sel = window.getSelection();
+          if (!sel || sel.isCollapsed) selQuoteDismissedKey = "";
+        }
+        hideSelectionQuoteAll();
+        return;
+      }
+      if (selQuoteDismissedKey && selQuoteDismissedKey !== target.key) selQuoteDismissedKey = "";
+      showSelectionQuoteForTarget(target);
+    }
+
+    function scheduleSelectionQuoteEval() {
+      if (selQuoteEvalRAF && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(selQuoteEvalRAF);
+      }
+      if (typeof requestAnimationFrame === "function") {
+        selQuoteEvalRAF = requestAnimationFrame(() => {
+          selQuoteEvalRAF = 0;
+          evaluateSelectionQuoteNow();
+        });
+      } else {
+        evaluateSelectionQuoteNow();
+      }
+    }
+
+    function applySelectionQuoteTarget(target) {
+      const t = target || selQuoteActiveTarget || resolveCurrentSelectionTarget();
+      selQuoteDismissedKey = "";
+      hideSelectionQuoteAll();
+      try { window.getSelection?.()?.removeAllRanges?.(); } catch (_) {}
+      if (!t || !t.entryId) return null;
+      return setReplyQuote(t, { focus: true });
+    }
+
+    function bindSelectionQuoteBtn(btn) {
+      if (!btn || typeof btn.addEventListener !== "function") return;
+      const keepSelection = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      btn.addEventListener("pointerdown", keepSelection);
+      btn.addEventListener("mousedown", keepSelection);
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        applySelectionQuoteTarget(selQuoteActiveTarget);
+      });
+    }
+
+    if (selQuotePop) {
+      hideSelectionQuotePop();
+      bindSelectionQuoteBtn(selQuotePopBtn);
+    }
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("pointerdown", (ev) => {
+        if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+        selQuotePointerDown = true;
+        selQuoteDismissedKey = "";
+        if (!isTouchQuoteMode()) hideSelectionQuotePop();
+      }, { capture: true });
+      document.addEventListener("pointerup", (ev) => {
+        if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+        selQuotePointerDown = false;
+        if (!isTouchQuoteMode()) scheduleSelectionQuoteEval();
+      }, { capture: true });
+      document.addEventListener("pointercancel", () => {
+        selQuotePointerDown = false;
+      }, { capture: true });
+      document.addEventListener("mouseup", (ev) => {
+        if (ev.target?.closest?.(".sel-quote-pop, .sel-quote-bar")) return;
+        selQuotePointerDown = false;
+        if (!isTouchQuoteMode()) scheduleSelectionQuoteEval();
+      }, { capture: true });
+      document.addEventListener("keyup", (ev) => {
+        if (isTouchQuoteMode()) return;
+        if (!ev || ev.key === "Escape") return;
+        if (
+          ev.key === "Shift"
+          || ev.key.startsWith("Arrow")
+          || ev.key === "Home"
+          || ev.key === "End"
+          || ((ev.metaKey || ev.ctrlKey) && String(ev.key).toLowerCase() === "a")
+        ) {
+          scheduleSelectionQuoteEval();
+        }
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (!ev || ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
+        if (!isSelectionQuoteOpen()) return;
+        dismissSelectionQuote();
+        ev.preventDefault();
+        ev.stopPropagation();
+      }, { capture: true });
+      document.addEventListener("selectionchange", () => {
+        if (isTouchQuoteMode()) {
+          clearTimeout(selQuoteTouchTimer);
+          const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+          if (!sel || sel.isCollapsed) {
+            selQuoteDismissedKey = "";
+            hideSelectionQuoteTouchBar();
+            selQuoteActiveTarget = null;
+            return;
+          }
+          selQuoteTouchTimer = setTimeout(() => {
+            selQuoteTouchTimer = 0;
+            evaluateSelectionQuoteNow();
+          }, 110);
+          return;
+        }
+        if (selQuotePointerDown) return;
+        scheduleSelectionQuoteEval();
+      });
+      document.addEventListener("scroll", () => {
+        if (selQuotePop?.classList?.contains("is-open")) {
+          hideSelectionQuotePop();
+          selQuoteActiveTarget = null;
+        }
+      }, { capture: true, passive: true });
+    }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", () => {
+        if (selQuotePop?.classList?.contains("is-open")) {
+          hideSelectionQuotePop();
+          selQuoteActiveTarget = null;
+        }
+      }, { passive: true });
+    }
 
     const resolvedWidenBtn = widenBtn || (root && typeof root.querySelector === "function" ? root.querySelector("#popover-widen, .popover-widen") : null);
     const widenIconExpand = resolvedWidenBtn && typeof resolvedWidenBtn.querySelector === "function"
@@ -642,6 +1236,10 @@
     }
 
     function syncStickToBottomOnScroll() {
+      if (selQuotePop?.classList?.contains("is-open")) {
+        hideSelectionQuotePop();
+        selQuoteActiveTarget = null;
+      }
       if (!bodyEl || !penDomState) return;
       if (Date.now() < programmaticScrollGuard) return;
       const distFromBottom = Number(bodyEl.scrollHeight || 0) - Number(bodyEl.scrollTop || 0) - Number(bodyEl.clientHeight || 0);
@@ -659,6 +1257,7 @@
 
     function toggleWide() {
       if (!currentView || !isWidenableViewType(currentView.type)) return false;
+      hideSelectionQuoteAll();
       const { viewW } = getStageMetrics();
       const shouldStickBottom = Boolean(penDomState && penDomState.stickToBottom);
       widthPref = savePopoverWidthPref(togglePopoverWidthPref(widthPref, viewW), storage);
@@ -742,6 +1341,7 @@
     function startResizeDrag(edge, handleEl, ev) {
       if (!currentView || !isWidenableViewType(currentView.type) || !root) return;
       if (ev.button !== undefined && ev.button !== 0) return;
+      hideSelectionQuoteAll();
       ev.preventDefault();
       ev.stopPropagation();
       clearTimeout(widthAnimTimer);
@@ -861,9 +1461,28 @@
       return false;
     }
 
+    function resolvePenForView(model, penKey, viewOpts) {
+      const k = String(penKey || "").trim();
+      if (!k) return null;
+      const livePen = model && Array.isArray(model.allPens)
+        ? model.allPens.find((p) => p.key === k || p.title === k)
+        : null;
+      if (livePen) return livePen;
+      if (viewOpts && viewOpts.archiveTopic) {
+        return buildArchiveTopicPen(k, viewOpts.archiveTopic, store);
+      }
+      const archiveHit = model && Array.isArray(model.barnTopics)
+        ? model.barnTopics.find((p) => p && p.isArchive && (p.key === k || p.title === k))
+        : null;
+      if (archiveHit) {
+        return buildArchiveTopicPen(k, archiveHit, store);
+      }
+      return null;
+    }
+
     function pendingCardsForPen(penKey) {
       const m = store && typeof store.getModel === "function" ? store.getModel() : null;
-      const p = m && Array.isArray(m.allPens) ? m.allPens.find((x) => x.key === penKey) : null;
+      const p = resolvePenForView(m, penKey, currentView && currentView.id === penKey ? currentView.opts : null);
       return p ? [...(p.attentionCards || []), ...(p.reviewCards || [])] : [];
     }
 
@@ -878,7 +1497,8 @@
         return hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
       }
       const model = store && typeof store.getModel === "function" ? store.getModel() : null;
-      const pen = model && Array.isArray(model.allPens) ? model.allPens.find((p) => p.key === penKey) : null;
+      const viewOpts = currentView && currentView.id === penKey ? currentView.opts : null;
+      const pen = resolvePenForView(model, penKey, viewOpts);
       if (!pen || pen.isFreePasture || pen.isTimerOnly) {
         return hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
       }
@@ -897,6 +1517,61 @@
         }
       }
 
+      const applyEntries = async (entries, topicMeta) => {
+        if (viewOpts && viewOpts.archiveTopic) {
+          viewOpts.archiveTopic.hydrationFailed = false;
+        }
+        if (store && typeof store.setHydratedTopicEntries === "function") {
+          store.setHydratedTopicEntries(penKey, entries, (topicMeta && topicMeta.latest_at) || pen.latestAt, topicMeta || null);
+          updatePenIncremental(typeof store.getModel === "function" ? store.getModel() : model, penKey);
+        } else {
+          pen.entries = entries.slice(-24);
+          updatePenIncremental(model, penKey);
+        }
+        reposition();
+        if (penDomState && penDomState.stickToBottom) {
+          scrollBodyToBottom({ settle: true });
+        }
+        // If any pending card still lies outside the topic view window, fetch its full entry on demand!
+        await hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
+        if (penDomState && penDomState.stickToBottom) {
+          reposition();
+          scrollBodyToBottom({ settle: true });
+        }
+        if (cfg.showToast && typeof toast === "function") toast(`已刷新「${pen.title}」`);
+        return true;
+      };
+
+      const tryArchiveFallback = async () => {
+        if (!pen.isArchive || !Array.isArray(pen.hits) || !pen.hits.length) return false;
+        if (typeof actions.fetchTopicViewByEntry === "function") {
+          const latestHit = [...pen.hits].reverse().find((h) => h && h.id && /^e\d+$/i.test(String(h.id)));
+          if (latestHit) {
+            try {
+              const fbData = await actions.fetchTopicViewByEntry(latestHit.id);
+              if (reqSeq !== topicHydrateSeq || !currentView || (currentView.type !== "topic" && currentView.type !== "pen") || currentView.id !== penKey) {
+                return false;
+              }
+              if (fbData && Array.isArray(fbData.entries) && fbData.entries.length > 0) {
+                return applyEntries(fbData.entries, fbData.topic || null);
+              }
+            } catch (_) { /* fall back to search hit snippets below */ }
+          }
+        }
+        if (reqSeq !== topicHydrateSeq || !currentView || (currentView.type !== "topic" && currentView.type !== "pen") || currentView.id !== penKey) {
+          return false;
+        }
+        if (viewOpts && viewOpts.archiveTopic) {
+          viewOpts.archiveTopic.hydrationFailed = true;
+        }
+        updatePenIncremental(store ? store.getModel() : model, penKey);
+        reposition();
+        if (penDomState && penDomState.stickToBottom) {
+          scrollBodyToBottom({ settle: true });
+        }
+        return false;
+      };
+
       try {
         const viewData = await actions.fetchTopicView(pen.title);
         if (reqSeq === topicHydrateSeq) topicHydrateInFlightKey = "";
@@ -905,25 +1580,11 @@
           return false;
         }
         if (loadingNote && loadingNote.parentNode) loadingNote.remove();
-        if (viewData && Array.isArray(viewData.entries)) {
-          if (store && typeof store.setHydratedTopicEntries === "function") {
-            store.setHydratedTopicEntries(penKey, viewData.entries, pen.latestAt);
-          } else {
-            pen.entries = viewData.entries.slice(-24);
-            updatePenIncremental(model, penKey);
-          }
-          reposition();
-          if (penDomState && penDomState.stickToBottom) {
-            scrollBodyToBottom({ settle: true });
-          }
-          // If any pending card still lies outside the topic view window, fetch its full entry on demand!
-          await hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
-          if (penDomState && penDomState.stickToBottom) {
-            reposition();
-            scrollBodyToBottom({ settle: true });
-          }
-          if (cfg.showToast && typeof toast === "function") toast(`已刷新「${pen.title}」`);
-          return true;
+        if (viewData && Array.isArray(viewData.entries) && (viewData.entries.length > 0 || !pen.isArchive)) {
+          return applyEntries(viewData.entries, viewData.topic || null);
+        }
+        if (pen.isArchive) {
+          return tryArchiveFallback();
         }
         if (force && store && typeof store.recompute === "function") {
           store.recompute("topic-refresh");
@@ -934,6 +1595,10 @@
       } catch (err) {
         if (reqSeq === topicHydrateSeq) topicHydrateInFlightKey = "";
         if (loadingNote && loadingNote.parentNode) loadingNote.remove();
+        if (pen.isArchive) {
+          const recovered = await tryArchiveFallback();
+          if (recovered) return true;
+        }
         await hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
         if (cfg.showToast && typeof toast === "function") {
           toast((err && err.message) || "刷新话题失败", true);
@@ -961,6 +1626,7 @@
 
     function openLightbox(src, name) {
       if (!lightboxEl || !lightboxImg || !src) return;
+      hideSelectionQuoteAll();
       lightboxImg.src = src;
       lightboxImg.alt = name || "图片预览";
       if (lightboxTitle) lightboxTitle.textContent = name || "图片预览";
@@ -975,13 +1641,16 @@
       });
     }
 
-    function renderRichText(container, text, files) {
+    function renderRichText(container, text, files, opts) {
+      const o = opts || {};
+      const allowLocalMedia = o.allowLocalMedia !== false;
       const mdMod = global.ColliePastureMarkdown;
       if (mdMod && typeof mdMod.renderMarkdownInto === "function") {
         mdMod.renderMarkdownInto(container, text, {
-          files,
-          fetchImageBlobUrl: (p) => actions.fetchImageBlobUrl(p),
-          onOpenImage: (url, name) => openLightbox(url, name),
+          files: allowLocalMedia ? files : undefined,
+          allowLocalMedia,
+          fetchImageBlobUrl: allowLocalMedia ? ((p) => actions.fetchImageBlobUrl(p)) : undefined,
+          onOpenImage: allowLocalMedia ? ((url, name) => openLightbox(url, name)) : undefined,
           onMediaLoaded: () => {
             if (currentView && (currentView.type === "topic" || currentView.type === "pen")) {
               reposition();
@@ -1000,6 +1669,13 @@
       if (paneEs) {
         try { paneEs.close(); } catch (_) {}
         paneEs = null;
+      }
+    }
+
+    function cleanupBarnSearch() {
+      if (barnHistorySearch) {
+        try { barnHistorySearch.cancel({ silent: true }); } catch (_) {}
+        barnHistorySearch = null;
       }
     }
 
@@ -1068,9 +1744,14 @@
     function close() {
       endResizeDrag(false);
       closePaneStream();
+      cleanupBarnSearch();
+      selQuoteDismissedKey = "";
+      hideSelectionQuoteAll();
+      clearReplyQuote({ reposition: false });
       currentView = null;
       lastRenderedViewSig = "";
       penDomState = null;
+      peerDmState = null;
       if (store && typeof store.setOpenTopicKey === "function") {
         store.setOpenTopicKey("");
       }
@@ -1102,8 +1783,13 @@
     function open(type, id, opts) {
       endResizeDrag(false);
       closePaneStream();
+      cleanupBarnSearch();
+      selQuoteDismissedKey = "";
+      hideSelectionQuoteAll();
+      clearReplyQuote({ reposition: false });
       lastRenderedViewSig = "";
       penDomState = null;
+      peerDmState = null;
       const nextOpts = opts ? { ...opts } : {};
       if (nextOpts.anchor && Number.isFinite(nextOpts.anchor.x) && Number.isFinite(nextOpts.anchor.y)) {
         currentAnchor = { x: nextOpts.anchor.x, y: nextOpts.anchor.y };
@@ -1118,11 +1804,15 @@
           nextOpts.highlightUnreadIds = new Set(prevPen.unreadEntryIds.map((x) => String(x)));
         }
         currentView = { type, id: id || "", opts: nextOpts };
-        if (store && typeof store.setOpenTopicKey === "function") {
-          store.setOpenTopicKey(id);
-        }
-        if (store && typeof store.markTopicRead === "function") {
-          store.markTopicRead(id);
+        if (prevPen) {
+          if (store && typeof store.setOpenTopicKey === "function") {
+            store.setOpenTopicKey(id);
+          }
+          if (store && typeof store.markTopicRead === "function") {
+            store.markTopicRead(id);
+          }
+        } else if (store && typeof store.setOpenTopicKey === "function") {
+          store.setOpenTopicKey("");
         }
       } else {
         currentView = { type, id: id || "", opts: nextOpts };
@@ -1151,6 +1841,15 @@
       }
       if ((type === "topic" || type === "pen") && id) {
         hydrateTopicIfNeeded(id, { force: false });
+      } else if (type === "peer" && id) {
+        if (store && typeof store.markPeerRead === "function") {
+          store.markPeerRead(id);
+        }
+        loadPeerMessages(id, { before: "" });
+      } else if (type === "barn") {
+        if (store && typeof store.loadAllTopics === "function") {
+          store.loadAllTopics(false);
+        }
       } else if (type === "decision") {
         const m = store && typeof store.getModel === "function" ? store.getModel() : null;
         if (m) {
@@ -1180,14 +1879,21 @@
       }
       if (type === "barn") {
         const tab = (opts && opts.tab) || ((model.barnTopics || []).length > 0 ? "topics" : "agents");
+        const tr = (opts && opts.timeRange) || "all";
         const apMs = store && typeof store.getAutoPenIdleMs === "function" ? store.getAutoPenIdleMs() : model.autoPenIdleMs;
         const apCustom = opts && opts.customAutoPenOpen ? 1 : 0;
-        return `barn:${tab}:${apMs}:${apCustom}:${(model.barnTopics || []).map((p) => p.key).join(",")}:${(model.barnAgents || []).length}`;
+        const bTopics = Array.isArray(model.barnTopics) ? model.barnTopics : [];
+        return `barn:${tab}:${tr}:${apMs}:${apCustom}:${bTopics.length}:${bTopics.slice(0, 20).map((p) => p.key).join(",")}:${(model.barnAgents || []).length}`;
       }
       if (type === "island") {
         const m = (model.machines || []).find((x) => x.id === id);
         const ags = (model.liveAgents || []).filter((a) => a.machine === id);
         return `isl:${id}:${m?.online}:${ags.map((a) => `${a.name}:${a.state}`).join(",")}`;
+      }
+      if (type === "peer") {
+        const p = (model.peers || []).find((x) => x.id === id);
+        const dm = peerDmState && peerDmState.peerId === id ? peerDmState : null;
+        return `peer:${id}:${p?.online ? 1 : 0}:${p?.status || ""}:${p?.name || ""}:${dm ? dm.messages.length : 0}:${dm?.loading ? 1 : 0}:${dm?.sending ? 1 : 0}`;
       }
       return "";
     }
@@ -1206,6 +1912,358 @@
       else if (type === "windmill") renderWindmill(model);
       else if (type === "trough") renderTrough(model);
       else if (type === "silo") renderSilo(model);
+      else if (type === "peer") renderPeer(model, id);
+    }
+
+    function peerModeLabel(mode) {
+      const m = String(mode || "").toLowerCase();
+      if (m === "notify") return "仅提醒";
+      if (m === "propose") return "可提议";
+      return "可建议";
+    }
+
+    function peerKindLabel(kind) {
+      const k = String(kind || "").toLowerCase();
+      if (k === "ask") return "询问";
+      if (k === "assist") return "协助";
+      if (k === "handoff") return "交接";
+      if (k === "reply") return "回复";
+      if (k === "ack") return "回执";
+      return "私信";
+    }
+
+    function peerDeliveryBadge(msg) {
+      if (!msg || msg.direction !== "out") return null;
+      const st = String(msg.status || "").toLowerCase();
+      if (st === "delivered" || st === "sent" || st === "ok") return { cls: "is-ok", text: "已送达" };
+      if (st === "queued" || st === "pending") return { cls: "is-wait", text: "待上线送达" };
+      if (st === "expired") return { cls: "is-warn", text: "已过期" };
+      if (st === "failed" || st === "rejected" || st === "error") return { cls: "is-err", text: "未送达" };
+      return null;
+    }
+
+    function formatPeerTime(iso) {
+      const ts = iso ? Date.parse(iso) : NaN;
+      if (!Number.isFinite(ts) || ts <= 0) return { day: "", hhmm: "" };
+      const d = new Date(ts);
+      const pad = (n) => String(n).padStart(2, "0");
+      return {
+        day: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+        hhmm: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
+      };
+    }
+
+    function ensurePeerDmState(peerId) {
+      if (!peerDmState || peerDmState.peerId !== peerId) {
+        peerDmState = {
+          peerId,
+          peer: null,
+          messages: [],
+          total: 0,
+          hasMore: false,
+          nextBefore: "",
+          loading: false,
+          loadingMore: false,
+          err: "",
+          sendErr: "",
+          sending: false,
+          seq: 0,
+          draft: "",
+        };
+      }
+      return peerDmState;
+    }
+
+    async function loadPeerMessages(peerId, opts) {
+      const cleanId = String(peerId || "").trim();
+      if (!cleanId || !actions || typeof actions.fetchPeerMessages !== "function") return;
+      const dm = ensurePeerDmState(cleanId);
+      const before = opts && opts.before ? String(opts.before).trim() : "";
+      const isMore = Boolean(before);
+      const seq = ++dm.seq;
+      if (isMore) dm.loadingMore = true;
+      else {
+        dm.loading = true;
+        dm.err = "";
+      }
+      if (currentView && currentView.type === "peer" && currentView.id === cleanId) {
+        renderPeerBody(store.getModel(), cleanId);
+      }
+      try {
+        const res = await actions.fetchPeerMessages(cleanId, { limit: 40, before });
+        if (!currentView || currentView.type !== "peer" || currentView.id !== cleanId || peerDmState !== dm || dm.seq !== seq) {
+          return;
+        }
+        if (res && res.peer) dm.peer = res.peer;
+        const incoming = Array.isArray(res?.messages) ? res.messages : [];
+        if (isMore) {
+          const seen = new Set(dm.messages.map((m) => String(m?.msg_id || "")));
+          for (const m of incoming) {
+            const mid = String(m?.msg_id || "");
+            if (!mid || !seen.has(mid)) {
+              dm.messages.push(m);
+              if (mid) seen.add(mid);
+            }
+          }
+        } else {
+          dm.messages = incoming;
+          if (incoming.length > 0 && store && typeof store.recordPeerLatestMessage === "function") {
+            store.recordPeerLatestMessage(cleanId, incoming[0]);
+          }
+          if (store && typeof store.markPeerRead === "function") {
+            store.markPeerRead(cleanId);
+          }
+        }
+        dm.total = Number(res?.total) || dm.messages.length;
+        dm.hasMore = Boolean(res?.has_more);
+        dm.nextBefore = String(res?.next_before || "");
+        dm.loading = false;
+        dm.loadingMore = false;
+        dm.err = "";
+        renderPeerBody(store.getModel(), cleanId);
+        reposition({ skipWidthSync: true });
+        if (!isMore) scrollBodyToBottom({ settle: true });
+      } catch (err) {
+        if (!currentView || currentView.type !== "peer" || currentView.id !== cleanId || peerDmState !== dm || dm.seq !== seq) {
+          return;
+        }
+        dm.loading = false;
+        dm.loadingMore = false;
+        if (!isMore) dm.err = (err && err.message) ? err.message : "暂时无法加载狗友私信记录";
+        else if (toast) toast((err && err.message) ? err.message : "加载更早往来失败", true);
+        renderPeerBody(store.getModel(), cleanId);
+      }
+    }
+
+    function renderPeerBody(model, peerId) {
+      const dm = ensurePeerDmState(peerId);
+      const livePeer = (model?.peers || []).find((x) => x.id === peerId) || dm.peer || null;
+      const peerName = livePeer?.name || peerId;
+      const selfName = model?.peersHubName || getPetName(model) || "我的 Collie";
+
+      bodyEl.replaceChildren();
+
+      const toolbar = el("div", "peer-dm-toolbar");
+      const metaSpan = el("span", "peer-dm-count", dm.total > 0 ? `共 ${dm.total} 条往来` : "双人私信往来");
+      const refreshBtn = el("button", "btn sm ghost", "↻ 刷新");
+      refreshBtn.type = "button";
+      refreshBtn.disabled = dm.loading;
+      refreshBtn.addEventListener("click", () => loadPeerMessages(peerId, { before: "" }));
+      toolbar.append(metaSpan, refreshBtn);
+      bodyEl.append(toolbar);
+
+      if (dm.loading && !dm.messages.length) {
+        bodyEl.append(el("div", "peer-dm-state", "正在加载与狗友的往来私信…"));
+        return;
+      }
+      if (dm.err && !dm.messages.length) {
+        const errBox = el("div", "peer-dm-state is-err");
+        errBox.append(el("p", "", dm.err));
+        const retryBtn = el("button", "btn sm", "重试");
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", () => loadPeerMessages(peerId, { before: "" }));
+        errBox.append(retryBtn);
+        bodyEl.append(errBox);
+        return;
+      }
+      if (!dm.messages.length) {
+        const emptyBox = el("div", "peer-dm-empty");
+        emptyBox.append(
+          el("div", "peer-dm-empty-title", `还没有与「${peerName}」的私信记录`),
+          el("div", "peer-dm-empty-desc", "往来私信仅保存在双人通道中。你可以在下方手动发送一句问候。")
+        );
+        bodyEl.append(emptyBox);
+        return;
+      }
+
+      if (dm.hasMore) {
+        const moreWrap = el("div", "peer-dm-more");
+        const moreBtn = el("button", "btn sm ghost", dm.loadingMore ? "正在加载更早记录…" : "加载更早往来");
+        moreBtn.type = "button";
+        moreBtn.disabled = dm.loadingMore;
+        moreBtn.addEventListener("click", () => {
+          if (!dm.loadingMore && dm.nextBefore) loadPeerMessages(peerId, { before: dm.nextBefore });
+        });
+        moreWrap.append(moreBtn);
+        bodyEl.append(moreWrap);
+      }
+
+      const listEl = el("div", "peer-dm-list");
+      const chrono = [...dm.messages].sort((a, b) => (Date.parse(a?.created_at || "") || 0) - (Date.parse(b?.created_at || "") || 0));
+      let lastDay = "";
+      for (const m of chrono) {
+        if (!m || typeof m !== "object") continue;
+        const t = formatPeerTime(m.created_at);
+        if (t.day && t.day !== lastDay) {
+          lastDay = t.day;
+          const sep = el("div", "peer-dm-day");
+          sep.append(el("span", "", t.day));
+          listEl.append(sep);
+        }
+        const isOut = String(m.direction || "") === "out";
+        const row = el("article", `peer-dm-row ${isOut ? "is-out" : "is-in"}`);
+        if (m.msg_id) row.dataset.msgId = String(m.msg_id);
+
+        const who = el("div", "peer-dm-who");
+        who.append(
+          el("span", "peer-dm-speaker", isOut ? selfName : peerName),
+          el("span", "peer-dm-kind", peerKindLabel(m.kind))
+        );
+
+        const bubble = el("div", "peer-dm-bubble");
+        const rawTitle = String(m.title || m.subject || "").trim();
+        const rawBody = String(m.body || "").trim();
+        const showTitle = Boolean(rawTitle && rawBody && !rawBody.startsWith(rawTitle));
+        if (showTitle) {
+          bubble.append(el("div", "peer-dm-subj", rawTitle));
+        }
+        const contentWrap = el("div", "peer-dm-text");
+        renderRichText(contentWrap, rawBody || rawTitle || "（空消息）", undefined, { allowLocalMedia: false });
+        bubble.append(contentWrap);
+
+        const meta = el("div", "peer-dm-meta");
+        if (t.hhmm) meta.append(el("span", "peer-dm-time", t.hhmm));
+        const stInfo = peerDeliveryBadge(m);
+        if (stInfo) meta.append(el("span", `peer-dm-status ${stInfo.cls}`, stInfo.text));
+
+        row.append(who, bubble, meta);
+        listEl.append(row);
+      }
+      bodyEl.append(listEl);
+
+      if (dm.sendErr) {
+        const alertEl = el("div", "peer-dm-alert", dm.sendErr);
+        bodyEl.append(alertEl);
+      }
+    }
+
+    function renderPeer(model, peerId) {
+      const dm = ensurePeerDmState(peerId);
+      const livePeer = (model?.peers || []).find((x) => x.id === peerId) || dm.peer || null;
+      const peerName = livePeer?.name || peerId;
+      const isOnline = Boolean(livePeer?.online);
+      const isPaused = String(livePeer?.status || "") === "paused";
+      const isRevoked = String(livePeer?.status || "") === "revoked_by_peer";
+      const statusText = isOnline
+        ? "在线串门中"
+        : (isRevoked ? "连接已解除" : (isPaused ? "已暂停接待" : "离线 · 栅栏边小憩"));
+      const subParts = [statusText];
+      if (livePeer?.mode) subParts.push(peerModeLabel(livePeer.mode));
+      if (livePeer?.note) subParts.push(livePeer.note);
+
+      setHeader(
+        `狗友私信 · ${peerName}`,
+        subParts.join(" · "),
+        el("span", `badge ${isOnline ? "working" : "idle"}`, isOnline ? "在线" : "离线"),
+        "mail"
+      );
+
+      renderPeerBody(model, peerId);
+
+      // Build manual-only DM composer footer
+      footEl.classList.remove("hidden");
+      footEl.replaceChildren();
+      const wrap = el("div", "peer-dm-composer");
+      const row = el("div", "peer-dm-composer-row");
+      const ta = el("textarea", "peer-dm-input");
+      ta.rows = 2;
+      ta.value = dm.draft || "";
+      ta.placeholder = isRevoked
+        ? "对方已解除连接，无法发送私信"
+        : `给「${peerName}」发一条私信…（Enter 发送，Shift+Enter 换行）`;
+      ta.disabled = isRevoked || dm.sending;
+      ta.setAttribute("aria-label", `给狗友 ${peerName} 发送私信`);
+
+      const sendBtn = el("button", "btn primary peer-dm-send", dm.sending ? "发送中…" : "发送");
+      sendBtn.type = "button";
+      sendBtn.disabled = isRevoked || dm.sending || !ta.value.trim();
+
+      const syncBtn = () => {
+        dm.draft = ta.value;
+        sendBtn.disabled = isRevoked || dm.sending || !ta.value.trim();
+      };
+      ta.addEventListener("input", syncBtn);
+
+      const handleManualSend = async (ev) => {
+        if (!ev || ev.isTrusted !== true) return;
+        const text = ta.value.trim();
+        if (!text || dm.sending || isRevoked) return;
+        if (!actions || typeof actions.sendPeerMessage !== "function") return;
+        const isStillThisPeer = () =>
+          Boolean(currentView && currentView.type === "peer" && currentView.id === peerId && peerDmState === dm);
+        dm.sending = true;
+        dm.sendErr = "";
+        ta.disabled = true;
+        sendBtn.disabled = true;
+        sendBtn.textContent = "发送中…";
+        try {
+          const res = await actions.sendPeerMessage(ev, peerId, text, { kind: "fyi" });
+          dm.draft = "";
+          const sentMsg = (res && typeof res === "object" && res.msg_id)
+            ? {
+                msg_id: res.msg_id,
+                peer_id: peerId,
+                direction: "out",
+                kind: "fyi",
+                body: text,
+                status: res.status || "delivered",
+                created_at: res.created_at || new Date().toISOString(),
+              }
+            : {
+                msg_id: `local_${Date.now()}`,
+                peer_id: peerId,
+                direction: "out",
+                kind: "fyi",
+                body: text,
+                status: (res && res.status) || "delivered",
+                created_at: new Date().toISOString(),
+              };
+          dm.messages = [sentMsg, ...dm.messages];
+          dm.total = Math.max(dm.total + 1, dm.messages.length);
+          dm.sending = false;
+          if (store && typeof store.recordPeerLatestMessage === "function") {
+            store.recordPeerLatestMessage(peerId, sentMsg);
+          }
+          if (store && typeof store.markPeerRead === "function") {
+            store.markPeerRead(peerId);
+          }
+          if (toast) {
+            toast(sentMsg.status === "queued" ? "对方离线，私信已入队待上线送达" : `已向「${peerName}」发送私信`);
+          }
+          if (!isStillThisPeer()) return;
+          ta.value = "";
+          ta.disabled = isRevoked;
+          sendBtn.textContent = "发送";
+          syncBtn();
+          renderPeerBody(store.getModel(), peerId);
+          scrollBodyToBottom({ settle: true });
+          // Refresh authoritative server messages quietly
+          loadPeerMessages(peerId, { before: "" });
+        } catch (err) {
+          dm.sending = false;
+          dm.sendErr = (err && err.message) ? err.message : "发送私信失败，请稍后重试";
+          if (toast) toast(dm.sendErr, true);
+          if (!isStillThisPeer()) return;
+          ta.disabled = isRevoked;
+          sendBtn.textContent = "发送";
+          syncBtn();
+          renderPeerBody(store.getModel(), peerId);
+          scrollBodyToBottom({ settle: true });
+        }
+      };
+
+      sendBtn.addEventListener("click", handleManualSend);
+      ta.addEventListener("keydown", (ev) => {
+        if (shouldSubmitComposerKey(ev)) {
+          ev.preventDefault();
+          handleManualSend(ev);
+        }
+      });
+
+      row.append(ta, sendBtn);
+      const hint = el("div", "peer-dm-privacy-hint", "仅在你主动点击发送时发出，绝不自动回复、不共享本机话题");
+      wrap.append(row, hint);
+      footEl.append(wrap);
     }
 
     /* ---------------- 1. Whistle / Collie Hub Popover (New Topic + 6-Coat Switcher + Direct Spawn) ---------------- */
@@ -2014,7 +3072,7 @@
 
     /* ---------------- 4. Topic-first Primary Popover (Conversation + Quick Reply + Collapsed Exec Details) ---------------- */
     function renderPen(model, penKey) {
-      const pen = model.allPens.find(p => p.key === penKey);
+      const pen = resolvePenForView(model, penKey, currentView && currentView.id === penKey ? currentView.opts : null);
       if (!pen) { close(); return; }
       const s = global.ColliePastureStore;
 
@@ -2026,10 +3084,12 @@
         if (ago) subParts.push(`最近更新 ${ago}前`);
       }
       if (msgEntries.length > 0) subParts.push(`共 ${msgEntries.length} 条消息`);
+      else if (pen.isArchive && pen.hitCount > 0) subParts.push(`命中 ${pen.hitCount} 条`);
       if (pen.workingCount > 0) subParts.push(`${pen.workingCount} 个 Agent 执行中`);
       if (pen.attentionCards.length > 0) subParts.push(`${pen.attentionCards.length} 条待拍板`);
       if (pen.attentionAgentCount > 0) subParts.push(`${pen.attentionAgentCount} 个终端待答`);
       if (pen.hasWaitingTimer) subParts.push(`定时 ${pen.timerCountdown || "等待中"}`);
+      if (pen.isArchive) subParts.push("历史归档");
       if (!subParts.length) subParts.push("暂无消息记录 · 可在下方直接回复");
 
       const headExtra = el("div", "row-wrap");
@@ -2053,113 +3113,76 @@
         rSvg.append(rp1, rp2);
         refBtn.append(rSvg);
 
-        // Subtle inline rename micro-button (pencil SVG)
-        const renBtn = el("button", "micro-icon-btn");
-        renBtn.type = "button";
-        renBtn.title = "重命名话题";
-        renBtn.setAttribute("aria-label", "重命名话题");
-        const pSvg = document.createElementNS(svgNSHead, "svg");
-        pSvg.setAttribute("width", "13"); pSvg.setAttribute("height", "13"); pSvg.setAttribute("viewBox", "0 0 24 24");
-        pSvg.setAttribute("fill", "none"); pSvg.setAttribute("stroke", "currentColor"); pSvg.setAttribute("stroke-width", "2.1");
-        pSvg.setAttribute("stroke-linecap", "round"); pSvg.setAttribute("stroke-linejoin", "round");
-        const pp1 = document.createElementNS(svgNSHead, "path");
-        pp1.setAttribute("d", "M12 20h9");
-        const pp2 = document.createElementNS(svgNSHead, "path");
-        pp2.setAttribute("d", "M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z");
-        pSvg.append(pp1, pp2);
-        renBtn.append(pSvg);
+        if (!pen.isArchive) {
+          // Subtle inline rename micro-button (pencil SVG)
+          const renBtn = el("button", "micro-icon-btn");
+          renBtn.type = "button";
+          renBtn.title = "重命名话题";
+          renBtn.setAttribute("aria-label", "重命名话题");
+          const pSvg = document.createElementNS(svgNSHead, "svg");
+          pSvg.setAttribute("width", "13"); pSvg.setAttribute("height", "13"); pSvg.setAttribute("viewBox", "0 0 24 24");
+          pSvg.setAttribute("fill", "none"); pSvg.setAttribute("stroke", "currentColor"); pSvg.setAttribute("stroke-width", "2.1");
+          pSvg.setAttribute("stroke-linecap", "round"); pSvg.setAttribute("stroke-linejoin", "round");
+          const pp1 = document.createElementNS(svgNSHead, "path");
+          pp1.setAttribute("d", "M12 20h9");
+          const pp2 = document.createElementNS(svgNSHead, "path");
+          pp2.setAttribute("d", "M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z");
+          pSvg.append(pp1, pp2);
+          renBtn.append(pSvg);
 
-        const isOnMeadow = Array.isArray(model.meadowTopics) && model.meadowTopics.some((t) => t.key === pen.key);
-        if (isOnMeadow && pen.state !== "working" && pen.state !== "attention") {
-          const toPenBtn = el("button", "btn sm", "收进羊圈");
-          toPenBtn.type = "button";
-          toPenBtn.title = "将该话题收进羊圈（随时可在羊圈放回草原）";
-          toPenBtn.addEventListener("click", () => {
-            close();
-            if (typeof onSendToPen === "function") onSendToPen(pen.key, pen.title);
-            else if (store && typeof store.sendTopicToPen === "function") store.sendTopicToPen(pen.key);
-          });
-          headExtra.append(toPenBtn);
-        } else if (!isOnMeadow) {
-          const toMeadowBtn = el("button", "btn sm primary", "放回草原");
-          toMeadowBtn.type = "button";
-          toMeadowBtn.title = "将该话题放回草原吃草";
-          toMeadowBtn.addEventListener("click", () => {
-            if (typeof onReleaseToMeadow === "function") onReleaseToMeadow(pen.key, pen.title);
-            else if (store && typeof store.releaseTopicToMeadow === "function") store.releaseTopicToMeadow(pen.key);
-          });
-          headExtra.append(toMeadowBtn);
-        }
-
-        headExtra.append(renBtn, refBtn);
-
-        refBtn.addEventListener("click", async () => {
-          refBtn.disabled = true;
-          try {
-            await hydrateTopicIfNeeded(pen.key, { force: true, showToast: true });
-          } finally {
-            refBtn.disabled = false;
+          const isOnMeadow = Array.isArray(model.meadowTopics) && model.meadowTopics.some((t) => t.key === pen.key);
+          if (isOnMeadow && pen.state !== "working" && pen.state !== "attention") {
+            const toPenBtn = el("button", "btn sm", "收进羊圈");
+            toPenBtn.type = "button";
+            toPenBtn.title = "将该话题收进羊圈（随时可在羊圈放回草原）";
+            toPenBtn.addEventListener("click", () => {
+              close();
+              if (typeof onSendToPen === "function") onSendToPen(pen.key, pen.title);
+              else if (store && typeof store.sendTopicToPen === "function") store.sendTopicToPen(pen.key);
+            });
+            headExtra.append(toPenBtn);
+          } else if (!isOnMeadow) {
+            const toMeadowBtn = el("button", "btn sm primary", "放回草原");
+            toMeadowBtn.type = "button";
+            toMeadowBtn.title = "将该话题放回草原吃草";
+            toMeadowBtn.addEventListener("click", () => {
+              if (typeof onReleaseToMeadow === "function") onReleaseToMeadow(pen.key, pen.title);
+              else if (store && typeof store.releaseTopicToMeadow === "function") store.releaseTopicToMeadow(pen.key);
+            });
+            headExtra.append(toMeadowBtn);
           }
-        });
 
-        renBtn.addEventListener("click", () => {
-          const existing = bodyEl.querySelector(".rename-bar");
-          if (existing) { existing.remove(); requestAnimationFrame(reposition); return; }
-          const bar = el("form", "rename-bar");
-          const row = el("div", "rename-bar-row");
-          const nameInp = el("input", "input");
-          nameInp.value = pen.title;
-          nameInp.placeholder = "输入新话题名…";
-          nameInp.maxLength = 80;
-          const saveB = el("button", "btn sm primary", "保存");
-          saveB.type = "submit";
-          const cancelB = el("button", "btn sm", "取消");
-          cancelB.type = "button";
-          row.append(nameInp, saveB, cancelB);
-          const hint = el("div", "card-meta");
-          const mergeRow = el("div", "row-wrap");
-          mergeRow.style.display = "none";
-          bar.append(row, hint, mergeRow);
+          headExtra.append(renBtn);
 
-          cancelB.addEventListener("click", () => { bar.remove(); requestAnimationFrame(reposition); });
+          renBtn.addEventListener("click", () => {
+            const existing = bodyEl.querySelector(".rename-bar");
+            if (existing) { existing.remove(); requestAnimationFrame(reposition); return; }
+            const bar = el("form", "rename-bar");
+            const row = el("div", "rename-bar-row");
+            const nameInp = el("input", "input");
+            nameInp.value = pen.title;
+            nameInp.placeholder = "输入新话题名…";
+            nameInp.maxLength = 80;
+            const saveB = el("button", "btn sm primary", "保存");
+            saveB.type = "submit";
+            const cancelB = el("button", "btn sm", "取消");
+            cancelB.type = "button";
+            row.append(nameInp, saveB, cancelB);
+            const hint = el("div", "card-meta");
+            const mergeRow = el("div", "row-wrap");
+            mergeRow.style.display = "none";
+            bar.append(row, hint, mergeRow);
 
-          async function commitRename(ev, confirmMerge) {
-            const nextTitle = nameInp.value.trim();
-            if (!nextTitle) { hint.textContent = "请输入有效的新话题名"; return; }
-            if (nextTitle === pen.title) { bar.remove(); return; }
+            cancelB.addEventListener("click", () => { bar.remove(); requestAnimationFrame(reposition); });
 
-            const collides = model.allPens.some((p) => !p.isFreePasture && p.key !== pen.key && p.title === nextTitle);
-            if (collides && !confirmMerge) {
-              hint.textContent = `话题「${nextTitle}」已存在，确认将两个话题合并吗？`;
-              mergeRow.style.display = "flex";
-              mergeRow.replaceChildren();
-              const confirmB = el("button", "btn sm attn", "确认合并");
-              confirmB.type = "button";
-              confirmB.addEventListener("click", (cev) => {
-                if (!cev.isTrusted) return;
-                commitRename(cev, true);
-              });
-              const abortB = el("button", "btn sm", "取消");
-              abortB.type = "button";
-              abortB.addEventListener("click", () => { mergeRow.style.display = "none"; hint.textContent = ""; });
-              mergeRow.append(confirmB, abortB);
-              requestAnimationFrame(reposition);
-              return;
-            }
+            async function commitRename(ev, confirmMerge) {
+              const nextTitle = nameInp.value.trim();
+              if (!nextTitle) { hint.textContent = "请输入有效的新话题名"; return; }
+              if (nextTitle === pen.title) { bar.remove(); return; }
 
-            saveB.disabled = true;
-            hint.textContent = confirmMerge ? "正在合并话题…" : "正在保存新名称…";
-            try {
-              await actions.renameTopic(ev, pen.title, nextTitle, { confirmMerge });
-              pen.title = nextTitle;
-              pen.key = nextTitle;
-              if (currentView) currentView.id = nextTitle;
-              toast(confirmMerge ? `已合并至「${nextTitle}」` : `已重命名为「${nextTitle}」`);
-              renderPen(model, nextTitle);
-              reposition();
-            } catch (err) {
-              if (err && err.status === 409 && !confirmMerge) {
-                hint.textContent = `目标话题「${nextTitle}」已存在（409），是否确认合并？`;
+              const collides = model.allPens.some((p) => !p.isFreePasture && p.key !== pen.key && p.title === nextTitle);
+              if (collides && !confirmMerge) {
+                hint.textContent = `话题「${nextTitle}」已存在，确认将两个话题合并吗？`;
                 mergeRow.style.display = "flex";
                 mergeRow.replaceChildren();
                 const confirmB = el("button", "btn sm attn", "确认合并");
@@ -2172,24 +3195,65 @@
                 abortB.type = "button";
                 abortB.addEventListener("click", () => { mergeRow.style.display = "none"; hint.textContent = ""; });
                 mergeRow.append(confirmB, abortB);
-              } else {
-                hint.textContent = err.message || "重命名失败";
-                toast(err.message || "重命名失败", true);
+                requestAnimationFrame(reposition);
+                return;
               }
-            } finally {
-              saveB.disabled = false;
-            }
-          }
 
-          bar.addEventListener("submit", (ev) => {
-            ev.preventDefault();
-            if (!ev.isTrusted) return;
-            commitRename(ev, false);
+              saveB.disabled = true;
+              hint.textContent = confirmMerge ? "正在合并话题…" : "正在保存新名称…";
+              try {
+                await actions.renameTopic(ev, pen.title, nextTitle, { confirmMerge });
+                pen.title = nextTitle;
+                pen.key = nextTitle;
+                if (currentView) currentView.id = nextTitle;
+                toast(confirmMerge ? `已合并至「${nextTitle}」` : `已重命名为「${nextTitle}」`);
+                renderPen(model, nextTitle);
+                reposition();
+              } catch (err) {
+                if (err && err.status === 409 && !confirmMerge) {
+                  hint.textContent = `目标话题「${nextTitle}」已存在（409），是否确认合并？`;
+                  mergeRow.style.display = "flex";
+                  mergeRow.replaceChildren();
+                  const confirmB = el("button", "btn sm attn", "确认合并");
+                  confirmB.type = "button";
+                  confirmB.addEventListener("click", (cev) => {
+                    if (!cev.isTrusted) return;
+                    commitRename(cev, true);
+                  });
+                  const abortB = el("button", "btn sm", "取消");
+                  abortB.type = "button";
+                  abortB.addEventListener("click", () => { mergeRow.style.display = "none"; hint.textContent = ""; });
+                  mergeRow.append(confirmB, abortB);
+                } else {
+                  hint.textContent = err.message || "重命名失败";
+                  toast(err.message || "重命名失败", true);
+                }
+              } finally {
+                saveB.disabled = false;
+              }
+            }
+
+            bar.addEventListener("submit", (ev) => {
+              ev.preventDefault();
+              if (!ev.isTrusted) return;
+              commitRename(ev, false);
+            });
+            bodyEl.prepend(bar);
+            nameInp.focus();
+            nameInp.select();
+            requestAnimationFrame(reposition);
           });
-          bodyEl.prepend(bar);
-          nameInp.focus();
-          nameInp.select();
-          requestAnimationFrame(reposition);
+        }
+
+        headExtra.append(refBtn);
+
+        refBtn.addEventListener("click", async () => {
+          refBtn.disabled = true;
+          try {
+            await hydrateTopicIfNeeded(pen.key, { force: true, showToast: true });
+          } finally {
+            refBtn.disabled = false;
+          }
         });
       }
 
@@ -2235,13 +3299,46 @@
         const msg = el("div", "chat-msg" + (isUser ? " user" : "") + (isPending ? " chat-msg-pending-ref" : ""));
         msg.dataset.entryKey = buildEntryKey(e, idx, allEntries, pendingIds);
         if (eid) msg.dataset.entryId = eid;
+        if (e && e.role) msg.dataset.entryRole = String(e.role);
         const mh = el("div", "chat-msg-head");
         const whoSpan = el("span", "", isUser ? "我" : e.role === "collie" ? curPetName : "动态");
         const timeSpan = el("span", "chat-msg-time", e.at ? s.formatDuration(e.at) + "前" : "");
         mh.append(whoSpan, timeSpan);
-        const contentEl = el("div", "");
+        msg.append(mh);
+
+        // Render compact native-style excerpt quote badge when message quotes a text excerpt (e.re.excerpt)
+        if (e && e.re && typeof e.re === "object" && e.re.excerpt) {
+          const reText = cleanSelectionQuoteText(e.re.text || "");
+          if (reText) {
+            const reEntryId = String(e.re.entry || "").trim();
+            const reWho = e.re.who === "Collie" ? curPetName : String(e.re.who || "").trim();
+            const reTag = reEntryId ? "button" : "div";
+            const reBox = el(reTag, "chat-msg-re is-excerpt");
+            if (reTag === "button") reBox.type = "button";
+            reBox.title = reText;
+            if (reWho) reBox.append(el("span", "re-who", reWho));
+            reBox.append(el("span", "re-snip", formatExcerptQuotes(reText)));
+            if (reEntryId) {
+              reBox.dataset.gotoEntry = reEntryId;
+              reBox.addEventListener("click", () => {
+                const feedEl = penDomState && penDomState.feed;
+                if (!feedEl) return;
+                const target = Array.from(feedEl.querySelectorAll(".chat-msg[data-entry-id]")).find(
+                  (n) => n.dataset.entryId === reEntryId
+                );
+                if (target && typeof target.scrollIntoView === "function") {
+                  target.scrollIntoView({ behavior: "smooth", block: "center" });
+                  pulseLocateTarget(target, "msg-locate-pulse");
+                }
+              });
+            }
+            msg.append(reBox);
+          }
+        }
+
+        const contentEl = el("div", "chat-msg-body");
         renderRichText(contentEl, String(e.text || "").trim(), Array.isArray(e.files) ? e.files : null);
-        msg.append(mh, contentEl);
+        msg.append(contentEl);
         if (isPending) {
           const jumpBar = el("div", "chat-msg-pending-bar");
           const jumpBtn = el("button", "pending-locate-btn", "待你拍板 · ↓ 前往底部拍板");
@@ -2572,9 +3669,47 @@
       // Auto-scroll to bottom so latest message & pending decision card are immediately visible!
       scrollBodyToBottom({ settle: true });
 
-      // 4. Sticky Footer Multi-line Auto-Growing Composer with Native Image Paste / Drag-Drop / File Picker
+      // 4. Sticky Footer Multi-line Auto-Growing Composer with Native Image Paste / Drag-Drop / File Picker + Selection Quote Bar
       footEl.classList.remove("hidden");
       footEl.replaceChildren();
+      activeReplyQuote = null;
+
+      // Touch-mode selection quote action bar (anchors above footer on coarse-pointer devices, 1:1 with Collie native .sel-quote-bar)
+      const selQuoteBar = el("div", "sel-quote-bar");
+      selQuoteBar.setAttribute("role", "region");
+      selQuoteBar.setAttribute("aria-label", "选区引用操作");
+      selQuoteBar.setAttribute("aria-hidden", "true");
+      if ("inert" in selQuoteBar) selQuoteBar.inert = true;
+      const sqbPreview = el("span", "sqb-preview");
+      const sqbLbl = el("span", "sqb-lbl", "引用所选：");
+      const sqbText = el("span", "sqb-text");
+      sqbPreview.append(sqbLbl, sqbText);
+      const sqbBtn = el("button", "sqb-act");
+      sqbBtn.type = "button";
+      sqbBtn.setAttribute("tabindex", "-1");
+      const sqbSvg = document.createElementNS(SVG_NS, "svg");
+      sqbSvg.setAttribute("viewBox", "0 0 24 24");
+      sqbSvg.setAttribute("aria-hidden", "true");
+      const sqbP1 = document.createElementNS(SVG_NS, "path");
+      sqbP1.setAttribute("d", "M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z");
+      const sqbP2 = document.createElementNS(SVG_NS, "path");
+      sqbP2.setAttribute("d", "M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z");
+      sqbSvg.append(sqbP1, sqbP2);
+      sqbBtn.append(sqbSvg, el("span", "", "引用回复"));
+      selQuoteBar.append(sqbPreview, sqbBtn);
+      bindSelectionQuoteBtn(sqbBtn);
+
+      // Quote draft preview strip above composer (1:1 with Collie native #re-draft)
+      const reDraftEl = el("div", "re-draft");
+      reDraftEl.hidden = true;
+      const reDraftWhoEl = el("span", "re-who");
+      const reDraftTextEl = el("span", "re-t");
+      const reDraftCancelBtn = el("button", "re-cancel", "×");
+      reDraftCancelBtn.type = "button";
+      reDraftCancelBtn.title = "不引用了";
+      reDraftCancelBtn.setAttribute("aria-label", "取消引用");
+      reDraftCancelBtn.addEventListener("click", () => clearReplyQuote());
+      reDraftEl.append(reDraftWhoEl, reDraftTextEl, reDraftCancelBtn);
 
       const pendingFiles = []; // { id, name, blob, previewUrl, path, status: "uploading"|"ready"|"error", err, uploadPromise }
       let fileSeq = 0;
@@ -2627,6 +3762,12 @@
         requestAnimationFrame(reposition);
       });
       replyInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && activeReplyQuote && !ev.isComposing && ev.keyCode !== 229) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          clearReplyQuote();
+          return;
+        }
         if (!shouldSubmitComposerKey(ev)) return;
         ev.preventDefault();
         if (ev.isTrusted) {
@@ -2784,13 +3925,19 @@
             throw new Error("有图片尚未上传成功，请移除后重试");
           }
           const trustedEv = ev.isTrusted ? ev : { isTrusted: true };
+          const sentQuote = activeReplyQuote ? { ...activeReplyQuote } : null;
           await actions.whistleSay(trustedEv, {
             text: textVal,
             files: readyFiles,
             topic: pen.isFreePasture ? "" : pen.title,
+            ...(sentQuote ? {
+              re: sentQuote.entry,
+              ...(sentQuote.excerpt && sentQuote.text ? { quoteText: sentQuote.text } : {}),
+            } : {}),
           });
           replyInput.value = "";
           autoResizeReply();
+          clearReplyQuote({ reposition: false });
           for (const it of pendingFiles) {
             try { URL.revokeObjectURL(it.previewUrl); } catch (_) {}
           }
@@ -2806,8 +3953,17 @@
           sendBtn.disabled = false;
         }
       });
-      dropZone.append(thumbsWrap, replyForm, replyHint);
-      footEl.append(dropZone);
+      dropZone.append(reDraftEl, thumbsWrap, replyForm, replyHint);
+      footEl.append(selQuoteBar, dropZone);
+      if (penDomState) {
+        penDomState.reDraftEl = reDraftEl;
+        penDomState.reDraftWhoEl = reDraftWhoEl;
+        penDomState.reDraftTextEl = reDraftTextEl;
+        penDomState.replyInput = replyInput;
+        penDomState.selQuoteBar = selQuoteBar;
+        penDomState.selQuoteBarText = sqbText;
+        penDomState.selQuoteBarBtn = sqbBtn;
+      }
     }
 
     /* ---------------- 4b. Machine Island Drawer ---------------- */
@@ -3069,33 +4225,170 @@
         bodyEl.appendChild(autoBar);
       }
 
+      cleanupBarnSearch();
       const filterInput = el("input", "input");
-      filterInput.placeholder = tab === "topics" ? "筛选历史话题…" : "按标签、话题或引擎筛选历史 Agent…";
-      const listWrap = el("div", "");
-      listWrap.style.display = "flex";
-      listWrap.style.flexDirection = "column";
-      listWrap.style.gap = "8px";
-      bodyEl.append(filterInput, listWrap);
+      filterInput.placeholder = tab === "topics" ? "搜索羊圈及全库历史话题…" : "按标签、话题或引擎筛选历史 Agent…";
+      if (opts && typeof opts.filterText === "string" && opts.filterText) {
+        filterInput.value = opts.filterText;
+      }
+
+      const BARN_PAGE_SIZE = 50;
+      let activeTimeRange = (opts && typeof opts.timeRange === "string" && opts.timeRange) ? opts.timeRange : "all";
+      let visibleLimit = (opts && Number.isFinite(Number(opts.visibleLimit)) && Number(opts.visibleLimit) >= BARN_PAGE_SIZE)
+        ? Number(opts.visibleLimit)
+        : BARN_PAGE_SIZE;
+
+      let rangeBar = null;
+      let summaryEl = null;
+      const rangeButtons = new Map();
+      if (tab === "topics") {
+        const ranges = (storeMod && Array.isArray(storeMod.BARN_TIME_RANGES))
+          ? storeMod.BARN_TIME_RANGES
+          : [
+              { key: "all", label: "全部" },
+              { key: "24h", label: "24小时" },
+              { key: "7d", label: "7天" },
+              { key: "30d", label: "30天" },
+              { key: "older", label: "更早" },
+            ];
+        rangeBar = el("div", "barn-range-bar");
+        rangeBar.setAttribute("role", "group");
+        rangeBar.setAttribute("aria-label", "按活跃时间筛选羊圈话题");
+        for (const r of ranges) {
+          const btn = el("button", "barn-range-pill" + (activeTimeRange === r.key ? " active" : ""), r.label);
+          btn.type = "button";
+          btn.dataset.range = r.key;
+          btn.setAttribute("aria-pressed", activeTimeRange === r.key ? "true" : "false");
+          btn.addEventListener("click", () => {
+            if (activeTimeRange === r.key) return;
+            activeTimeRange = r.key;
+            visibleLimit = BARN_PAGE_SIZE;
+            if (currentView && currentView.opts) {
+              currentView.opts.timeRange = activeTimeRange;
+              currentView.opts.visibleLimit = visibleLimit;
+            }
+            for (const [k, b] of rangeButtons.entries()) {
+              const isAct = k === activeTimeRange;
+              b.classList.toggle("active", isAct);
+              b.setAttribute("aria-pressed", isAct ? "true" : "false");
+            }
+            redrawBarnList(store.getModel() || model);
+            lastRenderedViewSig = computeViewSignature(store.getModel() || model, currentView);
+            requestAnimationFrame(reposition);
+          });
+          rangeButtons.set(r.key, btn);
+          rangeBar.appendChild(btn);
+        }
+        summaryEl = el("div", "barn-list-summary");
+      }
+
+      const listWrap = el("div", "barn-list-wrap");
+      if (rangeBar && summaryEl) {
+        bodyEl.append(filterInput, rangeBar, summaryEl, listWrap);
+      } else {
+        bodyEl.append(filterInput, listWrap);
+      }
+
+      if (tab === "topics" && storeMod && typeof storeMod.createHistorySearchController === "function" && actions && typeof actions.searchSuperHistory === "function") {
+        barnHistorySearch = storeMod.createHistorySearchController({
+          searchFn: (q, signal) => actions.searchSuperHistory(q, { signal, limit: 50 }),
+          debounceMs: storeMod.HISTORY_SEARCH_DEBOUNCE_MS || 260,
+          onUpdate: () => {
+            if (!currentView || currentView.type !== "barn" || filterInput.isConnected === false) return;
+            redrawBarnList(store.getModel() || model);
+            requestAnimationFrame(reposition);
+          },
+        });
+      }
 
       var redrawBarnList = (nextModel) => {
         const activeModel = nextModel || model;
         const curBarnTopics = Array.isArray(activeModel.barnTopics) ? activeModel.barnTopics : [];
-        const q = filterInput.value.trim().toLowerCase();
+        const rawQ = filterInput.value.trim();
+        const q = rawQ.toLowerCase();
         listWrap.replaceChildren();
         if (tab === "topics") {
-          const items = curBarnTopics.filter(p => !q || `${p.title} ${p.preview || ""}`.toLowerCase().includes(q));
-          if (!items.length) {
-            listWrap.appendChild(el("div", "card-meta", "当前所有活跃话题都在草地上，羊圈里暂无更多历史话题。"));
-            return;
+          const rangeFiltered = (storeMod && typeof storeMod.filterBarnTopicsByRange === "function")
+            ? storeMod.filterBarnTopicsByRange(curBarnTopics, activeTimeRange, activeModel.now)
+            : curBarnTopics;
+          const items = rangeFiltered.filter((p) => {
+            if (!q) return true;
+            return `${p.title || ""} ${p.preview || ""} ${p.latestSummary || ""}`.toLowerCase().includes(q);
+          });
+
+          const hs = (rawQ && barnHistorySearch) ? barnHistorySearch.getState() : null;
+          let archiveItems = [];
+          if (rawQ && hs && storeMod && typeof storeMod.aggregateSearchHistoryTopics === "function") {
+            const matchedKeys = new Set(items.map((p) => p.key));
+            if (hs.query === rawQ && hs.status === "done") {
+              archiveItems = storeMod.aggregateSearchHistoryTopics(hs.rawData, activeModel, rawQ, { maxItems: 20, excludeKeys: matchedKeys });
+              if (archiveItems.length > 0 && activeTimeRange !== "all" && typeof storeMod.filterBarnTopicsByRange === "function") {
+                archiveItems = storeMod.filterBarnTopicsByRange(archiveItems, activeTimeRange, activeModel.now);
+              }
+            }
           }
-          for (const p of items.slice(0, 40)) {
+
+          if (summaryEl) {
+            const recentCnt = activeModel.counts?.barnRecentTopics ?? curBarnTopics.filter((p) => !p.isArchive).length;
+            const archiveCnt = activeModel.counts?.barnArchiveTopics ?? curBarnTopics.filter((p) => p.isArchive).length;
+            if (rawQ && archiveItems.length > 0) {
+              summaryEl.textContent = `当前筛选命中 ${items.length + archiveItems.length} 个话题（已加载 ${items.length} / ${curBarnTopics.length} · 全库正文 ${archiveItems.length}）`;
+            } else if (rawQ || activeTimeRange !== "all") {
+              summaryEl.textContent = `当前筛选命中 ${items.length} / ${curBarnTopics.length} 个话题`;
+            } else if (archiveCnt > 0) {
+              summaryEl.textContent = `共 ${curBarnTopics.length} 个历史话题（近期 ${recentCnt} · 历史归档 ${archiveCnt}）`;
+            } else {
+              summaryEl.textContent = `共 ${curBarnTopics.length} 个历史话题`;
+            }
+          }
+
+          const pageItems = items.slice(0, visibleLimit);
+          for (const p of pageItems) {
+            if (p.isArchive) {
+              const row = el("button", "btn barn-archive-row");
+              row.type = "button";
+              const top = el("div", "barn-archive-row-top");
+              const titleSpan = el("span", "barn-topic-title", p.title);
+              titleSpan.title = p.title;
+              top.appendChild(titleSpan);
+              if (p.pinned) {
+                top.appendChild(el("span", "badge barn-topic-pin", "置顶"));
+              }
+              top.appendChild(el("span", "badge barn-topic-time archive", "历史归档"));
+
+              const ago = p.latestAt && storeMod ? storeMod.formatDuration(p.latestAt, activeModel.now) : "";
+              const metaParts = [];
+              if (p.entryCount > 0) metaParts.push(`${p.entryCount} 条对话`);
+              if (ago) metaParts.push(`${ago}前`);
+              if (p.workerCount > 0) metaParts.push(`${p.workerCount} 个 Agent`);
+              if (p.latestSummary) metaParts.push(p.latestSummary);
+              const metaText = metaParts.length ? metaParts.join(" · ") : "点击加载完整历史对话";
+              const metaSpan = el("div", "barn-archive-row-meta", metaText);
+              metaSpan.title = p.latestSummary || p.title;
+
+              row.append(top, metaSpan);
+              row.addEventListener("click", () => open("topic", p.key, { archiveTopic: p }));
+              listWrap.appendChild(row);
+              continue;
+            }
+
             const itemWrap = el("div", "barn-topic-item");
             const row = el("button", "btn barn-topic-row");
             row.type = "button";
             const titleSpan = el("span", "barn-topic-title", `• ${p.title}`);
             titleSpan.title = p.title;
-            const timeSpan = el("span", "badge barn-topic-time", p.latestAt ? global.ColliePastureStore.formatDuration(p.latestAt) + "前" : "历史");
-            row.append(titleSpan, timeSpan);
+            row.appendChild(titleSpan);
+            if (p.hasUnread) {
+              const dot = el("span", "barn-topic-unread-dot", "");
+              dot.title = `有 ${p.unreadCount || 1} 条未读`;
+              row.appendChild(dot);
+            }
+            if (p.pinned) {
+              row.appendChild(el("span", "badge barn-topic-pin", "置顶"));
+            }
+            const timeLabel = p.latestAt && storeMod ? storeMod.formatDuration(p.latestAt, activeModel.now) + "前" : "近期";
+            const timeSpan = el("span", "badge barn-topic-time", timeLabel);
+            row.appendChild(timeSpan);
             row.addEventListener("click", () => open("topic", p.key));
 
             const releaseBtn = el("button", "btn sm barn-release-btn", "放回草原");
@@ -3114,6 +4407,83 @@
 
             itemWrap.append(row, releaseBtn);
             listWrap.appendChild(itemWrap);
+          }
+
+          if (items.length > visibleLimit) {
+            const remaining = items.length - visibleLimit;
+            const moreBar = el("div", "barn-more-bar");
+            const moreBtn = el("button", "btn sm barn-more-btn", `显示更多（还有 ${remaining} 个）`);
+            moreBtn.type = "button";
+            moreBtn.addEventListener("click", () => {
+              visibleLimit += BARN_PAGE_SIZE;
+              if (currentView && currentView.opts) currentView.opts.visibleLimit = visibleLimit;
+              redrawBarnList(store.getModel() || activeModel);
+              requestAnimationFrame(reposition);
+            });
+            moreBar.appendChild(moreBtn);
+            if (remaining > BARN_PAGE_SIZE && items.length <= 500) {
+              const allBtn = el("button", "btn sm", `全部展开 (${items.length})`);
+              allBtn.type = "button";
+              allBtn.addEventListener("click", () => {
+                visibleLimit = items.length;
+                if (currentView && currentView.opts) currentView.opts.visibleLimit = visibleLimit;
+                redrawBarnList(store.getModel() || activeModel);
+                requestAnimationFrame(reposition);
+              });
+              moreBar.appendChild(allBtn);
+            }
+            listWrap.appendChild(moreBar);
+          }
+
+          if (rawQ && hs && barnHistorySearch && storeMod && typeof storeMod.aggregateSearchHistoryTopics === "function") {
+            if (archiveItems.length > 0) {
+              listWrap.appendChild(el("div", "barn-archive-section-head", `全库正文历史归档 (${archiveItems.length})`));
+              for (const tp of archiveItems) {
+                const row = el("button", "btn barn-archive-row");
+                row.type = "button";
+                const top = el("div", "barn-archive-row-top");
+                const titleSpan = el("span", "barn-topic-title", tp.title);
+                titleSpan.title = tp.title;
+                const badgeSpan = el("span", "badge barn-topic-time archive", "历史归档");
+                top.append(titleSpan, badgeSpan);
+
+                const ago = tp.latestAt ? storeMod.formatDuration(tp.latestAt, activeModel.now) : "";
+                const metaParts = [`命中 ${tp.hitCount} 条`];
+                if (ago) metaParts.push(`${ago}前`);
+                if (tp.latestSummary) metaParts.push(tp.latestSummary);
+                const metaSpan = el("div", "barn-archive-row-meta", metaParts.join(" · "));
+                metaSpan.title = tp.latestSummary || tp.title;
+
+                row.append(top, metaSpan);
+                row.addEventListener("click", () => open("topic", tp.key, { archiveTopic: tp }));
+                listWrap.appendChild(row);
+              }
+            }
+
+            if (hs.query === rawQ && hs.status === "loading") {
+              listWrap.appendChild(el("div", "search-drop-status", "正在检索全库历史正文…"));
+              return;
+            }
+            if (hs.query === rawQ && hs.status === "error") {
+              if (!items.length) {
+                listWrap.appendChild(el("div", "card-meta", `本地羊圈未找到「${rawQ}」，全库检索暂不可用。`));
+              } else {
+                listWrap.appendChild(el("div", "search-drop-status", "全库历史检索暂不可用，当前仅显示已加载的羊圈话题"));
+              }
+              return;
+            }
+            if (!items.length && !archiveItems.length) {
+              listWrap.appendChild(el("div", "card-meta", `未找到包含「${rawQ}」的历史话题。`));
+            }
+            return;
+          }
+
+          if (!items.length) {
+            listWrap.appendChild(el("div", "card-meta", rawQ
+              ? `未找到包含「${rawQ}」的历史话题。`
+              : (activeTimeRange !== "all"
+                ? "当前时间范围内暂无历史话题，可切换「全部」浏览。"
+                : "当前所有活跃话题都在草地上，羊圈里暂无更多历史话题。")));
           }
           return;
         }
@@ -3172,7 +4542,18 @@
           listWrap.appendChild(card);
         }
       };
-      filterInput.addEventListener("input", () => redrawBarnList(store.getModel() || model));
+      filterInput.addEventListener("input", () => {
+        visibleLimit = BARN_PAGE_SIZE;
+        if (currentView && currentView.opts) {
+          currentView.opts.filterText = filterInput.value;
+          currentView.opts.visibleLimit = visibleLimit;
+        }
+        if (barnHistorySearch) barnHistorySearch.schedule(filterInput.value);
+        redrawBarnList(store.getModel() || model);
+      });
+      if (filterInput.value.trim() && barnHistorySearch) {
+        barnHistorySearch.schedule(filterInput.value);
+      }
       redrawBarnList(model);
     }
 
@@ -3594,7 +4975,7 @@
 
     function updatePenIncremental(model, penKey) {
       if (!penDomState || penDomState.penKey !== penKey) return;
-      const pen = model.allPens.find((p) => p.key === penKey);
+      const pen = resolvePenForView(model, penKey, currentView && currentView.id === penKey ? currentView.opts : null);
       if (!pen) return;
       const s = global.ColliePastureStore;
       const curPetName = getPetName(model);
@@ -3608,10 +4989,12 @@
         if (ago) subParts.push(`最近更新 ${ago}前`);
       }
       if (msgEntries.length > 0) subParts.push(`共 ${msgEntries.length} 条消息`);
+      else if (pen.isArchive && pen.hitCount > 0) subParts.push(`命中 ${pen.hitCount} 条`);
       if (pen.workingCount > 0) subParts.push(`${pen.workingCount} 个 Agent 执行中`);
       if (pen.attentionCards.length > 0) subParts.push(`${pen.attentionCards.length} 条待拍板`);
       if (pen.attentionAgentCount > 0) subParts.push(`${pen.attentionAgentCount} 个终端待答`);
       if (pen.hasWaitingTimer) subParts.push(`定时 ${pen.timerCountdown || "等待中"}`);
+      if (pen.isArchive) subParts.push("历史归档");
       if (!subParts.length) subParts.push("暂无消息记录 · 可在下方直接回复");
       const nextSub = subParts.join(" · ");
       if (nextSub !== penDomState.lastSubText) {
@@ -3739,6 +5122,11 @@
       isLightboxOpen: () => Boolean(lightboxEl && lightboxEl.classList.contains("open")),
       isOpen: () => Boolean(currentView),
       getAnchor: () => currentAnchor ? { ...currentAnchor } : null,
+      getReplyQuote: () => activeReplyQuote ? { ...activeReplyQuote } : null,
+      setReplyQuote: (target, opts) => setReplyQuote(target, opts),
+      clearReplyQuote: (opts) => clearReplyQuote(opts),
+      hasOpenSelectionQuote: () => isSelectionQuoteOpen(),
+      dismissSelectionQuote: () => dismissSelectionQuote(),
       refreshIfOpen() {
         if (!currentView) return;
         const model = store.getModel();
@@ -3748,12 +5136,52 @@
           updatePenIncremental(model, currentView.id);
           return;
         }
+        // Peer DM popover: header/revocation status updates safely without touching body or draft focus
+        if (currentView.type === "peer") {
+          const p = (model.peers || []).find((x) => x.id === currentView.id);
+          if (p) {
+            const isOnline = Boolean(p.online);
+            const statusText = isOnline ? "在线串门中" : (p.status === "paused" ? "已暂停接待" : "离线 · 栅栏边小憩");
+            const subParts = [statusText];
+            if (p.mode) subParts.push(peerModeLabel(p.mode));
+            if (p.note) subParts.push(p.note);
+            setHeader(
+              `狗友私信 · ${p.name}`,
+              subParts.join(" · "),
+              el("span", `badge ${isOnline ? "working" : "idle"}`, isOnline ? "在线" : "离线"),
+              "mail"
+            );
+          } else {
+            const peerName = (peerDmState && peerDmState.peer && peerDmState.peer.name) || currentView.id;
+            if (peerDmState) {
+              peerDmState.peer = { ...(peerDmState.peer || { id: currentView.id, name: peerName }), status: "revoked_by_peer", online: false };
+            }
+            setHeader(
+              `狗友私信 · ${peerName}`,
+              "连接已解除或已移除 · 无法继续发送私信",
+              el("span", "badge idle", "已解除"),
+              "mail"
+            );
+            const ta = footEl && typeof footEl.querySelector === "function" ? footEl.querySelector(".peer-dm-input") : null;
+            const sendBtn = footEl && typeof footEl.querySelector === "function" ? footEl.querySelector(".peer-dm-send") : null;
+            if (ta) {
+              ta.disabled = true;
+              ta.placeholder = "对方已解除连接，无法发送私信";
+            }
+            if (sendBtn) {
+              sendBtn.disabled = true;
+            }
+          }
+          return;
+        }
         // Never tear down live typing or active terminal SSE while user is interacting with inputs or streams
         const ae = document.activeElement;
         if (ae && root.contains(ae) && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) {
           return;
         }
-        if (["whistle", "agent", "windmill"].includes(currentView.type)) return;
+        if (["whistle", "agent", "windmill"].includes(currentView.type)) {
+          return;
+        }
         // Decision popover: auto-close cleanly when 0 pending cards remain, or refresh only when card set changed!
         if (currentView.type === "decision") {
           const remaining = [...(model.attentionCards || []), ...(model.reviewCards || [])];
@@ -3776,6 +5204,14 @@
     POPOVER_DEFAULT_WIDTH,
     POPOVER_MIN_WIDTH,
     POPOVER_WIDE_TARGET,
+    SEL_QUOTE_MAX_RUNES,
+    SEL_QUOTE_MIN_RUNES,
+    SEL_EXCLUDE_SEL,
+    cleanSelectionQuoteText,
+    formatExcerptQuotes,
+    effectiveRangeBoundaryNode,
+    resolveSelectionQuoteTarget,
+    computeSelectionPopPosition,
     isWidenableViewType,
     getPopoverWidthBounds,
     loadPopoverWidthPref,
@@ -3788,6 +5224,7 @@
     shouldShowQuotaPoolDetails,
     resolveEntryDecision,
     resolvePendingCardContent,
+    buildArchiveTopicPen,
     createDrawer,
   });
   global.ColliePastureDrawer = api;

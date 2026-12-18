@@ -26,8 +26,19 @@ import sys
 import threading
 import time
 
+def _load_plugin_version() -> str:
+    try:
+        meta = json.loads((Path(__file__).resolve().parent / "plugin.json").read_text(encoding="utf-8"))
+        ver = str(meta.get("version") or "").strip()
+        if ver:
+            return ver
+    except Exception:
+        pass
+    return "0.5.0"
+
+
 PLUGIN = "collie-pasture"
-VERSION = "0.4.1"
+VERSION = _load_plugin_version()
 ENTRY = Path(__file__).resolve()
 DEFAULTS = {
     "host": "127.0.0.1",

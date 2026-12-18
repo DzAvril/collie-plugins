@@ -189,6 +189,7 @@
 
     // Entity dynamic motion states (all in 1920x1080 world coordinates, keyed by Topic key)
     const sheepMotion = new Map(); // topic.key -> { x, y, tx, ty, vx, vy, dir, gaitPhase, pauseTimer, behavior, phase }
+    const peerMotion = new Map();  // peer.id -> { x, y, tx, ty, vx, vy, dir, gaitPhase, pauseTimer, moving, phase }
     const knownTopicKeys = new Set();
     let newestTopicKey = null;
     let newestTopicUntil = 0;
@@ -590,11 +591,16 @@
     }
 
     function petEntity(kind, id) {
-      const reaction = CreaturesMod.getPettingReaction(kind, coat);
+      const reaction = CreaturesMod.getPettingReaction(kind === "peer" ? "collie" : kind, coat);
       let x = collie.x;
       let y = collie.y;
-      const key = kind === "collie" ? "collie" : String(id || "");
-      if (kind !== "collie") {
+      const key = kind === "collie" ? "collie" : (kind === "peer" ? `peer:${id || ""}` : String(id || ""));
+      if (kind === "peer") {
+        const m = peerMotion.get(String(id || "")) || (layout?.peerNodes || []).find((p) => p.id === id);
+        if (!m) return null;
+        x = m.x;
+        y = m.y;
+      } else if (kind !== "collie") {
         const m = sheepMotion.get(key) || (layout?.sheepNodes || []).find((s) => s.key === key);
         if (!m) return null;
         x = m.x;
@@ -801,6 +807,15 @@
         canvas.classList.remove("dragging");
       }
 
+      if (layout && Array.isArray(layout.peerNodes)) {
+        const livePeerIds = new Set(layout.peerNodes.map((p) => p.id));
+        for (const k of peerMotion.keys()) {
+          if (!livePeerIds.has(k)) peerMotion.delete(k);
+        }
+      } else {
+        peerMotion.clear();
+      }
+
       // Detect newly arriving active topics, newly started working topics (Collie nudge!), & newly completed topics (golden stars + sheep baa!)
       if (model && Array.isArray(model.allPens)) {
         const hadKnown = knownTopicKeys.size > 0;
@@ -915,6 +930,7 @@
       if (ws.ambientAnimated) return true;
       if (!model) return false;
       if (layout && layout.sheepNodes && layout.sheepNodes.length > 0) return true;
+      if (layout && layout.peerNodes && layout.peerNodes.some((p) => p.online)) return true;
       if (model.counts.working > 0 || model.counts.attention > 0 || model.counts.timers > 0) return true;
       if (model.router.status === "working" || model.router.dreaming || model.router.handover) return true;
       if (collie.moving || performance.now() < newestTopicUntil) return true;
@@ -1318,6 +1334,69 @@
                 mb.x = sb.x; mb.y = sb.y;
               }
             }
+          }
+        }
+      }
+
+      // Gentle visitor peer dog strolling in the foreground-left visitor meadow
+      if (layout && Array.isArray(layout.peerNodes) && layout.peerNodes.length > 0) {
+        for (let i = 0; i < layout.peerNodes.length; i++) {
+          const pn = layout.peerNodes[i];
+          let pm = peerMotion.get(pn.id);
+          if (!pm) {
+            pm = {
+              x: pn.homeX,
+              y: pn.homeY,
+              tx: pn.homeX,
+              ty: pn.homeY,
+              vx: 0,
+              vy: 0,
+              dir: pn.dir || "SE",
+              gaitPhase: pn.phase || 0,
+              pauseTimer: 2.2 + ((i * 1.37) % 3.5),
+              moving: false,
+              phase: pn.phase || 0,
+            };
+            peerMotion.set(pn.id, pm);
+          }
+          if (!pn.online) {
+            pm.x += (pn.homeX - pm.x) * Math.min(1, dt * 3);
+            pm.y += (pn.homeY - pm.y) * Math.min(1, dt * 3);
+            pm.vx = 0;
+            pm.vy = 0;
+            pm.moving = false;
+            continue;
+          }
+          const dx = pm.tx - pm.x;
+          const dy = pm.ty - pm.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 6) {
+            pm.vx = 0;
+            pm.vy = 0;
+            pm.moving = false;
+            pm.pauseTimer -= dt;
+            if (pm.pauseTimer <= 0) {
+              const ang = Math.random() * Math.PI * 2;
+              const rad = 0.4 + Math.random() * 0.6;
+              const cand = LayoutMod.resolveCollision(
+                pn.homeX + Math.cos(ang) * (pn.roamRx || 26) * rad,
+                pn.homeY + Math.sin(ang) * (pn.roamRy || 12) * rad,
+                24
+              );
+              pm.tx = cand.x;
+              pm.ty = cand.y;
+              pm.pauseTimer = 3.0 + Math.random() * 4.2;
+            }
+          } else {
+            const speed = 28;
+            const step = Math.min(dist, speed * dt);
+            pm.vx = (dx / dist) * speed;
+            pm.vy = (dy / dist) * speed;
+            pm.x += (dx / dist) * step;
+            pm.y += (dy / dist) * step;
+            pm.moving = true;
+            pm.dir = CreaturesMod.resolveDirection(pm.vx, pm.vy, pm.dir);
+            pm.gaitPhase = (pm.gaitPhase + dt * 6.5) % 4;
           }
         }
       }
@@ -2329,7 +2408,9 @@
       if (!sprite) return;
       const pw = sprite.w;
       const ph = sprite.h;
-      const bx = x - pw / 2;
+      const visLeft = Math.max(0, camera.screenToWorld(0, 0).x);
+      const visRight = Math.min(LayoutMod.WORLD_W, camera.screenToWorld(viewW, 0).x);
+      const bx = clampBubbleX(x, pw, visLeft, visRight, 12);
       let by = y - ph;
 
       // Lightweight anti-overlap nudge against mailbox plaque & other speech bubbles
@@ -2749,6 +2830,94 @@
       });
     }
 
+    function drawPeerEntity(pn, pal) {
+      const peer = pn.peer;
+      if (!peer) return;
+      const pm = peerMotion.get(pn.id) || {
+        x: pn.x,
+        y: pn.y,
+        dir: pn.dir || "SE",
+        gaitPhase: 0,
+        moving: false,
+      };
+      const isOnline = Boolean(peer.online);
+      const pose = isOnline ? (pm.moving ? "run" : "stand") : "sleep";
+      const sc = LayoutMod.depthScale(pm.y) * 0.88;
+      const wState = weather.getState();
+      const coatCfg = SpritesMod.getCoatConfig(pn.coatId || "shiba");
+      const isSelected = selectedTarget && selectedTarget.kind === "peer" && selectedTarget.id === pn.id;
+      const isHovered = hoveredTarget && hoveredTarget.kind === "peer" && hoveredTarget.id === pn.id;
+      const peerKey = `peer:${pn.id}`;
+      const hopY = getHopOffset(peerKey);
+
+      ctx.save();
+      ctx.globalAlpha = isOnline ? 1 : 0.74;
+      const geom = CreaturesMod.drawRouterPet(ctx, {
+        x: pm.x,
+        y: pm.y + hopY,
+        scale: sc,
+        dir: pm.dir,
+        pose,
+        gaitFrame: pm.gaitPhase,
+        clock: animClock + (pn.phase || 0),
+        coatId: coatCfg.id,
+        assets,
+        nightAlpha: wState.nightAlpha,
+        isSelected,
+        isHovered: effectsEnabled && isHovered,
+        selectRingColor: "#2e90a8",
+      });
+      ctx.restore();
+
+      const dotColor = isOnline ? "#22c55e" : "#94a3b8";
+      const displayName = CreaturesMod.truncateTopicLabel(peer.name || pn.id, 10);
+      const pillLabel = isOnline ? `串门 · ${displayName}` : `${displayName} · 离线`;
+      const strokeColor = isSelected || isHovered
+        ? "#2e90a8"
+        : (peer.hasUnread ? "#f59e0b" : (isOnline ? "rgba(46, 144, 168, 0.72)" : pal.pillBorder));
+      const sprite = getPillSprite(pillLabel, "", 11, dotColor, strokeColor, 1.2, dotColor, isOnline, pal);
+      const lw = sprite ? sprite.w : 88;
+      const lh = sprite ? sprite.h : 20;
+      const lx = pm.x - lw / 2;
+      const ly = geom.topY - lh - 5 * sc;
+
+      const petBubble = entityBubbles.get(peerKey);
+      let activeBubble = (petBubble && animClock < petBubble.until) ? petBubble : null;
+      if (!activeBubble && peer.hasUnread && peer.greetingText) {
+        activeBubble = { text: peer.greetingText, accent: "#2e90a8" };
+      }
+
+      if (!labelsHidden || isHovered || isSelected || Boolean(activeBubble)) {
+        pendingPills.push({
+          kind: "peer",
+          id: pn.id,
+          x: lx,
+          y: ly,
+          origX: lx,
+          origY: ly,
+          w: lw,
+          h: lh,
+          priority: isSelected ? 88 : (peer.hasUnread ? 82 : (isOnline ? 72 : 52)),
+          centerX: pm.x,
+          anchorX: pm.x,
+          anchorY: geom.topY,
+          alpha: isOnline ? 1 : 0.82,
+          sprite,
+          bubble: activeBubble,
+        });
+      }
+
+      hitItems.push({
+        kind: "peer",
+        id: pn.id,
+        data: peer,
+        x: Math.min(pm.x - geom.width * 0.52, lx - 4),
+        y: ly - 4,
+        w: Math.max(geom.width * 1.05, lw + 8),
+        h: (pm.y + 12) - (ly - 4),
+      });
+    }
+
     function drawResolvedPillsPass(pal) {
       if (!pendingPills.length) {
         lastRenderedPillRects = [];
@@ -3114,13 +3283,20 @@
           }
         }
 
-        // Layer 4: Y-Depth Sorted Ground Entities (Mailbox, Topic Sheep, Collie — pooled structs, 0 closures per frame!)
+        // Layer 4: Y-Depth Sorted Ground Entities (Mailbox, Topic Sheep, Collie, Visitor Peer Dogs)
         ctx.globalAlpha = 1;
         renderEntities.push({ kind: 0, y: layout.mailbox.footY, ref: layout.mailbox });
         for (let i = 0; i < layout.sheepNodes.length; i++) {
           const sn = layout.sheepNodes[i];
           const m = sheepMotion.get(sn.key);
           renderEntities.push({ kind: 1, y: m ? m.y : sn.y, ref: sn });
+        }
+        if (Array.isArray(layout.peerNodes)) {
+          for (let i = 0; i < layout.peerNodes.length; i++) {
+            const pn = layout.peerNodes[i];
+            const pm = peerMotion.get(pn.id);
+            renderEntities.push({ kind: 3, y: pm ? pm.y : pn.y, ref: pn });
+          }
         }
         renderEntities.push({ kind: 2, y: collie.y, ref: null });
 
@@ -3129,6 +3305,7 @@
           const e = renderEntities[i];
           if (e.kind === 1) drawSheepEntity(e.ref, pal);
           else if (e.kind === 0) drawMailboxEntity(e.ref, pal);
+          else if (e.kind === 3) drawPeerEntity(e.ref, pal);
           else drawCollieEntity(pal);
         }
 
@@ -3278,6 +3455,17 @@
         miniCtx.beginPath();
         miniCtx.arc(m.x * sx, m.y * sy, 2.5, 0, Math.PI * 2);
         miniCtx.fill();
+      }
+      // Subtle visitor peer dog dots on minimap
+      if (Array.isArray(layout.peerNodes)) {
+        for (let i = 0; i < layout.peerNodes.length; i++) {
+          const pn = layout.peerNodes[i];
+          const pm = peerMotion.get(pn.id) || pn;
+          miniCtx.fillStyle = pn.online ? "#38bdf8" : "rgba(148, 163, 184, 0.7)";
+          miniCtx.beginPath();
+          miniCtx.arc(pm.x * sx, pm.y * sy, pn.online ? 2.4 : 1.8, 0, Math.PI * 2);
+          miniCtx.fill();
+        }
       }
 
       // Viewport rectangle
@@ -3767,6 +3955,10 @@
           const m = sheepMotion.get(id);
           if (m) return camera.worldToScreen(m.x, m.y - 30);
         }
+        if (kind === "peer" && id) {
+          const pm = peerMotion.get(id) || (layout?.peerNodes || []).find((p) => p.id === id);
+          if (pm) return camera.worldToScreen(pm.x, pm.y - 30);
+        }
         if (kind === "mailbox" && layout?.mailbox) return camera.worldToScreen(layout.mailbox.footX, layout.mailbox.footY - 50);
         return { x: viewW * 0.5, y: viewH * 0.45 };
       },
@@ -3835,6 +4027,14 @@
     };
   }
 
+  function clampBubbleX(centerX, bubbleW, visMinX, visMaxX, margin) {
+    const pad = Number.isFinite(margin) ? margin : 12;
+    const minBx = visMinX + pad;
+    const maxBx = visMaxX - bubbleW - pad;
+    if (maxBx < minBx) return minBx;
+    return clamp(centerX - bubbleW / 2, minBx, maxBx);
+  }
+
   const api = Object.freeze({
     VALID_FILTER_STATES,
     normalizeFilterState,
@@ -3843,6 +4043,7 @@
     reconcileSpotlightFilter,
     computeSheepRenderAlpha,
     shouldCancelDragOnMouseMove,
+    clampBubbleX,
     createRenderer,
   });
 
