@@ -2408,7 +2408,9 @@
       if (!sprite) return;
       const pw = sprite.w;
       const ph = sprite.h;
-      const bx = x - pw / 2;
+      const visLeft = Math.max(0, camera.screenToWorld(0, 0).x);
+      const visRight = Math.min(LayoutMod.WORLD_W, camera.screenToWorld(viewW, 0).x);
+      const bx = clampBubbleX(x, pw, visLeft, visRight, 12);
       let by = y - ph;
 
       // Lightweight anti-overlap nudge against mailbox plaque & other speech bubbles
@@ -4025,6 +4027,14 @@
     };
   }
 
+  function clampBubbleX(centerX, bubbleW, visMinX, visMaxX, margin) {
+    const pad = Number.isFinite(margin) ? margin : 12;
+    const minBx = visMinX + pad;
+    const maxBx = visMaxX - bubbleW - pad;
+    if (maxBx < minBx) return minBx;
+    return clamp(centerX - bubbleW / 2, minBx, maxBx);
+  }
+
   const api = Object.freeze({
     VALID_FILTER_STATES,
     normalizeFilterState,
@@ -4033,6 +4043,7 @@
     reconcileSpotlightFilter,
     computeSheepRenderAlpha,
     shouldCancelDragOnMouseMove,
+    clampBubbleX,
     createRenderer,
   });
 

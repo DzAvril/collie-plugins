@@ -4278,7 +4278,30 @@ test("PR #8 review fixes: CSS vars & barn clipping, peer spacing, DM race/unread
   assert.match(css, /\.barn-autopen-bar\s*\{[^}]*flex-shrink:\s*0/s, ".barn-autopen-bar must set flex-shrink: 0");
   assert.match(css, /\.popover-body\s*>\s*\*\s*\{[^}]*flex-shrink:\s*0/s, ".popover-body direct children must not shrink");
 
-  // 2. Peer layout: 2 online + 1 offline peers stay well-separated and clear of trough & sheep
+  // 2. Peer layout: 2 online + 1 offline peers stay well-separated and clear of trough & sheep,
+  // with online[0] and offline[0] horizontally staggered so unread bubbles never cover offline peers
+  assert.ok(Layout.PEER_VISITOR_SLOTS[0].x >= 290, `First online peer slot x (${Layout.PEER_VISITOR_SLOTS[0].x}) must be >= 290`);
+  assert.ok(Layout.PEER_OFFLINE_SLOTS[0].x >= 480, `First offline peer slot x (${Layout.PEER_OFFLINE_SLOTS[0].x}) must be >= 480`);
+  assert.ok(
+    Math.abs(Layout.PEER_OFFLINE_SLOTS[0].x - Layout.PEER_VISITOR_SLOTS[0].x) >= 150,
+    `First online (${Layout.PEER_VISITOR_SLOTS[0].x}) and offline (${Layout.PEER_OFFLINE_SLOTS[0].x}) peer slots must be horizontally staggered`
+  );
+
+  // Speech bubble horizontal viewport clamp prevents left/right clipping under 1440x900 viewport
+  const cam1440 = camera.createCamera({ worldW: Layout.WORLD_W, worldH: Layout.WORLD_H });
+  cam1440.setViewport(1440, 900);
+  cam1440.fitWorld(false);
+  const visLeft = Math.max(0, cam1440.screenToWorld(0, 0).x);
+  const visRight = Math.min(Layout.WORLD_W, cam1440.screenToWorld(1440, 0).x);
+  const wideBubbleW = 280;
+  const clampedLeftBx = rendererMod.clampBubbleX(Layout.PEER_VISITOR_SLOTS[0].x, wideBubbleW, visLeft, visRight, 12);
+  assert.ok(clampedLeftBx >= visLeft + 12, `Bubble left (${clampedLeftBx}) must stay >= visLeft + 12 (${visLeft + 12})`);
+  assert.ok(cam1440.worldToScreen(clampedLeftBx, 740).x >= 0, "Bubble left edge must never clip past 1440x900 canvas left bound");
+  const extremeLeftBx = rendererMod.clampBubbleX(120, wideBubbleW, visLeft, visRight, 12);
+  assert.ok(extremeLeftBx >= visLeft + 12, `Extreme-left bubble (${extremeLeftBx}) must clamp to >= visLeft + 12 (${visLeft + 12})`);
+  const extremeRightBx = rendererMod.clampBubbleX(1850, wideBubbleW, visLeft, visRight, 12);
+  assert.ok(extremeRightBx + wideBubbleW <= visRight - 12, `Extreme-right bubble right edge (${extremeRightBx + wideBubbleW}) must clamp to <= visRight - 12 (${visRight - 12})`);
+
   const peerNodes = Layout.computePeerNodes(
     [
       { id: "p_on_1", name: "小柴一号", online: true, status: "active" },
@@ -4292,6 +4315,11 @@ test("PR #8 review fixes: CSS vars & barn clipping, peer spacing, DM race/unread
     }
   );
   assert.equal(peerNodes.length, 3);
+  assert.ok(peerNodes[0].x >= 290, `First online peer node x (${peerNodes[0].x}) must stay >= 290`);
+  assert.ok(
+    Math.abs(peerNodes[2].x - peerNodes[0].x) >= 150,
+    `First online (${peerNodes[0].x}) and first offline (${peerNodes[2].x}) peer nodes must stay in distinct columns`
+  );
   for (const pn of peerNodes) {
     assert.ok(pn.y >= 742, `Peer ${pn.id} y=${pn.y} must stay clear below water-trough (y=657)`);
   }

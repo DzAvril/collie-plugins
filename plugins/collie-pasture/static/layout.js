@@ -150,21 +150,22 @@
   ]);
 
   // Dedicated sunlit foreground-left Visitor Meadow for online peer dogs (clear of sheep, trough, camps & mailbox).
+  // Horizontally staggered from PEER_OFFLINE_SLOTS so unread bubbles above online peers never cover offline peers.
   const PEER_VISITOR_SLOTS = Object.freeze([
-    { id: "peer-1", x: 246, y: 892, rx: 22, ry: 10 },
-    { id: "peer-2", x: 416, y: 928, rx: 22, ry: 10 },
-    { id: "peer-3", x: 468, y: 834, rx: 20, ry: 10 },
-    { id: "peer-4", x: 340, y: 822, rx: 18, ry: 8 },
-    { id: "peer-5", x: 525, y: 942, rx: 18, ry: 8 },
-    { id: "peer-6", x: 226, y: 820, rx: 18, ry: 8 },
+    { id: "peer-1", x: 298, y: 892, rx: 22, ry: 10 },
+    { id: "peer-2", x: 434, y: 932, rx: 22, ry: 10 },
+    { id: "peer-3", x: 520, y: 846, rx: 20, ry: 10 },
+    { id: "peer-4", x: 366, y: 824, rx: 18, ry: 8 },
+    { id: "peer-5", x: 222, y: 950, rx: 18, ry: 8 },
+    { id: "peer-6", x: 234, y: 822, rx: 18, ry: 8 },
   ]);
 
-  // Low-key quiet fence-side rest strip for offline/paused paired peers (well below water-trough & above online slots).
+  // Low-key quiet fence-side rest strip for offline/paused paired peers (well below water-trough & horizontally staggered from online slots).
   const PEER_OFFLINE_SLOTS = Object.freeze([
-    { id: "peer-off-1", x: 268, y: 766, rx: 6, ry: 4 },
-    { id: "peer-off-2", x: 404, y: 762, rx: 6, ry: 4 },
-    { id: "peer-off-3", x: 534, y: 768, rx: 6, ry: 4 },
-    { id: "peer-off-4", x: 336, y: 826, rx: 6, ry: 4 },
+    { id: "peer-off-1", x: 516, y: 764, rx: 6, ry: 4 },
+    { id: "peer-off-2", x: 380, y: 756, rx: 6, ry: 4 },
+    { id: "peer-off-3", x: 244, y: 764, rx: 6, ry: 4 },
+    { id: "peer-off-4", x: 540, y: 836, rx: 6, ry: 4 },
   ]);
 
   const PEER_COAT_ORDER = Object.freeze([
