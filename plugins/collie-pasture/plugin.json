@@ -1,0 +1,69 @@
+{
+  "schema_version": 2,
+  "id": "collie-pasture",
+  "name": "青青草原",
+  "subtitle": "单机 Agent 可视化态势与交互草原",
+  "description": "纯单机版 Collie Topic-first 2.5D 可视化交互草原（Linux only）：2.5D 写实开阔草原上每只羊代表一个活跃话题，支持随实时天气与固定城市自动变换草原气候氛围、四向真实迈步与贴地阴影、底层 Agent 退居折叠执行详情、点击就近悬浮弹窗直接回复与原地拍板。浏览与控制不唤醒 Router，不上传对话与工作区数据；仅在启用动态天气或城市搜索时通过 HTTPS 访问公开天气与地理编码服务。",
+  "author": "DzAvril",
+  "license": "MIT",
+  "version": "0.4.0",
+  "min_collie_version": "0.4.14",
+  "kind": "service",
+  "icon": "activity",
+  "sidebar": {
+    "enabled": true,
+    "title": "青青草原",
+    "icon": "activity"
+  },
+  "requires": {
+    "os": ["linux"],
+    "bins": ["python3"],
+    "min_versions": { "python3": "3.10" }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "owner_only",
+    "network": [
+      "127.0.0.1",
+      "api.open-meteo.com",
+      "geocoding-api.open-meteo.com",
+      "ipwho.is",
+      "wttr.in",
+      "api.bigdatacloud.net",
+      "nominatim.openstreetmap.org"
+    ]
+  },
+  "install_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "init"],
+  "start_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "start"],
+  "stop_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "stop"],
+  "restart_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "restart"],
+  "uninstall_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "uninstall"],
+  "status_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/status.py"],
+  "logs": {
+    "type": "file",
+    "path": "${COLLIE_DIR}/collie-pasture/service.log",
+    "tail_lines": 80
+  },
+  "config_file": "${COLLIE_DIR}/collie-pasture/config.json",
+  "config_schema": [
+    {
+      "key": "port",
+      "label": "本机监听端口（0 为自动分配临时端口）",
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 65535,
+      "help": "仅监听 127.0.0.1；推荐保持 0 自动分配，避免与其他本机插件冲突。"
+    },
+    {
+      "key": "default_view",
+      "label": "默认牧场分区模式",
+      "type": "select",
+      "default": "topic",
+      "options": [
+        { "value": "topic", "label": "按话题分围栏（推荐）" },
+        { "value": "machine", "label": "按机器分地形" }
+      ]
+    }
+  ]
+}

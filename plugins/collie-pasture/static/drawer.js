@@ -1,0 +1,3795 @@
+/* Right slide-over interactive drawer: Agent live terminal SSE, Decisions, Whistle/Spawn, Barn, Windmill, Quota, Silo. */
+(function (global) {
+  "use strict";
+
+  const ANSI_COLORS = {
+    30: "#4c5450", 31: "#e07a72", 32: "#6bc48e", 33: "#e0b363",
+    34: "#6fa8dc", 35: "#c394d6", 36: "#63c2be", 37: "#dce3de",
+    90: "#7a857f", 91: "#f09992", 92: "#8cdca9", 93: "#f0cb84",
+    94: "#94c1eb", 95: "#d9b4e8", 96: "#8adbd7", 97: "#ffffff",
+  };
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  /**
+   * Lightweight inline SVG icon factory (zero emoji tofu across all OS/font stacks, CSP-safe).
+   */
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const ICON_PATHS = {
+    mail:    ['M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z', 'm22 8-10 6L2 8'],
+    note:    ['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z', 'M14 2v6h6', 'M8 13h8', 'M8 17h5'],
+    lock:    ['M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z', 'M7 11V7a5 5 0 0 1 10 0v4'],
+    warn:    ['M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z', 'M12 9v4', 'M12 17h.01'],
+    silo:    ['M3 20h18', 'M6 20V11', 'M12 20V6', 'M18 20v-7'],
+    drop:    ['M12 2.7 6.3 9.6a7 7 0 1 0 11.4 0Z'],
+    wind:    ['M17.7 7.7a2.5 2.5 0 1 1 1.8 4.3H2', 'M9.6 4.6A2 2 0 1 1 11 8H2', 'M12.6 19.4A2 2 0 1 0 14 16H2'],
+    refresh: ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6'],
+    stop:    ['M6 6h12v12H6Z'],
+    play:    ['M6 4l14 8-14 8Z'],
+    plus:    ['M12 5v14', 'M5 12h14'],
+    cpu:     ['M5 5h14v14H5Z', 'M9 9h6v6H9Z', 'M9 2v3', 'M15 2v3', 'M9 19v3', 'M15 19v3', 'M2 9h3', 'M2 15h3', 'M19 9h3', 'M19 15h3'],
+    pin:     ['M12 17v5', 'M9 11V4h6v7l3 3H6Z'],
+    spark:   ['M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8Z'],
+  };
+
+  function svgIcon(name, size) {
+    const sz = size || 14;
+    const span = document.createElement("span");
+    span.className = "ui-ico";
+    span.setAttribute("aria-hidden", "true");
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", String(sz));
+    svg.setAttribute("height", String(sz));
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    for (const d of (ICON_PATHS[name] || ICON_PATHS.spark)) {
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("d", d);
+      svg.appendChild(p);
+    }
+    span.appendChild(svg);
+    return span;
+  }
+
+  function labelWithIcon(iconName, text, size) {
+    const wrap = el("span", "head-with-ico");
+    wrap.append(svgIcon(iconName, size || 14), el("span", "", text));
+    return wrap;
+  }
+
+  /**
+   * Resolve the user's made choice for a Collie decision entry (options / switch_options).
+   * Checks optimistic local picks, Collie server `e.pick`, compat fields (`picked`/`choice`/`chosen`/`answered`),
+   * and linked user reply entries (`re.entry === e.id` or `re === e.id`).
+   * Returns null if not a decision entry or still actively pending.
+   */
+  function resolveEntryDecision(entry, allEntries, resolvedChoices, activePendingIds) {
+    if (!entry || typeof entry !== "object") return null;
+    const eid = String(entry.id || "").trim();
+    const opts = Array.isArray(entry.options) ? entry.options : [];
+    const switchOpts = Array.isArray(entry.switch_options) ? entry.switch_options : [];
+    const hasOptions = opts.length > 0 || switchOpts.length > 0;
+
+    const getLocal = () => {
+      if (!eid || !resolvedChoices) return null;
+      if (resolvedChoices instanceof Map) return resolvedChoices.get(eid) || null;
+      if (typeof resolvedChoices === "object") return resolvedChoices[eid] || null;
+      return null;
+    };
+
+    const localPick = getLocal();
+    if (localPick && (localPick.state || localPick.text)) {
+      return {
+        state: String(localPick.state || (localPick.text ? "picked" : "dismissed")),
+        text: String(localPick.text || "").trim(),
+        at: String(localPick.at || ""),
+      };
+    }
+
+    const isStillPending = Boolean(
+      eid && activePendingIds && (
+        activePendingIds instanceof Set
+          ? activePendingIds.has(eid)
+          : (Array.isArray(activePendingIds) && activePendingIds.includes(eid))
+      )
+    );
+    if (isStillPending) return null;
+
+    // 1. Canonical Collie Hub field: entry.pick = { state: "picked"|"custom"|"dismissed", text, at, in_place }
+    if (entry.pick && typeof entry.pick === "object" && (entry.pick.state || entry.pick.text)) {
+      const txt = String(entry.pick.text || "").trim();
+      const st = String(entry.pick.state || (txt ? "picked" : "dismissed"));
+      return { state: st, text: txt, at: String(entry.pick.at || "") };
+    }
+
+    // 2. Compatible alternative fields: picked / choice / chosen / answered
+    for (const field of ["picked", "choice", "chosen", "answered"]) {
+      const raw = entry[field];
+      if (!raw) continue;
+      if (typeof raw === "string" && raw.trim()) {
+        return { state: "picked", text: raw.trim(), at: "" };
+      }
+      if (typeof raw === "object") {
+        const txt = String(raw.text || raw.label || raw.value || raw.option || "").trim();
+        const st = String(raw.state || (txt ? "picked" : "dismissed"));
+        if (txt || raw.state) return { state: st, text: txt, at: String(raw.at || "") };
+      }
+    }
+
+    if (!hasOptions) return null;
+
+    // 3. Linked user reply entry pointing to this decision card via re.entry / re
+    if (eid && Array.isArray(allEntries) && allEntries.length > 0) {
+      const parentOf = new Map();
+      for (let i = 0; i < allEntries.length; i++) {
+        const x = allEntries[i];
+        if (!x || !x.id) continue;
+        const ref = typeof x.re === "string" ? x.re : (x.re && typeof x.re === "object" ? x.re.entry : "");
+        if (ref) parentOf.set(String(x.id), String(ref));
+      }
+      for (let i = 0; i < allEntries.length; i++) {
+        const x = allEntries[i];
+        if (!x || x.role !== "user") continue;
+        let cur = typeof x.re === "string" ? x.re : (x.re && typeof x.re === "object" ? x.re.entry : "");
+        let matched = false;
+        for (let step = 0; step < 16 && cur; step++) {
+          if (String(cur) === eid) { matched = true; break; }
+          cur = parentOf.get(String(cur)) || "";
+        }
+        if (matched) {
+          const txt = String(x.text || "").trim();
+          if (txt) {
+            const matchedOpt = opts.some((o) => String(o).trim() === txt);
+            return {
+              state: matchedOpt ? "picked" : "custom",
+              text: txt,
+              at: String(x.at || ""),
+            };
+          }
+        }
+      }
+    }
+
+    // 4. Entry had options and is no longer pending (e.g. dismissed)
+    if (entry.role === "collie") {
+      return { state: "dismissed", text: "", at: "" };
+    }
+    return null;
+  }
+
+  function buildDecisionReceiptEl(decision) {
+    if (!decision) return null;
+    const bar = el("div", "decision-picked-bar" + (decision.state === "dismissed" ? " is-dismissed" : ""));
+    const pill = el("span", "decision-picked-pill");
+    if (decision.state === "picked" && decision.text) {
+      pill.textContent = `✓ 已选择：${decision.text}`;
+    } else if (decision.state === "custom" && decision.text) {
+      pill.textContent = `✓ 已回复：${decision.text}`;
+    } else {
+      pill.textContent = "已收起";
+    }
+    bar.append(pill);
+    return bar;
+  }
+
+  /**
+   * Resolve the full Markdown text & file attachments for a pending decision/review card.
+   * Priority:
+   *   1. Matched entry in `entries` by `entryId` / `entry_id` / `entry` / `id` (e.g. from /api/super/topics/view)
+   *   2. `card.fullText` (hydrated via store entryById or on-demand /api/super/earlier lookup)
+   *   3. `card.summary` (temporary fallback only while on-demand fetch is in flight)
+   * Strictly never truncates content.
+   */
+  function resolvePendingCardContent(card, entries) {
+    if (!card || typeof card !== "object") {
+      return { text: "", files: null, hasFullEntry: false, matchedEntry: null, entryId: "" };
+    }
+    const entryId = String(
+      card.entryId ||
+      card.entry_id ||
+      (typeof card.entry === "string" ? card.entry : card.entry?.id) ||
+      card.id ||
+      ""
+    ).trim();
+    let matched = null;
+    if (entryId && Array.isArray(entries)) {
+      matched = entries.find((e) => e && String(e.id || "").trim() === entryId) || null;
+    }
+    const matchedText = matched && typeof matched.text === "string" ? matched.text.trim() : "";
+    const cardFull = typeof card.fullText === "string" ? card.fullText.trim() : "";
+    const cardSum = typeof card.summary === "string" ? card.summary.trim() : "";
+    const text = matchedText || cardFull || cardSum;
+    const files = (matched && Array.isArray(matched.files))
+      ? matched.files
+      : (Array.isArray(card.files) ? card.files : null);
+    const hasFullEntry = Boolean(matchedText || card.hasFullEntry);
+    return { text, files, hasFullEntry, matchedEntry: matched, entryId };
+  }
+
+  function pulseLocateTarget(node, cls) {
+    if (!node) return;
+    node.classList.remove(cls);
+    // Force reflow so repeat clicks replay the locate animation smoothly
+    void node.offsetWidth;
+    node.classList.add(cls);
+    setTimeout(() => {
+      node.classList.remove(cls);
+    }, 1800);
+  }
+
+  /** Safe ANSI-to-DOM fragment renderer (no innerHTML). */
+  function renderAnsiToNode(container, rawText) {
+    const frag = document.createDocumentFragment();
+    const text = String(rawText || "");
+    const re = /\x1b\[([0-9;]*)m/g;
+    let last = 0;
+    let curColor = "";
+    let bold = false;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > last) {
+        const chunk = text.slice(last, match.index);
+        if (curColor || bold) {
+          const sp = document.createElement("span");
+          if (curColor) sp.style.color = curColor;
+          if (bold) sp.style.fontWeight = "700";
+          sp.textContent = chunk;
+          frag.appendChild(sp);
+        } else {
+          frag.appendChild(document.createTextNode(chunk));
+        }
+      }
+      const codes = (match[1] || "0").split(";").map(Number);
+      for (const c of codes) {
+        if (c === 0) { curColor = ""; bold = false; }
+        else if (c === 1) bold = true;
+        else if (ANSI_COLORS[c]) curColor = ANSI_COLORS[c];
+        else if (c === 39) curColor = "";
+      }
+      last = re.lastIndex;
+    }
+    if (last < text.length) {
+      const rest = text.slice(last);
+      if (curColor || bold) {
+        const sp = document.createElement("span");
+        if (curColor) sp.style.color = curColor;
+        if (bold) sp.style.fontWeight = "700";
+        sp.textContent = rest;
+        frag.appendChild(sp);
+      } else {
+        frag.appendChild(document.createTextNode(rest));
+      }
+    }
+    container.replaceChildren(frag);
+  }
+
+  /**
+   * Decide whether a keydown event on the multi-line quick-reply textarea should submit.
+   * Enter submits; Shift+Enter inserts newline; IME composition (isComposing / keyCode 229) NEVER misfires.
+   */
+  /**
+   * Decide whether Water Trough should render secondary per-pool breakdown cards.
+   * Single-pool setups render 1 unified gauge card (no duplicate repeated 5h/7d bars!).
+   */
+  function shouldShowQuotaPoolDetails(quota) {
+    if (!quota || !Array.isArray(quota.agents)) return false;
+    const totalPools = quota.agents.reduce((sum, ag) => sum + (Array.isArray(ag?.pools) ? ag.pools.length : 0), 0);
+    return totalPools >= 2;
+  }
+
+  function shouldSubmitComposerKey(ev) {
+    if (!ev) return false;
+    if (ev.isComposing || ev.keyCode === 229) return false;
+    if (ev.key !== "Enter") return false;
+    if (ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+    return true;
+  }
+
+  /**
+   * Smart viewport anti-overflow popover positioning with directional pointer arrow & entity clearance.
+   * Ensures the popover NEVER overlaps the clicked sheep body or overhead title pill (anchorClearance >= 56px).
+   * Pure function exported for Node unit testing & live Chromium verification.
+   */
+  function computePopoverPosition({ anchorX, anchorY, anchorBox, anchorClearance, popW, popH, viewW, viewH, margin, topSafe, bottomSafe, gap }) {
+    const m = margin ?? 12;
+    const tSafe = topSafe ?? 54;
+    const bSafe = bottomSafe ?? 48;
+    const baseGap = gap ?? 16;
+    const clearance = Math.max(baseGap, Number(anchorClearance || 0));
+    const w = Math.min(popW || 410, Math.max(240, viewW - m * 2));
+    const h = Math.min(popH || 380, Math.max(180, viewH - tSafe - bSafe));
+    const ax = Number.isFinite(anchorX) ? anchorX : viewW * 0.5;
+    const ay = Number.isFinite(anchorY) ? anchorY : viewH * 0.48;
+
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const maxLeft = Math.max(m, viewW - m - w);
+    const maxTop = Math.max(tSafe, viewH - bSafe - h);
+
+    // Small viewport fallback: clean centered modal
+    if (viewW < 640) {
+      return {
+        placement: "center",
+        left: Math.round(clamp((viewW - w) / 2, m, maxLeft)),
+        top: Math.round(clamp((viewH - h) / 2, tSafe, maxTop)),
+        arrowX: 0,
+        arrowY: 0,
+      };
+    }
+
+    // Effective entity edges to clear cleanly (never cover the sheep or its overhead title!)
+    const padEdge = 16;
+    const rightEdge = anchorBox && Number.isFinite(anchorBox.right)
+      ? Math.max(anchorBox.right + padEdge, ax + clearance)
+      : ax + clearance;
+    const leftEdge = anchorBox && Number.isFinite(anchorBox.left)
+      ? Math.min(anchorBox.left - padEdge, ax - clearance)
+      : ax - clearance;
+    const bottomEdge = anchorBox && Number.isFinite(anchorBox.bottom)
+      ? Math.max(anchorBox.bottom + padEdge, ay + clearance)
+      : ay + clearance;
+    const topEdge = anchorBox && Number.isFinite(anchorBox.top)
+      ? Math.min(anchorBox.top - padEdge, ay - clearance)
+      : ay - clearance;
+
+    const spaceRight = viewW - m - rightEdge;
+    const spaceLeft = leftEdge - m;
+    const spaceBottom = (viewH - bSafe) - bottomEdge;
+    const spaceTop = topEdge - tSafe;
+
+    // Prefer side placement that completely clears the sheep/entity bounding box!
+    if (spaceRight >= w) {
+      const left = clamp(rightEdge, m, maxLeft);
+      const idealTop = ay - Math.min(h * 0.36, 120);
+      const top = clamp(idealTop, tSafe, maxTop);
+      return {
+        placement: "right",
+        left: Math.round(left),
+        top: Math.round(top),
+        arrowX: 0,
+        arrowY: Math.round(clamp(ay - top - 6, 18, Math.max(18, h - 30))),
+      };
+    }
+    if (spaceLeft >= w) {
+      const left = clamp(leftEdge - w, m, maxLeft);
+      const idealTop = ay - Math.min(h * 0.36, 120);
+      const top = clamp(idealTop, tSafe, maxTop);
+      return {
+        placement: "left",
+        left: Math.round(left),
+        top: Math.round(top),
+        arrowX: 0,
+        arrowY: Math.round(clamp(ay - top - 6, 18, Math.max(18, h - 30))),
+      };
+    }
+    // Vertical placement if neither side fits cleanly outside the entity
+    if (spaceBottom >= h || (spaceBottom >= spaceTop && spaceBottom >= h * 0.75)) {
+      const left = clamp(ax - w / 2, m, maxLeft);
+      const top = clamp(bottomEdge, tSafe, maxTop);
+      return {
+        placement: "bottom",
+        left: Math.round(left),
+        top: Math.round(top),
+        arrowX: Math.round(clamp(ax - left - 6, 20, Math.max(20, w - 32))),
+        arrowY: 0,
+      };
+    }
+    if (spaceTop >= h || (spaceTop >= spaceBottom && spaceTop >= h * 0.75)) {
+      const left = clamp(ax - w / 2, m, maxLeft);
+      const top = clamp(topEdge - h, tSafe, maxTop);
+      return {
+        placement: "top",
+        left: Math.round(left),
+        top: Math.round(top),
+        arrowX: Math.round(clamp(ax - left - 6, 20, Math.max(20, w - 32))),
+        arrowY: 0,
+      };
+    }
+    // Neither horizontal side nor vertical band clears the entity cleanly (e.g. widened dialog over mid-meadow sheep):
+    // center cleanly near anchor and clamp strictly inside the viewport with zero dangling arrow.
+    return {
+      placement: "center",
+      left: Math.round(clamp(ax - w / 2, m, maxLeft)),
+      top: Math.round(clamp(ay - h * 0.42, tSafe, maxTop)),
+      arrowX: 0,
+      arrowY: 0,
+    };
+  }
+
+  const POPOVER_WIDTH_STORAGE_KEY = "collie.pasture.popoverWidth";
+  const POPOVER_DEFAULT_WIDTH = 410;
+  const POPOVER_MIN_WIDTH = 360;
+  const POPOVER_WIDE_TARGET = 820;
+  const POPOVER_MAX_WIDTH = 960;
+  const POPOVER_WIDE_VIEWPORT_RATIO = 0.88;
+  const POPOVER_EXPANDED_THRESHOLD = 24;
+
+  function isWidenableViewType(type) {
+    return type === "topic" || type === "pen" || type === "decision" || type === "agent";
+  }
+
+  function getPopoverWidthBounds(viewW) {
+    const vw = Math.max(320, Number(viewW) || 1280);
+    const margin = 12;
+    const hardMax = Math.max(240, Math.floor(vw - margin * 2));
+    const defaultW = Math.min(POPOVER_DEFAULT_WIDTH, hardMax);
+    const vwCap = Math.floor(vw * POPOVER_WIDE_VIEWPORT_RATIO);
+    const wideW = Math.min(POPOVER_WIDE_TARGET, Math.max(defaultW, Math.min(hardMax, vwCap)));
+    const minW = Math.min(POPOVER_MIN_WIDTH, defaultW);
+    const maxW = Math.max(wideW, Math.min(POPOVER_MAX_WIDTH, vwCap, hardMax));
+    return { minW, defaultW, wideW, maxW, hardMax, margin };
+  }
+
+  function normalizePopoverWidthPref(raw) {
+    if (!raw || typeof raw !== "object") {
+      return { mode: "default", customWidth: null };
+    }
+    const mode = raw.mode === "wide" || raw.mode === "custom" ? raw.mode : "default";
+    const num = Number(raw.customWidth);
+    const customWidth = Number.isFinite(num) && num > 0 ? Math.round(num) : null;
+    if (mode === "custom" && !customWidth) {
+      return { mode: "default", customWidth: null };
+    }
+    return { mode, customWidth: mode === "custom" ? customWidth : null };
+  }
+
+  function loadPopoverWidthPref(storage) {
+    const st = storage !== undefined ? storage : (typeof global.localStorage !== "undefined" ? global.localStorage : null);
+    if (!st || typeof st.getItem !== "function") return { mode: "default", customWidth: null };
+    try {
+      const raw = st.getItem(POPOVER_WIDTH_STORAGE_KEY);
+      if (!raw) return { mode: "default", customWidth: null };
+      if (raw === "wide") return { mode: "wide", customWidth: null };
+      if (raw === "default") return { mode: "default", customWidth: null };
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) {
+        return { mode: "custom", customWidth: Math.round(parsed) };
+      }
+      return normalizePopoverWidthPref(parsed);
+    } catch (_) {
+      return { mode: "default", customWidth: null };
+    }
+  }
+
+  function savePopoverWidthPref(pref, storage) {
+    const norm = normalizePopoverWidthPref(pref);
+    const st = storage !== undefined ? storage : (typeof global.localStorage !== "undefined" ? global.localStorage : null);
+    if (!st || typeof st.setItem !== "function") return norm;
+    try {
+      st.setItem(POPOVER_WIDTH_STORAGE_KEY, JSON.stringify(norm));
+    } catch (_) {
+      // Ignore storage quota/privacy mode failures
+    }
+    return norm;
+  }
+
+  function resolvePopoverWidth(pref, viewW) {
+    const bounds = getPopoverWidthBounds(viewW);
+    const norm = normalizePopoverWidthPref(pref);
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    let width = bounds.defaultW;
+    if (norm.mode === "wide") {
+      width = bounds.wideW;
+    } else if (norm.mode === "custom" && norm.customWidth !== null) {
+      width = Math.round(clamp(norm.customWidth, bounds.minW, bounds.maxW));
+    }
+    const isExpanded = (width > bounds.defaultW + POPOVER_EXPANDED_THRESHOLD)
+      || (norm.mode === "wide" && bounds.wideW > bounds.defaultW);
+    return { width, isExpanded, bounds, pref: norm };
+  }
+
+  function togglePopoverWidthPref(pref, viewW) {
+    const cur = resolvePopoverWidth(pref, viewW);
+    if (cur.isExpanded) {
+      return { mode: "default", customWidth: null };
+    }
+    return { mode: "wide", customWidth: null };
+  }
+
+  function computeDragResizeGeometry({ edge, startLeft, startWidth, deltaX, viewW, margin }) {
+    const bounds = getPopoverWidthBounds(viewW);
+    const m = margin ?? bounds.margin;
+    const vw = Math.max(320, Number(viewW) || 1280);
+    const sLeft = Number.isFinite(startLeft) ? startLeft : m;
+    const sWidth = Number.isFinite(startWidth) ? startWidth : bounds.defaultW;
+    const dx = Number.isFinite(deltaX) ? deltaX : 0;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+    const rawW = edge === "left" ? (sWidth - dx) : (sWidth + dx);
+    const width = Math.round(clamp(rawW, bounds.minW, bounds.maxW));
+    const maxLeft = Math.max(m, vw - m - width);
+    let left;
+    if (edge === "left") {
+      const startRight = sLeft + sWidth;
+      left = Math.round(clamp(startRight - width, m, maxLeft));
+    } else {
+      left = Math.round(clamp(sLeft, m, maxLeft));
+    }
+    return {
+      width,
+      left,
+      right: left + width,
+      isExpanded: width > bounds.defaultW + POPOVER_EXPANDED_THRESHOLD,
+      bounds,
+    };
+  }
+
+  function createDrawer({ root, arrowEl, titleEl, subEl, extraEl, bodyEl, footEl, widenBtn, closeBtn, storage, store, actions, toast, onWhistleEffect, onFlyToTopic, onFocusTopic, onSendToPen, onReleaseToMeadow, onClose }) {
+    let currentView = null; // { type, id, opts }
+    let currentAnchor = null; // { x, y } relative to stage-wrap / viewport
+    let currentAnchorBox = null; // { left, top, right, bottom } entity bounding box to clear
+    let currentClearance = 16;
+    let paneEs = null;
+    let lastRenderedViewSig = "";
+    let penDomState = null; // incremental update refs for open topic/pen popover
+    let topicHydrateSeq = 0; // monotonic sequence guard to prevent cross-topic race when switching sheep quickly
+    let topicHydrateInFlightKey = ""; // avoid firing duplicate fetchEntryById while fetchTopicView is in flight for same topic
+    const entryHydrateInFlight = new Set(); // entryIds currently being fetched on-demand via fetchEntryById
+    const entryHydrateMissAt = new Map();   // entryId -> timestamp of last miss (30s negative cache)
+    const ENTRY_HYDRATE_MISS_TTL_MS = 30_000;
+    let widthPref = loadPopoverWidthPref(storage);
+    let appliedWidthPx = POPOVER_DEFAULT_WIDTH;
+    let widthAnimTimer = 0;
+    let activeResize = null;
+    let programmaticScrollGuard = 0;
+
+    const resolvedWidenBtn = widenBtn || (root && typeof root.querySelector === "function" ? root.querySelector("#popover-widen, .popover-widen") : null);
+    const widenIconExpand = resolvedWidenBtn && typeof resolvedWidenBtn.querySelector === "function"
+      ? resolvedWidenBtn.querySelector("#popover-widen-icon-expand")
+      : null;
+    const widenIconRestore = resolvedWidenBtn && typeof resolvedWidenBtn.querySelector === "function"
+      ? resolvedWidenBtn.querySelector("#popover-widen-icon-restore")
+      : null;
+    const resizeHandles = root && typeof root.querySelectorAll === "function"
+      ? Array.from(root.querySelectorAll("[data-resize-edge]"))
+      : [];
+
+    function getStageMetrics() {
+      const parent = (root && root.parentElement) || (typeof document !== "undefined" ? document.documentElement : null);
+      const pRect = parent && typeof parent.getBoundingClientRect === "function"
+        ? parent.getBoundingClientRect()
+        : { left: 0, top: 0, width: (typeof window !== "undefined" ? window.innerWidth : 1280), height: (typeof window !== "undefined" ? window.innerHeight : 800) };
+      const viewW = Math.max(320, pRect.width || (typeof window !== "undefined" ? window.innerWidth : 1280));
+      const viewH = Math.max(240, pRect.height || (typeof window !== "undefined" ? window.innerHeight : 800));
+      return { pRect, viewW, viewH };
+    }
+
+    function syncWidthControls(allowWiden, isExpanded, curWidth) {
+      if (root) {
+        root.classList.toggle("is-wide", Boolean(allowWiden && isExpanded));
+      }
+      if (resolvedWidenBtn) {
+        resolvedWidenBtn.classList.toggle("hidden", !allowWiden);
+        resolvedWidenBtn.classList.toggle("is-wide", Boolean(allowWiden && isExpanded));
+        resolvedWidenBtn.setAttribute("aria-pressed", String(Boolean(allowWiden && isExpanded)));
+        resolvedWidenBtn.setAttribute("aria-label", isExpanded ? "还原默认宽度" : "加宽显示");
+        resolvedWidenBtn.title = isExpanded
+          ? `还原默认宽度（当前 ${Math.round(curWidth)}px）`
+          : "加宽显示（方便查看宽表格/长内容）";
+      }
+      if (widenIconExpand) widenIconExpand.classList.toggle("hidden", Boolean(isExpanded));
+      if (widenIconRestore) widenIconRestore.classList.toggle("hidden", !isExpanded);
+      for (const h of resizeHandles) {
+        h.classList.toggle("hidden", !allowWiden);
+      }
+    }
+
+    function applyPopoverWidth(opts) {
+      if (!root) return POPOVER_DEFAULT_WIDTH;
+      const cfg = opts || {};
+      const { viewW } = getStageMetrics();
+      const allowWiden = Boolean(currentView && isWidenableViewType(currentView.type));
+      const resolved = allowWiden
+        ? resolvePopoverWidth(widthPref, viewW)
+        : resolvePopoverWidth({ mode: "default", customWidth: null }, viewW);
+      appliedWidthPx = resolved.width;
+      if (cfg.animate && !activeResize) {
+        clearTimeout(widthAnimTimer);
+        root.classList.add("popover-width-anim");
+        widthAnimTimer = setTimeout(() => {
+          if (root) root.classList.remove("popover-width-anim");
+          if (currentView) {
+            reposition({ skipWidthSync: true });
+            if ((currentView.type === "topic" || currentView.type === "pen") && penDomState && penDomState.stickToBottom) {
+              scrollBodyToBottom({ settle: false });
+            }
+          }
+        }, 200);
+      }
+      root.style.width = `${resolved.width}px`;
+      syncWidthControls(allowWiden, resolved.isExpanded, resolved.width);
+      return resolved.width;
+    }
+
+    function scrollBodyToBottom(opts) {
+      if (!bodyEl) return;
+      const cfg = opts || {};
+      const setOnce = () => {
+        if (!bodyEl) return;
+        const target = Math.max(0, Number(bodyEl.scrollHeight || 0));
+        programmaticScrollGuard = Date.now() + 120;
+        if (typeof bodyEl.scrollTo === "function") {
+          try {
+            bodyEl.scrollTo({ top: target, behavior: "auto" });
+          } catch (_) {
+            bodyEl.scrollTop = target;
+          }
+        } else {
+          bodyEl.scrollTop = target;
+        }
+      };
+      setOnce();
+      if (cfg.settle && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (!currentView || (currentView.type !== "topic" && currentView.type !== "pen")) return;
+          if (penDomState && penDomState.stickToBottom === false) return;
+          setOnce();
+          requestAnimationFrame(() => {
+            if (!currentView || (currentView.type !== "topic" && currentView.type !== "pen")) return;
+            if (penDomState && penDomState.stickToBottom === false) return;
+            setOnce();
+          });
+        });
+      }
+    }
+
+    function syncStickToBottomOnScroll() {
+      if (!bodyEl || !penDomState) return;
+      if (Date.now() < programmaticScrollGuard) return;
+      const distFromBottom = Number(bodyEl.scrollHeight || 0) - Number(bodyEl.scrollTop || 0) - Number(bodyEl.clientHeight || 0);
+      penDomState.stickToBottom = distFromBottom < 48;
+    }
+
+    if (bodyEl && typeof bodyEl.addEventListener === "function") {
+      bodyEl.addEventListener("scroll", syncStickToBottomOnScroll, { passive: true });
+      bodyEl.addEventListener("wheel", (ev) => {
+        if (penDomState && ev && ev.deltaY < 0) {
+          programmaticScrollGuard = 0;
+        }
+      }, { passive: true });
+    }
+
+    function toggleWide() {
+      if (!currentView || !isWidenableViewType(currentView.type)) return false;
+      const { viewW } = getStageMetrics();
+      const shouldStickBottom = Boolean(penDomState && penDomState.stickToBottom);
+      widthPref = savePopoverWidthPref(togglePopoverWidthPref(widthPref, viewW), storage);
+      applyPopoverWidth({ animate: true });
+      reposition({ skipWidthSync: true });
+      if (shouldStickBottom) scrollBodyToBottom({ settle: true });
+      return resolvePopoverWidth(widthPref, viewW).isExpanded;
+    }
+
+    function setPopoverWidth(nextWidthPx) {
+      const { viewW } = getStageMetrics();
+      const bounds = getPopoverWidthBounds(viewW);
+      const clamped = Math.round(Math.max(bounds.minW, Math.min(bounds.maxW, Number(nextWidthPx) || bounds.defaultW)));
+      const nextPref = Math.abs(clamped - bounds.defaultW) <= 8
+        ? { mode: "default", customWidth: null }
+        : { mode: "custom", customWidth: clamped };
+      widthPref = savePopoverWidthPref(nextPref, storage);
+      if (currentView && isWidenableViewType(currentView.type)) {
+        applyPopoverWidth({ animate: false });
+        reposition({ skipWidthSync: true });
+      }
+      return clamped;
+    }
+
+    function endResizeDrag(commit) {
+      if (!activeResize) return;
+      const drag = activeResize;
+      activeResize = null;
+      if (drag.handleEl) drag.handleEl.classList.remove("active");
+      if (root) root.classList.remove("resizing");
+      if (typeof document !== "undefined" && document.body) {
+        document.body.classList.remove("popover-resizing");
+      }
+      if (commit && Number.isFinite(drag.lastWidth)) {
+        const { viewW } = getStageMetrics();
+        const bounds = getPopoverWidthBounds(viewW);
+        const nextPref = Math.abs(drag.lastWidth - bounds.defaultW) <= 8
+          ? { mode: "default", customWidth: null }
+          : { mode: "custom", customWidth: drag.lastWidth };
+        widthPref = savePopoverWidthPref(nextPref, storage);
+        const resolved = resolvePopoverWidth(widthPref, viewW);
+        appliedWidthPx = resolved.width;
+        syncWidthControls(true, resolved.isExpanded, resolved.width);
+      }
+      if (drag.stickToBottom && penDomState && penDomState.stickToBottom) {
+        scrollBodyToBottom({ settle: true });
+      }
+    }
+
+    function handleResizeMove(ev) {
+      if (!activeResize || !root) return;
+      if (typeof ev.buttons === "number" && (ev.buttons & 1) === 0) {
+        endResizeDrag(true);
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      const { viewW } = getStageMetrics();
+      const geom = computeDragResizeGeometry({
+        edge: activeResize.edge,
+        startLeft: activeResize.startLeft,
+        startWidth: activeResize.startWidth,
+        deltaX: ev.clientX - activeResize.startClientX,
+        viewW,
+      });
+      activeResize.lastWidth = geom.width;
+      appliedWidthPx = geom.width;
+      root.style.width = `${geom.width}px`;
+      root.style.left = `${geom.left}px`;
+      syncWidthControls(true, geom.isExpanded, geom.width);
+      // Keep vertical top & arrow aligned cleanly while dragging width without flipping sides mid-drag
+      if (arrowEl && currentAnchor) {
+        const placement = root.dataset.placement;
+        if (placement === "top" || placement === "bottom") {
+          const arrowX = Math.round(Math.max(20, Math.min(Math.max(20, geom.width - 32), currentAnchor.x - geom.left - 6)));
+          arrowEl.style.left = `${arrowX}px`;
+        }
+      }
+    }
+
+    function startResizeDrag(edge, handleEl, ev) {
+      if (!currentView || !isWidenableViewType(currentView.type) || !root) return;
+      if (ev.button !== undefined && ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearTimeout(widthAnimTimer);
+      root.classList.remove("popover-width-anim");
+      const { pRect } = getStageMetrics();
+      const rect = typeof root.getBoundingClientRect === "function"
+        ? root.getBoundingClientRect()
+        : { left: parseFloat(root.style.left) || 12, width: appliedWidthPx };
+      const startLeft = Number.isFinite(rect.left) ? (rect.left - pRect.left) : (parseFloat(root.style.left) || 12);
+      const startWidth = rect.width || root.offsetWidth || appliedWidthPx;
+      activeResize = {
+        edge,
+        handleEl,
+        startClientX: ev.clientX,
+        startLeft,
+        startWidth,
+        lastWidth: Math.round(startWidth),
+        stickToBottom: Boolean(penDomState && penDomState.stickToBottom),
+      };
+      if (handleEl) handleEl.classList.add("active");
+      root.classList.add("resizing");
+      if (typeof document !== "undefined" && document.body) {
+        document.body.classList.add("popover-resizing");
+      }
+    }
+
+    if (resolvedWidenBtn && typeof resolvedWidenBtn.addEventListener === "function") {
+      resolvedWidenBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleWide();
+      });
+    }
+    for (const h of resizeHandles) {
+      const edge = h.dataset && h.dataset.resizeEdge === "left" ? "left" : "right";
+      h.addEventListener("mousedown", (ev) => startResizeDrag(edge, h, ev));
+      h.addEventListener("dblclick", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggleWide();
+      });
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("mousemove", handleResizeMove, true);
+      window.addEventListener("mouseup", () => endResizeDrag(true), true);
+      window.addEventListener("pointercancel", () => endResizeDrag(true), true);
+      window.addEventListener("blur", () => endResizeDrag(true));
+    }
+
+    async function hydratePendingEntriesIfNeeded(cards, opts) {
+      if (!actions || typeof actions.fetchEntryById !== "function") return false;
+      const force = Boolean(opts && opts.force);
+      const now = Date.now();
+      const missingIds = [];
+      const seen = new Set();
+      for (const c of (Array.isArray(cards) ? cards : [])) {
+        if (!c || c.hasFullEntry) continue;
+        const eid = String(c.entryId || c.id || "").trim();
+        if (!eid || seen.has(eid)) continue;
+        seen.add(eid);
+        if (entryHydrateInFlight.has(eid)) continue;
+        const missedAt = entryHydrateMissAt.get(eid) || 0;
+        if (!force && missedAt && (now - missedAt) < ENTRY_HYDRATE_MISS_TTL_MS) continue;
+        missingIds.push(eid);
+      }
+      if (!missingIds.length) return false;
+
+      for (const eid of missingIds) {
+        entryHydrateInFlight.add(eid);
+        if (force) entryHydrateMissAt.delete(eid);
+      }
+      // Show subtle loading hint while on-demand fetch runs
+      if (currentView && store && typeof store.getModel === "function") {
+        const m = store.getModel();
+        if (m && (currentView.type === "topic" || currentView.type === "pen")) {
+          updatePenIncremental(m, currentView.id);
+        }
+      }
+
+      const collected = [];
+      await Promise.all(
+        missingIds.map(async (eid) => {
+          try {
+            const res = await actions.fetchEntryById(eid);
+            if (res && res.entry) {
+              collected.push(res.entry);
+              entryHydrateMissAt.delete(eid);
+            } else {
+              entryHydrateMissAt.set(eid, Date.now());
+            }
+          } catch (_) {
+            entryHydrateMissAt.set(eid, Date.now());
+          } finally {
+            entryHydrateInFlight.delete(eid);
+          }
+        })
+      );
+
+      if (collected.length > 0 && store && typeof store.setHydratedEntries === "function") {
+        store.setHydratedEntries(collected);
+        if (currentView && (currentView.type === "topic" || currentView.type === "pen")) {
+          reposition();
+          if (penDomState && penDomState.stickToBottom) scrollBodyToBottom({ settle: true });
+        }
+        return true;
+      }
+      // Clear any loading hint even when entry was not found
+      if (currentView && store && typeof store.getModel === "function") {
+        const m = store.getModel();
+        if (m && (currentView.type === "topic" || currentView.type === "pen")) {
+          updatePenIncremental(m, currentView.id);
+        } else if (m && currentView.type === "decision") {
+          lastRenderedViewSig = "";
+          render();
+          reposition();
+        }
+      }
+      return false;
+    }
+
+    function pendingCardsForPen(penKey) {
+      const m = store && typeof store.getModel === "function" ? store.getModel() : null;
+      const p = m && Array.isArray(m.allPens) ? m.allPens.find((x) => x.key === penKey) : null;
+      return p ? [...(p.attentionCards || []), ...(p.reviewCards || [])] : [];
+    }
+
+    async function hydrateTopicIfNeeded(penKey, opts) {
+      const cfg = opts || {};
+      const force = Boolean(cfg.force);
+      if (!penKey) return false;
+      if (penKey === "__free__") {
+        return hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
+      }
+      if (!actions || typeof actions.fetchTopicView !== "function") {
+        return hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
+      }
+      const model = store && typeof store.getModel === "function" ? store.getModel() : null;
+      const pen = model && Array.isArray(model.allPens) ? model.allPens.find((p) => p.key === penKey) : null;
+      if (!pen || pen.isFreePasture || pen.isTimerOnly) {
+        return hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
+      }
+      if (!force && store && typeof store.needsTopicHydration === "function" && !store.needsTopicHydration(penKey)) {
+        return hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force: false });
+      }
+
+      const reqSeq = ++topicHydrateSeq;
+      topicHydrateInFlightKey = penKey;
+      let loadingNote = null;
+      if (penDomState && penDomState.penKey === penKey && penDomState.feed && (!pen.entries || pen.entries.length === 0)) {
+        loadingNote = penDomState.feed.querySelector(".hydrate-loading");
+        if (!loadingNote) {
+          loadingNote = el("div", "card-meta hydrate-loading", "正在加载完整对话…");
+          penDomState.feed.appendChild(loadingNote);
+        }
+      }
+
+      try {
+        const viewData = await actions.fetchTopicView(pen.title);
+        if (reqSeq === topicHydrateSeq) topicHydrateInFlightKey = "";
+        // Race guard: ignore response if user closed drawer or switched to another sheep
+        if (reqSeq !== topicHydrateSeq || !currentView || (currentView.type !== "topic" && currentView.type !== "pen") || currentView.id !== penKey) {
+          return false;
+        }
+        if (loadingNote && loadingNote.parentNode) loadingNote.remove();
+        if (viewData && Array.isArray(viewData.entries)) {
+          if (store && typeof store.setHydratedTopicEntries === "function") {
+            store.setHydratedTopicEntries(penKey, viewData.entries, pen.latestAt);
+          } else {
+            pen.entries = viewData.entries.slice(-24);
+            updatePenIncremental(model, penKey);
+          }
+          reposition();
+          if (penDomState && penDomState.stickToBottom) {
+            scrollBodyToBottom({ settle: true });
+          }
+          // If any pending card still lies outside the topic view window, fetch its full entry on demand!
+          await hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
+          if (penDomState && penDomState.stickToBottom) {
+            reposition();
+            scrollBodyToBottom({ settle: true });
+          }
+          if (cfg.showToast && typeof toast === "function") toast(`已刷新「${pen.title}」`);
+          return true;
+        }
+        if (force && store && typeof store.recompute === "function") {
+          store.recompute("topic-refresh");
+        }
+        await hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
+        if (cfg.showToast && typeof toast === "function") toast(`已刷新「${pen.title}」`);
+        return false;
+      } catch (err) {
+        if (reqSeq === topicHydrateSeq) topicHydrateInFlightKey = "";
+        if (loadingNote && loadingNote.parentNode) loadingNote.remove();
+        await hydratePendingEntriesIfNeeded(pendingCardsForPen(penKey), { force });
+        if (cfg.showToast && typeof toast === "function") {
+          toast((err && err.message) || "刷新话题失败", true);
+        }
+        return false;
+      }
+    }
+
+    function getPetName(model) {
+      return (model && model.identity && model.identity.displayName) || "Collie";
+    }
+
+    // Lightbox for full-size image viewing (zero inline handlers)
+    const lightboxEl = document.getElementById("lightbox");
+    const lightboxImg = document.getElementById("lightbox-img");
+    const lightboxTitle = document.getElementById("lightbox-title");
+    const lightboxClose = document.getElementById("lightbox-close");
+
+    function closeLightbox() {
+      if (!lightboxEl) return;
+      lightboxEl.classList.remove("open");
+      lightboxEl.setAttribute("aria-hidden", "true");
+      if (lightboxImg) lightboxImg.removeAttribute("src");
+    }
+
+    function openLightbox(src, name) {
+      if (!lightboxEl || !lightboxImg || !src) return;
+      lightboxImg.src = src;
+      lightboxImg.alt = name || "图片预览";
+      if (lightboxTitle) lightboxTitle.textContent = name || "图片预览";
+      lightboxEl.classList.add("open");
+      lightboxEl.setAttribute("aria-hidden", "false");
+    }
+
+    if (lightboxClose) lightboxClose.addEventListener("click", closeLightbox);
+    if (lightboxEl) {
+      lightboxEl.addEventListener("click", (ev) => {
+        if (ev.target === lightboxEl) closeLightbox();
+      });
+    }
+
+    function renderRichText(container, text, files) {
+      const mdMod = global.ColliePastureMarkdown;
+      if (mdMod && typeof mdMod.renderMarkdownInto === "function") {
+        mdMod.renderMarkdownInto(container, text, {
+          files,
+          fetchImageBlobUrl: (p) => actions.fetchImageBlobUrl(p),
+          onOpenImage: (url, name) => openLightbox(url, name),
+          onMediaLoaded: () => {
+            if (currentView && (currentView.type === "topic" || currentView.type === "pen")) {
+              reposition();
+              if (penDomState && penDomState.stickToBottom) {
+                scrollBodyToBottom({ settle: true });
+              }
+            }
+          },
+        });
+      } else {
+        container.textContent = String(text || "");
+      }
+    }
+
+    function closePaneStream() {
+      if (paneEs) {
+        try { paneEs.close(); } catch (_) {}
+        paneEs = null;
+      }
+    }
+
+    function reposition(opts) {
+      if (!currentView || !root) return;
+      const cfg = opts || {};
+      const { pRect, viewW, viewH } = getStageMetrics();
+      if (!cfg.skipWidthSync && !activeResize) {
+        applyPopoverWidth({ animate: false });
+      }
+      const popW = appliedWidthPx || root.offsetWidth || Math.min(POPOVER_DEFAULT_WIDTH, viewW - 24);
+      const popH = root.offsetHeight || Math.min(420, viewH - 120);
+      const anchor = currentAnchor || { x: viewW * 0.5, y: viewH * 0.45 };
+
+      const pos = computePopoverPosition({
+        anchorX: anchor.x,
+        anchorY: anchor.y,
+        anchorBox: currentAnchorBox,
+        anchorClearance: currentClearance,
+        popW,
+        popH,
+        viewW,
+        viewH,
+      });
+
+      // Avoid bottom-right minimap when visible (nudge upward if room, else softly dim minimap)
+      const minimapWrap = typeof document !== "undefined" ? document.getElementById("minimap-wrap") : null;
+      let finalTop = pos.top;
+      let overlapsMini = false;
+      if (minimapWrap && minimapWrap.classList.contains("visible")) {
+        const mr = minimapWrap.getBoundingClientRect();
+        const miniLeft = mr.left - pRect.left;
+        const miniTop = mr.top - pRect.top;
+        const miniRight = mr.right - pRect.left;
+        const miniBottom = mr.bottom - pRect.top;
+        const hitsMini = (t) => !(pos.left + popW <= miniLeft - 6 || pos.left >= miniRight + 6 || t + popH <= miniTop - 6 || t >= miniBottom + 6);
+        if (hitsMini(finalTop)) {
+          const nudgedTop = Math.max(54, miniTop - popH - 10);
+          if (!hitsMini(nudgedTop)) {
+            finalTop = Math.round(nudgedTop);
+          } else {
+            overlapsMini = true;
+          }
+        }
+        minimapWrap.classList.toggle("dimmed", overlapsMini);
+      } else if (minimapWrap) {
+        minimapWrap.classList.remove("dimmed");
+      }
+
+      root.dataset.placement = pos.placement;
+      root.style.left = `${pos.left}px`;
+      root.style.top = `${finalTop}px`;
+
+      if (arrowEl) {
+        arrowEl.style.top = "";
+        arrowEl.style.left = "";
+        if (pos.placement === "right" || pos.placement === "left") {
+          const adjArrowY = Math.round(Math.max(18, Math.min(Math.max(18, popH - 30), anchor.y - finalTop - 6)));
+          arrowEl.style.top = `${adjArrowY}px`;
+        } else if (pos.placement === "top" || pos.placement === "bottom") {
+          arrowEl.style.left = `${pos.arrowX}px`;
+        }
+      }
+    }
+
+    function close() {
+      endResizeDrag(false);
+      closePaneStream();
+      currentView = null;
+      lastRenderedViewSig = "";
+      penDomState = null;
+      if (store && typeof store.setOpenTopicKey === "function") {
+        store.setOpenTopicKey("");
+      }
+      root.classList.remove("open", "popover-width-anim", "resizing");
+      root.setAttribute("aria-hidden", "true");
+      footEl.classList.add("hidden");
+      footEl.replaceChildren();
+      const minimapWrap = typeof document !== "undefined" ? document.getElementById("minimap-wrap") : null;
+      if (minimapWrap) minimapWrap.classList.remove("dimmed");
+      if (onClose) onClose();
+    }
+
+    if (closeBtn && typeof closeBtn.addEventListener === "function") {
+      closeBtn.addEventListener("click", close);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", () => reposition());
+    }
+
+    function setHeader(title, sub, extraNode, iconName) {
+      titleEl.replaceChildren();
+      if (iconName) titleEl.append(svgIcon(iconName, 15));
+      titleEl.append(document.createTextNode(String(title || "")));
+      subEl.textContent = sub || "";
+      extraEl.replaceChildren();
+      if (extraNode) extraEl.appendChild(extraNode);
+    }
+
+    function open(type, id, opts) {
+      endResizeDrag(false);
+      closePaneStream();
+      lastRenderedViewSig = "";
+      penDomState = null;
+      const nextOpts = opts ? { ...opts } : {};
+      if (nextOpts.anchor && Number.isFinite(nextOpts.anchor.x) && Number.isFinite(nextOpts.anchor.y)) {
+        currentAnchor = { x: nextOpts.anchor.x, y: nextOpts.anchor.y };
+        currentAnchorBox = nextOpts.anchorBox || null;
+        currentClearance = Number(nextOpts.anchorClearance || 16);
+      }
+      if ((type === "topic" || type === "pen") && id) {
+        // Snapshot unread entry IDs BEFORE marking topic read so newly arrived messages pulse with warm highlight!
+        const prevModel = store && typeof store.getModel === "function" ? store.getModel() : null;
+        const prevPen = prevModel && Array.isArray(prevModel.allPens) ? prevModel.allPens.find((p) => p.key === id) : null;
+        if (prevPen && Array.isArray(prevPen.unreadEntryIds) && prevPen.unreadEntryIds.length > 0) {
+          nextOpts.highlightUnreadIds = new Set(prevPen.unreadEntryIds.map((x) => String(x)));
+        }
+        currentView = { type, id: id || "", opts: nextOpts };
+        if (store && typeof store.setOpenTopicKey === "function") {
+          store.setOpenTopicKey(id);
+        }
+        if (store && typeof store.markTopicRead === "function") {
+          store.markTopicRead(id);
+        }
+      } else {
+        currentView = { type, id: id || "", opts: nextOpts };
+        if (store && typeof store.setOpenTopicKey === "function") {
+          store.setOpenTopicKey("");
+        }
+      }
+      root.classList.remove("popover-width-anim", "resizing");
+      applyPopoverWidth({ animate: false });
+      root.classList.add("open");
+      root.setAttribute("aria-hidden", "false");
+      footEl.classList.add("hidden");
+      footEl.replaceChildren();
+      render();
+      reposition({ skipWidthSync: true });
+      if (currentView && (currentView.type === "topic" || currentView.type === "pen")) {
+        scrollBodyToBottom({ settle: true });
+      }
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          reposition({ skipWidthSync: true });
+          if (currentView && (currentView.type === "topic" || currentView.type === "pen") && (!penDomState || penDomState.stickToBottom)) {
+            scrollBodyToBottom({ settle: true });
+          }
+        });
+      }
+      if ((type === "topic" || type === "pen") && id) {
+        hydrateTopicIfNeeded(id, { force: false });
+      } else if (type === "decision") {
+        const m = store && typeof store.getModel === "function" ? store.getModel() : null;
+        if (m) {
+          const allCards = [...(m.attentionCards || []), ...(m.reviewCards || [])];
+          hydratePendingEntriesIfNeeded(allCards, { force: false });
+        }
+      }
+    }
+
+    function computeViewSignature(model, view) {
+      if (!model || !view) return "";
+      const { type, id, opts } = view;
+      if (type === "decision") {
+        const cards = [...(model.attentionCards || []), ...(model.reviewCards || [])];
+        return `dec:${id}:${cards.map((c) => {
+          const eid = String(c.entryId || c.id || "");
+          return `${c.id}:${c.kind}:${c.options.length}:${c.hasFullEntry ? 1 : 0}:${(c.fullText || "").length}:${entryHydrateInFlight.has(eid) ? 1 : 0}`;
+        }).join(",")}`;
+      }
+      if (type === "silo") {
+        const t = model.tokens || {};
+        return `silo:${t.todayTokens}:${t.weekTokens}:${model.counts.meadowTopics}:${model.counts.barn}:${model.counts.working}:${(t.hourlyTurns || []).join(",")}`;
+      }
+      if (type === "trough") {
+        const q = model.quota || {};
+        return `trough:${q.available}:${q.level}:${q.w5h?.remaining_pct}:${q.w7d?.remaining_pct}:${q.updatedAt}`;
+      }
+      if (type === "barn") {
+        const tab = (opts && opts.tab) || ((model.barnTopics || []).length > 0 ? "topics" : "agents");
+        const apMs = store && typeof store.getAutoPenIdleMs === "function" ? store.getAutoPenIdleMs() : model.autoPenIdleMs;
+        const apCustom = opts && opts.customAutoPenOpen ? 1 : 0;
+        return `barn:${tab}:${apMs}:${apCustom}:${(model.barnTopics || []).map((p) => p.key).join(",")}:${(model.barnAgents || []).length}`;
+      }
+      if (type === "island") {
+        const m = (model.machines || []).find((x) => x.id === id);
+        const ags = (model.liveAgents || []).filter((a) => a.machine === id);
+        return `isl:${id}:${m?.online}:${ags.map((a) => `${a.name}:${a.state}`).join(",")}`;
+      }
+      return "";
+    }
+
+    function render() {
+      if (!currentView) return;
+      const model = store.getModel();
+      if (!model) return;
+      const { type, id, opts } = currentView;
+      if (type === "whistle") renderWhistle(model, opts);
+      else if (type === "agent") renderAgent(model, id, opts);
+      else if (type === "decision") renderDecision(model, id, opts);
+      else if (type === "topic" || type === "pen") renderPen(model, id);
+      else if (type === "island") renderIsland(model, id);
+      else if (type === "barn") renderBarn(model, opts);
+      else if (type === "windmill") renderWindmill(model);
+      else if (type === "trough") renderTrough(model);
+      else if (type === "silo") renderSilo(model);
+    }
+
+    /* ---------------- 1. Whistle / Collie Hub Popover (New Topic + 6-Coat Switcher + Direct Spawn) ---------------- */
+    function renderWhistle(model, opts) {
+      const modeTab = opts.tab || "say"; // "say" (default: new topic) | "spawn"
+      const r = model.router;
+      const s = global.ColliePastureStore;
+      const appearance = global.ColliePastureAppearance;
+      const spritesMod = global.ColliePastureSprites;
+      const currentCoat = appearance ? appearance.getState().coat : "border-collie";
+
+      const petName = getPetName(model);
+      setHeader(
+        `${petName} 统筹台 · 发起新话题`,
+        `${r.alive ? r.status : "离线"} · ${r.kind}${r.model ? " / " + r.model : ""}`,
+        el("span", "badge " + (r.fallbackActive ? "attention" : r.alive ? "working" : "danger"),
+          r.fallbackActive ? "备用引擎" : `Context ${r.contextPct}%`),
+        "spark"
+      );
+      bodyEl.replaceChildren();
+
+      // Compact 6-coat switcher pill bar (instant meadow switch + native PATCH /api/ui-prefs sync!)
+      const coatCard = el("div", "card");
+      const coatHead = el("div", "card-head");
+      const coatMeta = el("span", "card-meta", r.contextWindow
+        ? `${s.formatTokenShort(r.contextUsed)} / ${s.formatTokenShort(r.contextWindow)} tokens`
+        : `轮换阈值 ${r.rotateAt}%`);
+      coatHead.append(el("span", "", "切换边牧毛色"), coatMeta);
+      const coatPills = el("div", "coat-pills");
+      const coatOrder = [
+        ["border-collie", "边牧", "#3f8d63"],
+        ["husky", "哈士奇", "#3a78bd"],
+        ["shiba", "柴犬", "#c24f32"],
+        ["russian-blue", "蓝猫", "#357e77"],
+        ["ragdoll", "布偶", "#6d6399"],
+        ["black-cat", "黑猫", "#d49a34"],
+      ];
+      for (const [cid, clabel, cdot] of coatOrder) {
+        const pill = el("button", "coat-pill" + (currentCoat === cid ? " active" : ""));
+        pill.type = "button";
+        pill.dataset.coat = cid;
+        const dot = el("span", "coat-dot");
+        dot.style.background = cdot;
+        pill.append(dot, el("span", "", clabel));
+        pill.addEventListener("click", async (ev) => {
+          if (!ev.isTrusted) return;
+          try { localStorage.setItem("collie.coat", JSON.stringify(cid)); } catch (_) {}
+          if (appearance && typeof appearance.applyLook === "function") appearance.applyLook();
+          coatPills.querySelectorAll(".coat-pill").forEach((b) => b.classList.toggle("active", b.dataset.coat === cid));
+          if (actions && typeof actions.saveCoatPref === "function") {
+            actions.saveCoatPref(ev, cid).catch(() => { /* offline/direct mode keeps localStorage */ });
+          }
+          toast(`已切换毛色：${clabel}`);
+        });
+        coatPills.append(pill);
+      }
+      coatCard.append(coatHead, coatPills);
+      bodyEl.appendChild(coatCard);
+
+      // Dispatch mode tabs (Default: New Topic / Whistle to Collie /api/super/say; Secondary: Direct spawn /api/super/spawn)
+      const tabs = el("div", "tabs");
+      const tabSay = el("button", "tab-btn" + (modeTab === "say" ? " active" : ""), "♪ 发起新话题（默认）");
+      tabSay.type = "button";
+      const tabSpawn = el("button", "tab-btn" + (modeTab === "spawn" ? " active" : ""), "⚙ 直派单个 Agent");
+      tabSpawn.type = "button";
+      tabSay.addEventListener("click", () => { currentView.opts.tab = "say"; render(); reposition(); });
+      tabSpawn.addEventListener("click", () => { currentView.opts.tab = "spawn"; render(); reposition(); });
+      tabs.append(tabSay, tabSpawn);
+      bodyEl.appendChild(tabs);
+
+      const form = el("form", "card");
+      const topicField = el("div", "field");
+      topicField.append(el("label", "", modeTab === "say" ? "话题名称（可选，留空由 Collie 自动归类）" : "所属话题（可选）"));
+      const topicInput = el("input", "input");
+      topicInput.setAttribute("list", "pasture-topics-datalist");
+      topicInput.placeholder = "例如：接口性能优化";
+      topicInput.value = opts.topic || "";
+      const datalist = document.createElement("datalist");
+      datalist.id = "pasture-topics-datalist";
+      for (const p of model.allPens) {
+        if (!p.isFreePasture) {
+          const op = document.createElement("option");
+          op.value = p.title;
+          datalist.appendChild(op);
+        }
+      }
+      topicField.append(topicInput, datalist);
+
+      const machineField = el("div", "field");
+      machineField.append(el("label", "", "目标机器"));
+      const machineSel = el("select", "select");
+      for (const m of model.machines) {
+        const op = document.createElement("option");
+        op.value = m.id;
+        op.textContent = m.local ? `${m.name}（本机）` : `${m.name}${m.online ? "" : " (离线)"}`;
+        if (opts.machine !== undefined && opts.machine === m.id) op.selected = true;
+        machineSel.appendChild(op);
+      }
+      machineField.append(machineSel);
+
+      const kindField = el("div", "field");
+      kindField.append(el("label", "", modeTab === "say" ? "偏好引擎（可选）" : "Agent 引擎"));
+      const kindSel = el("select", "select");
+      const kinds = modeTab === "say"
+        ? [["", "默认（Collie 自动）"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"], ["cursor", "Cursor"]]
+        : [["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"], ["cursor", "Cursor"]];
+      for (const [val, lbl] of kinds) {
+        const op = document.createElement("option");
+        op.value = val; op.textContent = lbl;
+        kindSel.appendChild(op);
+      }
+      kindField.append(kindSel);
+
+      const row1 = el("div", "row");
+      row1.append(machineField, kindField);
+
+      let cwdInput = null, labelInput = null;
+      if (modeTab === "spawn") {
+        const cwdField = el("div", "field");
+        cwdField.append(el("label", "", "工作目录 cwd（可选）"));
+        cwdInput = el("input", "input");
+        cwdInput.placeholder = "/path/to/workspace/...";
+        cwdField.append(cwdInput);
+
+        const lblField = el("div", "field");
+        lblField.append(el("label", "", "Agent 短标签（可选）"));
+        labelInput = el("input", "input");
+        labelInput.placeholder = "例如：修单测";
+        lblField.append(labelInput);
+
+        const row2 = el("div", "row");
+        row2.append(cwdField, lblField);
+        form.append(topicField, row1, row2);
+      } else {
+        form.append(topicField, row1);
+      }
+
+      const taskField = el("div", "field");
+      taskField.append(el("label", "", modeTab === "say" ? "新话题内容（支持 Ctrl/Cmd+V 粘贴图片）" : "给 Agent 的任务简报（直启，不唤醒 Router）"));
+
+      // Native image paste / drag-drop / picker support for new topic creation!
+      const pendingWhistleFiles = [];
+      let wFileSeq = 0;
+      let wKeyTrusted = false;
+      const wThumbsWrap = el("div", "reply-thumbs hidden");
+      const wFileInput = document.createElement("input");
+      wFileInput.type = "file";
+      wFileInput.accept = "image/*";
+      wFileInput.multiple = true;
+      wFileInput.className = "reply-file-input";
+
+      const wComposerRow = el("div", "reply-composer");
+      const wAttachBtn = el("button", "reply-attach-btn");
+      wAttachBtn.type = "button";
+      wAttachBtn.title = "添加图片（也支持 Ctrl/Cmd+V 粘贴或拖入）";
+      wAttachBtn.setAttribute("aria-label", "添加新话题图片");
+      const svgNSw = "http://www.w3.org/2000/svg";
+      const wIc = document.createElementNS(svgNSw, "svg");
+      wIc.setAttribute("width", "15"); wIc.setAttribute("height", "15"); wIc.setAttribute("viewBox", "0 0 24 24");
+      wIc.setAttribute("fill", "none"); wIc.setAttribute("stroke", "currentColor"); wIc.setAttribute("stroke-width", "2");
+      wIc.setAttribute("stroke-linecap", "round"); wIc.setAttribute("stroke-linejoin", "round");
+      const wRc = document.createElementNS(svgNSw, "rect");
+      wRc.setAttribute("x", "3"); wRc.setAttribute("y", "3"); wRc.setAttribute("width", "18"); wRc.setAttribute("height", "18"); wRc.setAttribute("rx", "2");
+      const wCc = document.createElementNS(svgNSw, "circle");
+      wCc.setAttribute("cx", "8.5"); wCc.setAttribute("cy", "8.5"); wCc.setAttribute("r", "1.5");
+      const wPl = document.createElementNS(svgNSw, "polyline");
+      wPl.setAttribute("points", "21 15 16 10 5 21");
+      wIc.append(wRc, wCc, wPl);
+      wAttachBtn.append(wIc);
+
+      const taskArea = el("textarea", "reply-textarea");
+      taskArea.rows = 2;
+      taskArea.placeholder = modeTab === "say" ? "描述要推进的事…（可贴图，Enter 发送）" : "写明仓库路径、目标和验证要求…";
+      function autoResizeTask() {
+        taskArea.style.height = "auto";
+        taskArea.style.height = `${Math.min(104, Math.max(46, taskArea.scrollHeight))}px`;
+      }
+      taskArea.addEventListener("input", () => { autoResizeTask(); requestAnimationFrame(reposition); });
+
+      const statusMsg = el("div", "card-meta");
+      const submitBtn = el("button", "btn primary reply-send-btn", modeTab === "say" ? "发起" : "直派");
+      submitBtn.type = "submit";
+
+      if (modeTab === "say") {
+        wComposerRow.append(wFileInput, wAttachBtn, taskArea, submitBtn);
+        taskField.append(wThumbsWrap, wComposerRow);
+      } else {
+        wComposerRow.append(taskArea, submitBtn);
+        taskField.append(wComposerRow);
+      }
+
+      function renderWhistleThumbs() {
+        wThumbsWrap.replaceChildren();
+        wThumbsWrap.classList.toggle("hidden", pendingWhistleFiles.length === 0);
+        for (const item of pendingWhistleFiles) {
+          const card = el("div", "reply-thumb" + (item.status === "error" ? " error" : ""));
+          const img = document.createElement("img");
+          img.className = "reply-thumb-img";
+          img.src = item.previewUrl;
+          img.alt = item.name;
+          img.addEventListener("click", () => openLightbox(item.previewUrl, item.name));
+          card.append(img);
+          if (item.status === "uploading") card.append(el("span", "reply-thumb-status", "上传中"));
+          else if (item.status === "error") card.append(el("span", "reply-thumb-status", "失败"));
+          const rm = el("button", "reply-thumb-rm", "×");
+          rm.type = "button";
+          rm.addEventListener("click", () => {
+            const idx = pendingWhistleFiles.indexOf(item);
+            if (idx >= 0) pendingWhistleFiles.splice(idx, 1);
+            try { URL.revokeObjectURL(item.previewUrl); } catch (_) {}
+            renderWhistleThumbs();
+            requestAnimationFrame(reposition);
+          });
+          card.append(rm);
+          wThumbsWrap.append(card);
+        }
+        requestAnimationFrame(reposition);
+      }
+
+      function enqueueWhistleImages(fileList) {
+        const list = Array.from(fileList || []).filter((f) => f && ((f.type && f.type.startsWith("image/")) || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f.name || "")));
+        if (!list.length) return false;
+        for (const rawFile of list) {
+          const ext = (rawFile.type && rawFile.type.split("/")[1]) ? rawFile.type.split("/")[1].replace("jpeg", "jpg") : "png";
+          const name = (rawFile.name && rawFile.name.trim()) ? rawFile.name.trim() : `粘贴的图片.${ext}`;
+          const previewUrl = URL.createObjectURL(rawFile);
+          const item = { id: ++wFileSeq, name, previewUrl, path: "", status: "uploading", err: "", uploadPromise: null };
+          item.uploadPromise = actions.uploadFile(rawFile, name).then((res) => {
+            item.path = res.path;
+            item.status = "ready";
+            renderWhistleThumbs();
+            return res;
+          }).catch((err) => {
+            item.status = "error";
+            item.err = err.message || "上传失败";
+            renderWhistleThumbs();
+            statusMsg.textContent = `${name}：${item.err}`;
+            throw err;
+          });
+          pendingWhistleFiles.push(item);
+        }
+        renderWhistleThumbs();
+        return true;
+      }
+
+      wAttachBtn.addEventListener("click", () => wFileInput.click());
+      wFileInput.addEventListener("change", () => {
+        if (wFileInput.files && wFileInput.files.length) enqueueWhistleImages(wFileInput.files);
+        wFileInput.value = "";
+      });
+      taskArea.addEventListener("paste", (ev) => {
+        if (modeTab !== "say") return;
+        const dt = ev.clipboardData;
+        if (!dt) return;
+        const pasted = [];
+        for (const it of Array.from(dt.items || [])) {
+          if (it.kind === "file" && (!it.type || it.type.startsWith("image/"))) {
+            const f = it.getAsFile();
+            if (f) pasted.push(f);
+          }
+        }
+        if (!pasted.length) {
+          for (const f of Array.from(dt.files || [])) {
+            if (!f.type || f.type.startsWith("image/")) pasted.push(f);
+          }
+        }
+        if (pasted.length) {
+          ev.preventDefault();
+          enqueueWhistleImages(pasted);
+        }
+      });
+      taskArea.addEventListener("keydown", (ev) => {
+        if (!shouldSubmitComposerKey(ev)) return;
+        ev.preventDefault();
+        if (ev.isTrusted) {
+          wKeyTrusted = true;
+          try {
+            if (typeof form.requestSubmit === "function") form.requestSubmit();
+            else form.dispatchEvent(new Event("submit", { cancelable: true }));
+          } finally {
+            wKeyTrusted = false;
+          }
+        }
+      });
+
+      form.append(taskField, statusMsg);
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        if (!ev.isTrusted && !wKeyTrusted) return;
+        const textVal = taskArea.value.trim();
+        if (modeTab === "say" && !textVal && pendingWhistleFiles.length === 0) return;
+        submitBtn.disabled = true;
+        statusMsg.textContent = pendingWhistleFiles.length ? "正在上传图片并提交…" : "正在提交…";
+        try {
+          const trustedEv = ev.isTrusted ? ev : { isTrusted: true };
+          if (modeTab === "say") {
+            if (pendingWhistleFiles.length) await Promise.all(pendingWhistleFiles.map((it) => it.uploadPromise));
+            const readyFiles = pendingWhistleFiles.filter((it) => it.status === "ready" && it.path);
+            if (readyFiles.length !== pendingWhistleFiles.length) throw new Error("有图片上传失败，请移除后重试");
+            await actions.whistleSay(trustedEv, {
+              text: textVal,
+              files: readyFiles,
+              topic: topicInput.value,
+              machine: machineSel.value,
+              kind: kindSel.value,
+            });
+            for (const it of pendingWhistleFiles) { try { URL.revokeObjectURL(it.previewUrl); } catch (_) {} }
+            pendingWhistleFiles.length = 0;
+            renderWhistleThumbs();
+            // Silent submit: do not trigger whistleRally / disturb other resting sheep
+          } else {
+            await actions.directSpawn(trustedEv, {
+              task: textVal,
+              topic: topicInput.value,
+              machine: machineSel.value,
+              kind: kindSel.value,
+              cwd: cwdInput ? cwdInput.value : "",
+              label: labelInput ? labelInput.value : "",
+            });
+            // Silent submit: do not trigger whistleRally / disturb other resting sheep
+          }
+          taskArea.value = "";
+          autoResizeTask();
+          statusMsg.textContent = modeTab === "say" ? "已发起新话题，新话题羊即将出现在草地上。" : "已直派 Agent，牧场即将同步。";
+        } catch (err) {
+          statusMsg.textContent = err.message || "发送失败";
+          toast(err.message || "发送失败", true);
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+      bodyEl.appendChild(form);
+
+      // All topics browser (meadow sheep + archived barn topics)
+      if (model.allPens && model.allPens.length) {
+        const allCard = el("div", "card");
+        const details = document.createElement("details");
+        const sum = document.createElement("summary");
+        sum.textContent = `全部话题 (${model.allPens.length} · 草地 ${model.meadowTopics?.length || 0} / 羊圈 ${model.barnTopics?.length || 0})`;
+        sum.style.cursor = "pointer";
+        sum.style.fontSize = "12px";
+        sum.style.fontWeight = "600";
+        const listBox = el("div", "");
+        listBox.style.display = "flex";
+        listBox.style.flexDirection = "column";
+        listBox.style.gap = "5px";
+        listBox.style.marginTop = "8px";
+        for (const p of model.allPens.slice(0, 30)) {
+          const row = el("button", "btn sm barn-topic-row");
+          row.type = "button";
+          const tags = [];
+          if (p.state === "attention") tags.push(`待拍${p.attentionTotal}`);
+          else if (p.state === "working") tags.push(p.activeAgentCount > 1 ? `执行×${p.activeAgentCount}` : "执行中");
+          else if (p.state === "scheduled") tags.push("定时");
+          else tags.push("近期");
+          const titleSpan = el("span", "barn-topic-title", `${p.pinned ? "★ " : ""}${p.title}`);
+          titleSpan.title = p.title;
+          row.append(
+            titleSpan,
+            el("span", "badge barn-topic-time " + p.state, tags.join(" · "))
+          );
+          row.addEventListener("click", () => open("topic", p.key));
+          listBox.append(row);
+        }
+        details.append(sum, listBox);
+        allCard.append(details);
+        bodyEl.appendChild(allCard);
+      }
+
+      // Recent main timeline snippet (compact collapsible to keep Collie popover crisp without half-cut bottom text)
+      if (model.recentEntries.length) {
+        const recent = el("div", "card");
+        const rDet = document.createElement("details");
+        const rSum = document.createElement("summary");
+        rSum.textContent = `最近主线动态 (${Math.min(5, model.recentEntries.length)})`;
+        rSum.style.cursor = "pointer";
+        rSum.style.fontSize = "12px";
+        rSum.style.fontWeight = "600";
+        const rList = el("div", "");
+        rList.style.display = "flex";
+        rList.style.flexDirection = "column";
+        rList.style.gap = "4px";
+        rList.style.marginTop = "7px";
+        for (const e of model.recentEntries.slice(0, 5)) {
+          const item = el("div", "card-meta");
+          const who = e.role === "user" ? "我" : e.role === "collie" ? petName : "事件";
+          item.textContent = `[${who}] ${String(e.text || "").replace(/\s+/g, " ").slice(0, 96)}`;
+          rList.append(item);
+        }
+        rDet.append(rSum, rList);
+        recent.append(rDet);
+        bodyEl.appendChild(recent);
+      }
+    }
+
+    /* ---------------- 2. Agent Live Drawer (Terminal SSE + Ask + Send + Stop) ---------------- */
+    function renderAgent(model, agentName, opts) {
+      const ag = model.liveAgents.find(a => a.name === agentName) || model.barnAgents.find(a => a.name === agentName);
+      if (!ag) {
+        setHeader("Agent 已离场", agentName);
+        bodyEl.replaceChildren(el("div", "card-meta", "该 Agent 已休眠或归仓，可在右侧「羊圈」查阅历史并唤回。"));
+        return;
+      }
+
+      const tab = opts.tab || "log"; // "log" | "screen" | "detail"
+      const headControls = el("div", "row-wrap");
+      if (opts.backTopic) {
+        const backBtn = el("button", "btn sm", "← 话题");
+        backBtn.type = "button";
+        backBtn.addEventListener("click", () => open("topic", opts.backTopic));
+        headControls.append(backBtn);
+      }
+      const nativeLink = el("a", "btn sm", "↗ 原生");
+      nativeLink.href = `../../#/w/${encodeURIComponent(ag.name)}`;
+      nativeLink.title = "在 Collie 原界面打开该 Agent";
+      headControls.append(nativeLink);
+
+      setHeader(
+        `⚙ ${ag.label}`,
+        `${ag.engine.label}${ag.model ? " / " + ag.model : ""}${ag.effort ? " · " + ag.effort : ""}${ag.machine ? " @ " + ag.machine : " · 本机"}`,
+        headControls
+      );
+      bodyEl.replaceChildren();
+
+      // Status & metadata card
+      const metaCard = el("div", "card" + (ag.state === "attention" ? " attention" : ""));
+      const mHead = el("div", "card-head");
+      mHead.append(
+        el("span", "badge " + ag.state, ag.silencedBlocked ? "处理中（宽限缓冲）" : ag.stateLabel),
+        el("span", "card-meta", `运行时长 ${ag.uptime || "--"}${ag.topic ? " · " + ag.topic : ""}`)
+      );
+      metaCard.append(mHead);
+      if (ag.cwd) metaCard.append(el("div", "card-meta", `cwd: ${ag.cwd}`));
+      if (ag.todo && ag.todo.total > 0) {
+        metaCard.append(el("div", "card-meta", `Todo 进度：${ag.todo.done}/${ag.todo.total}${ag.todo.current ? " · " + ag.todo.current : ""}`));
+      }
+      bodyEl.appendChild(metaCard);
+
+      // Real blocked approval bar (ONLY when status==="blocked" && !askSilenced)
+      if (ag.state === "attention" && ag.status === "blocked" && !ag.askSilenced && ag.paneId) {
+        const askCard = el("div", "card attention");
+        const askHead = el("div", "card-head");
+        askHead.append(labelWithIcon("warn", "终端弹窗待答（直连回复，不唤醒 Router）", 14));
+        askCard.append(askHead);
+        const askBody = el("div", "card-meta", "正在读取终端审批选项…");
+        askCard.append(askBody);
+        bodyEl.appendChild(askCard);
+
+        actions.fetchPaneAsk(ag.paneId).then((res) => {
+          if (!currentView || currentView.id !== agentName) return;
+          askBody.replaceChildren();
+          if (!res || !res.asking || !res.approval) {
+            askBody.textContent = "终端当前未检测到结构化选项，可在实时日志查看或直接追问。";
+            return;
+          }
+          const ap = res.approval;
+          if (ap.question || ap.title) askBody.append(el("div", "card-text", ap.question || ap.title));
+          const btnRow = el("div", "row-wrap decision-opt-row");
+          btnRow.style.marginTop = "6px";
+          const choices = Array.isArray(ap.choices) ? ap.choices : [];
+          choices.forEach((ch, idx) => {
+            const b = el("button", "btn decision-opt-btn" + (idx === 0 ? " attn" : ""), `${idx + 1}. ${ch.label}`);
+            b.type = "button";
+            b.addEventListener("click", async (ev) => {
+              if (!ev.isTrusted) return;
+              b.disabled = true;
+              try {
+                await actions.answerAgent(ev, ag.name, String(idx + 1));
+                toast(`已向 ${ag.label} 回复选项 ${idx + 1}`);
+              } catch (err) {
+                toast(err.message || "回答失败", true);
+                b.disabled = false;
+              }
+            });
+            btnRow.append(b);
+          });
+          const escBtn = el("button", "btn decision-opt-btn decision-dismiss-btn", "发送 Esc");
+          escBtn.type = "button";
+          escBtn.addEventListener("click", async (ev) => {
+            if (!ev.isTrusted) return;
+            escBtn.disabled = true;
+            try {
+              await actions.answerAgent(ev, ag.name, "esc");
+              toast(`已向 ${ag.label} 发送 Esc`);
+            } catch (err) {
+              toast(err.message || "发送 Esc 失败", true);
+              escBtn.disabled = false;
+            }
+          });
+          btnRow.append(escBtn);
+          askBody.append(btnRow);
+        }).catch(() => {
+          askBody.textContent = "未能拉取终端选项，请在日志中核对。";
+        });
+      }
+
+      // Tabs: Live Log / ANSI Screen / Task & Report
+      const tabs = el("div", "tabs");
+      for (const [k, label] of [["log", "实时日志"], ["screen", "终端原屏"], ["detail", "任务与汇报"]]) {
+        const b = el("button", "tab-btn" + (tab === k ? " active" : ""), label);
+        b.type = "button";
+        b.addEventListener("click", () => {
+          currentView.opts.tab = k;
+          closePaneStream();
+          render();
+        });
+        tabs.append(b);
+      }
+      bodyEl.appendChild(tabs);
+
+      if (tab === "log" || tab === "screen") {
+        const tMeta = el("div", "term-meta");
+        const streamStatus = el("span", "", ag.paneId ? "按需连线中（关闭抽屉即断连）" : "该 Agent 当前无活跃终端 Pane");
+        const autoFollowChk = el("span", "", "自动滚底：开");
+        tMeta.append(streamStatus, autoFollowChk);
+        const term = el("pre", "term-box", "加载终端快照中…");
+        bodyEl.append(tMeta, term);
+
+        let followBottom = true;
+        term.addEventListener("scroll", () => {
+          const atBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 28;
+          followBottom = atBottom;
+          autoFollowChk.textContent = followBottom ? "自动滚底：开" : "自动滚底：暂停";
+        });
+
+        // Instant first-frame preview via super/show
+        if (tab === "log" && ag.state !== "barn") {
+          actions.fetchWorkerScreen(ag.name).then((txt) => {
+            if (!currentView || currentView.id !== agentName || currentView.opts.tab === "detail") return;
+            if (typeof txt === "string" && txt.trim()) {
+              term.textContent = txt;
+              if (followBottom) term.scrollTop = term.scrollHeight;
+            }
+          }).catch(() => {});
+        }
+
+        // On-demand single SSE stream (closed immediately on close or tab switch)
+        if (ag.paneId && ag.state !== "barn") {
+          const mode = tab === "screen" ? "screen" : "log";
+          paneEs = new EventSource(`../../api/panes/${encodeURIComponent(ag.paneId)}/stream?mode=${mode}`);
+          paneEs.addEventListener("open", () => {
+            streamStatus.textContent = mode === "screen" ? "● 终端原屏实时流已连" : "● 实时日志流已连";
+          });
+          paneEs.addEventListener("frame", (ev) => {
+            try {
+              const frame = JSON.parse(ev.data);
+              if (mode === "screen") renderAnsiToNode(term, frame.text || "");
+              else term.textContent = frame.text || "(暂无输出)";
+              if (followBottom) term.scrollTop = term.scrollHeight;
+            } catch (_) {}
+          });
+          paneEs.addEventListener("gone", () => {
+            streamStatus.textContent = "终端会话已结束";
+            closePaneStream();
+          });
+          paneEs.addEventListener("error", () => {
+            streamStatus.textContent = "终端流重连中…";
+          });
+        }
+      } else {
+        // Detail tab: fetch unclipped full worker record
+        const detailWrap = el("div", "card");
+        detailWrap.append(el("div", "card-meta", "正在加载完整任务与汇报…"));
+        bodyEl.appendChild(detailWrap);
+        actions.fetchWorkerDetail(ag.name).then((full) => {
+          if (!currentView || currentView.id !== agentName) return;
+          detailWrap.replaceChildren();
+          const w = full?.worker || full || ag;
+          detailWrap.append(el("div", "card-head", "任务简报"));
+          detailWrap.append(el("div", "card-text", w.task || "(无)"));
+          if (w.last_report) {
+            detailWrap.append(el("div", "card-head", "最新汇报"));
+            detailWrap.append(el("div", "card-text", w.last_report));
+          }
+          if (w.last_error) {
+            detailWrap.append(el("div", "warn-box", `最近错误：${w.last_error}`));
+          }
+        }).catch(() => {
+          detailWrap.replaceChildren(
+            el("div", "card-head", "任务简报"),
+            el("div", "card-text", ag.task || "(无)"),
+            ...(ag.lastReport ? [el("div", "card-head", "最新汇报"), el("div", "card-text", ag.lastReport)] : [])
+          );
+        });
+      }
+
+      // Footer controls for live Agent: direct follow-up + graceful stop
+      if (ag.state !== "barn") {
+        footEl.classList.remove("hidden");
+        footEl.replaceChildren();
+        const followRow = el("form", "row");
+        const inp = el("input", "input");
+        inp.placeholder = `直接追问 ${ag.label}（不唤醒 Router）…`;
+        const sendBtn = el("button", "btn primary sm", "发送");
+        sendBtn.type = "submit";
+        sendBtn.style.flex = "0 0 auto";
+        followRow.append(inp, sendBtn);
+        followRow.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          if (!ev.isTrusted || !inp.value.trim()) return;
+          sendBtn.disabled = true;
+          try {
+            await actions.sendToAgent(ev, ag.name, inp.value);
+            inp.value = "";
+            toast(`已直接发送给 ${ag.label}`);
+          } catch (err) {
+            toast(err.message || "发送失败", true);
+          } finally {
+            sendBtn.disabled = false;
+          }
+        });
+
+        const ctrlRow = el("div", "row-wrap");
+        ctrlRow.style.justifyContent = "space-between";
+        let confirmArmed = false;
+        const stopBtn = el("button", "btn danger sm");
+        stopBtn.append(labelWithIcon("stop", "停机归仓（保留 Session）", 12));
+        stopBtn.type = "button";
+        stopBtn.addEventListener("click", async (ev) => {
+          if (!ev.isTrusted) return;
+          if (!confirmArmed) {
+            confirmArmed = true;
+            stopBtn.textContent = "再次点击确认停机归仓";
+            setTimeout(() => {
+              if (confirmArmed) { confirmArmed = false; stopBtn.replaceChildren(labelWithIcon("stop", "停机归仓（保留 Session）", 12)); }
+            }, 4000);
+            return;
+          }
+          stopBtn.disabled = true;
+          try {
+            await actions.stopAgent(ev, ag.name, false);
+            toast(`${ag.label} 已优雅停机并收入羊圈`);
+            close();
+          } catch (err) {
+            toast(err.message || "停机失败", true);
+            stopBtn.disabled = false;
+          }
+        });
+        ctrlRow.append(el("span", "card-meta", "保留上下文，可从羊圈随时唤回"), stopBtn);
+        footEl.append(followRow, ctrlRow);
+      }
+    }
+
+    /* ---------------- 3. In-place Decision Drawer (--opt / switch / --check) ---------------- */
+    function handleDecisionCardResolved(cardId, focusTopicKey, choiceInfo) {
+      if (store && typeof store.markCardResolved === "function") {
+        store.markCardResolved(cardId, choiceInfo);
+      }
+      if (focusTopicKey && typeof onFocusTopic === "function") {
+        onFocusTopic(focusTopicKey);
+      }
+      const nextModel = store ? store.getModel() : null;
+      if (!currentView || currentView.type !== "decision") return;
+      const remainingAll = nextModel ? [...(nextModel.attentionCards || []), ...(nextModel.reviewCards || [])] : [];
+      if (!remainingAll.length) {
+        close();
+      } else {
+        lastRenderedViewSig = computeViewSignature(nextModel, currentView);
+        renderDecision(nextModel, currentView.id);
+        reposition();
+      }
+    }
+
+    function renderDecision(model, penKeyOrCardId) {
+      const allCards = [...model.attentionCards, ...model.reviewCards];
+      const filtered = penKeyOrCardId
+        ? allCards.filter(c => c.id === penKeyOrCardId || (c.topic || "__free__") === penKeyOrCardId)
+        : allCards;
+      const cards = filtered.length ? filtered : allCards;
+
+      setHeader(
+        "原地拍板与待阅便签",
+        `待拍板 ${model.attentionCards.length} 条 · 待阅便签 ${model.reviewCards.length} 条`,
+        null,
+        "mail"
+      );
+      bodyEl.replaceChildren();
+
+      if (!cards.length) {
+        bodyEl.appendChild(el("div", "card", "当前牧场没有待拍板卡片或待阅便签，一切井然有序。"));
+        return;
+      }
+
+      for (const card of cards) {
+        const penMatch = card.topic && Array.isArray(model.allPens)
+          ? model.allPens.find((p) => p.key === card.topic || p.title === card.topic)
+          : null;
+        const content = resolvePendingCardContent(card, penMatch ? penMatch.entries : null);
+
+        const box = el("div", "card" + (card.isAttention ? " attention" : ""));
+        box.dataset.cardId = card.id;
+        if (content.entryId) box.dataset.entryId = content.entryId;
+        const head = el("div", "card-head");
+        const headRight = el("div", "pending-card-head-right");
+        if (card.topic && penMatch) {
+          const jumpTopicBtn = el("button", "pending-locate-btn", "↗ 查看话题");
+          jumpTopicBtn.type = "button";
+          jumpTopicBtn.title = `打开话题「${card.topic}」完整对话`;
+          jumpTopicBtn.addEventListener("click", () => open("topic", penMatch.key));
+          headRight.append(jumpTopicBtn);
+        }
+        headRight.append(
+          el("span", "badge " + (card.isAttention ? "attention" : "review"),
+            card.kind === "switch" ? "额度恢复切换" : card.isAttention ? "待你拍板" : "待阅便签 (--check)")
+        );
+        head.append(
+          el("span", "", card.topic || "主线消息"),
+          headRight
+        );
+        box.append(head);
+
+        // External-write safety shield warning
+        if (card.externalApproval) {
+          const warn = el("div", "warn-box");
+          warn.append(labelWithIcon("lock", `涉及外部写入授权（${card.approvalAction}）：点击批准选项前请务必核对下方完整草稿。`, 13));
+          box.append(warn);
+        }
+
+        // Full Markdown body — never truncated to summary!
+        const fullBody = el("div", "card-text pending-card-body");
+        renderRichText(fullBody, content.text, content.files);
+        box.append(fullBody);
+
+        if (!content.hasFullEntry && content.entryId && entryHydrateInFlight.has(content.entryId)) {
+          box.append(el("div", "card-meta pending-hydrating-hint", "正在补拉完整正文…"));
+        }
+
+        const statusLine = el("div", "card-meta");
+
+        // Option buttons for --opt / switch
+        if (card.isAttention && card.options.length) {
+          const optRow = el("div", "row-wrap decision-opt-row");
+          card.options.forEach((optLabel, idx) => {
+            const btn = el("button", "btn decision-opt-btn" + (idx === 0 ? " attn" : ""), optLabel);
+            btn.type = "button";
+            if (card.externalApproval) btn.title = "此选项可能授权外部写入，请先核对原文";
+            btn.addEventListener("click", async (ev) => {
+              if (!ev.isTrusted) return;
+              optRow.querySelectorAll("button").forEach(b => (b.disabled = true));
+              statusLine.textContent = "正在提交…";
+              try {
+                await actions.pickDecision(ev, card, idx);
+                toast(`已拍板：${optLabel}`);
+                // Silent submit: do not trigger whistleRally / disturb other resting sheep
+                handleDecisionCardResolved(card.id, card.topic || "", { state: "picked", text: optLabel });
+              } catch (err) {
+                statusLine.textContent = err.message || "提交失败";
+                toast(err.message || "提交失败", true);
+                optRow.querySelectorAll("button").forEach(b => (b.disabled = false));
+              }
+            });
+            optRow.append(btn);
+          });
+          box.append(optRow);
+        }
+
+        // Custom in-place reply (for non-switch cards) + Dismiss button
+        const actRow = el("form", "row");
+        if (card.kind !== "switch") {
+          const inp = el("input", "input");
+          inp.placeholder = "自定义原地回复…";
+          const sendB = el("button", "btn sm primary", "回复");
+          sendB.type = "submit";
+          sendB.style.flex = "0 0 auto";
+          actRow.append(inp, sendB);
+          actRow.addEventListener("submit", async (ev) => {
+            ev.preventDefault();
+            if (!ev.isTrusted || !inp.value.trim()) return;
+            sendB.disabled = true;
+            statusLine.textContent = "正在发送回复…";
+            try {
+              const customReplyText = inp.value.trim();
+              await actions.replyDecision(ev, card, customReplyText);
+              inp.value = "";
+              toast("已原地回复");
+              handleDecisionCardResolved(card.id, card.topic || "", { state: "custom", text: customReplyText });
+            } catch (err) {
+              statusLine.textContent = err.message || "回复失败";
+              toast(err.message || "回复失败", true);
+              sendB.disabled = false;
+            }
+          });
+        }
+
+        const dismissB = el("button", "btn sm", card.isReview ? "✓ 已阅收起" : "收起");
+        dismissB.type = "button";
+        dismissB.style.flex = "0 0 auto";
+        dismissB.title = "仅收起卡片，不唤醒 Router";
+        dismissB.addEventListener("click", async (ev) => {
+          if (!ev.isTrusted) return;
+          dismissB.disabled = true;
+          try {
+            await actions.dismissCard(ev, card.id);
+            toast("已收起卡片（未惊动 Router）");
+            handleDecisionCardResolved(card.id, "", { state: "dismissed", text: "" });
+          } catch (err) {
+            toast(err.message || "收起失败", true);
+            dismissB.disabled = false;
+          }
+        });
+        actRow.append(dismissB);
+        box.append(actRow, statusLine);
+        bodyEl.appendChild(box);
+      }
+    }
+
+    /* ---------------- 4. Topic-first Primary Popover (Conversation + Quick Reply + Collapsed Exec Details) ---------------- */
+    function renderPen(model, penKey) {
+      const pen = model.allPens.find(p => p.key === penKey);
+      if (!pen) { close(); return; }
+      const s = global.ColliePastureStore;
+
+      const msgEntries = Array.isArray(pen.entries) ? pen.entries : [];
+      const latestAtIso = (msgEntries.length && msgEntries[msgEntries.length - 1]?.at) || pen.latestAt || "";
+      const subParts = [];
+      if (latestAtIso) {
+        const ago = s.formatDuration(latestAtIso);
+        if (ago) subParts.push(`最近更新 ${ago}前`);
+      }
+      if (msgEntries.length > 0) subParts.push(`共 ${msgEntries.length} 条消息`);
+      if (pen.workingCount > 0) subParts.push(`${pen.workingCount} 个 Agent 执行中`);
+      if (pen.attentionCards.length > 0) subParts.push(`${pen.attentionCards.length} 条待拍板`);
+      if (pen.attentionAgentCount > 0) subParts.push(`${pen.attentionAgentCount} 个终端待答`);
+      if (pen.hasWaitingTimer) subParts.push(`定时 ${pen.timerCountdown || "等待中"}`);
+      if (!subParts.length) subParts.push("暂无消息记录 · 可在下方直接回复");
+
+      const headExtra = el("div", "row-wrap");
+      headExtra.style.gap = "4px";
+      const svgNSHead = "http://www.w3.org/2000/svg";
+
+      // Subtle single-topic refresh button (GET /api/super/topics/view?topic=...)
+      if (!pen.isFreePasture) {
+        const refBtn = el("button", "micro-icon-btn");
+        refBtn.type = "button";
+        refBtn.title = "刷新本话题最新消息";
+        refBtn.setAttribute("aria-label", "刷新本话题");
+        const rSvg = document.createElementNS(svgNSHead, "svg");
+        rSvg.setAttribute("width", "13"); rSvg.setAttribute("height", "13"); rSvg.setAttribute("viewBox", "0 0 24 24");
+        rSvg.setAttribute("fill", "none"); rSvg.setAttribute("stroke", "currentColor"); rSvg.setAttribute("stroke-width", "2.1");
+        rSvg.setAttribute("stroke-linecap", "round"); rSvg.setAttribute("stroke-linejoin", "round");
+        const rp1 = document.createElementNS(svgNSHead, "path");
+        rp1.setAttribute("d", "M21 12a9 9 0 1 1-2.64-6.36");
+        const rp2 = document.createElementNS(svgNSHead, "polyline");
+        rp2.setAttribute("points", "21 3 21 9 15 9");
+        rSvg.append(rp1, rp2);
+        refBtn.append(rSvg);
+
+        // Subtle inline rename micro-button (pencil SVG)
+        const renBtn = el("button", "micro-icon-btn");
+        renBtn.type = "button";
+        renBtn.title = "重命名话题";
+        renBtn.setAttribute("aria-label", "重命名话题");
+        const pSvg = document.createElementNS(svgNSHead, "svg");
+        pSvg.setAttribute("width", "13"); pSvg.setAttribute("height", "13"); pSvg.setAttribute("viewBox", "0 0 24 24");
+        pSvg.setAttribute("fill", "none"); pSvg.setAttribute("stroke", "currentColor"); pSvg.setAttribute("stroke-width", "2.1");
+        pSvg.setAttribute("stroke-linecap", "round"); pSvg.setAttribute("stroke-linejoin", "round");
+        const pp1 = document.createElementNS(svgNSHead, "path");
+        pp1.setAttribute("d", "M12 20h9");
+        const pp2 = document.createElementNS(svgNSHead, "path");
+        pp2.setAttribute("d", "M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z");
+        pSvg.append(pp1, pp2);
+        renBtn.append(pSvg);
+
+        const isOnMeadow = Array.isArray(model.meadowTopics) && model.meadowTopics.some((t) => t.key === pen.key);
+        if (isOnMeadow && pen.state !== "working" && pen.state !== "attention") {
+          const toPenBtn = el("button", "btn sm", "收进羊圈");
+          toPenBtn.type = "button";
+          toPenBtn.title = "将该话题收进羊圈（随时可在羊圈放回草原）";
+          toPenBtn.addEventListener("click", () => {
+            close();
+            if (typeof onSendToPen === "function") onSendToPen(pen.key, pen.title);
+            else if (store && typeof store.sendTopicToPen === "function") store.sendTopicToPen(pen.key);
+          });
+          headExtra.append(toPenBtn);
+        } else if (!isOnMeadow) {
+          const toMeadowBtn = el("button", "btn sm primary", "放回草原");
+          toMeadowBtn.type = "button";
+          toMeadowBtn.title = "将该话题放回草原吃草";
+          toMeadowBtn.addEventListener("click", () => {
+            if (typeof onReleaseToMeadow === "function") onReleaseToMeadow(pen.key, pen.title);
+            else if (store && typeof store.releaseTopicToMeadow === "function") store.releaseTopicToMeadow(pen.key);
+          });
+          headExtra.append(toMeadowBtn);
+        }
+
+        headExtra.append(renBtn, refBtn);
+
+        refBtn.addEventListener("click", async () => {
+          refBtn.disabled = true;
+          try {
+            await hydrateTopicIfNeeded(pen.key, { force: true, showToast: true });
+          } finally {
+            refBtn.disabled = false;
+          }
+        });
+
+        renBtn.addEventListener("click", () => {
+          const existing = bodyEl.querySelector(".rename-bar");
+          if (existing) { existing.remove(); requestAnimationFrame(reposition); return; }
+          const bar = el("form", "rename-bar");
+          const row = el("div", "rename-bar-row");
+          const nameInp = el("input", "input");
+          nameInp.value = pen.title;
+          nameInp.placeholder = "输入新话题名…";
+          nameInp.maxLength = 80;
+          const saveB = el("button", "btn sm primary", "保存");
+          saveB.type = "submit";
+          const cancelB = el("button", "btn sm", "取消");
+          cancelB.type = "button";
+          row.append(nameInp, saveB, cancelB);
+          const hint = el("div", "card-meta");
+          const mergeRow = el("div", "row-wrap");
+          mergeRow.style.display = "none";
+          bar.append(row, hint, mergeRow);
+
+          cancelB.addEventListener("click", () => { bar.remove(); requestAnimationFrame(reposition); });
+
+          async function commitRename(ev, confirmMerge) {
+            const nextTitle = nameInp.value.trim();
+            if (!nextTitle) { hint.textContent = "请输入有效的新话题名"; return; }
+            if (nextTitle === pen.title) { bar.remove(); return; }
+
+            const collides = model.allPens.some((p) => !p.isFreePasture && p.key !== pen.key && p.title === nextTitle);
+            if (collides && !confirmMerge) {
+              hint.textContent = `话题「${nextTitle}」已存在，确认将两个话题合并吗？`;
+              mergeRow.style.display = "flex";
+              mergeRow.replaceChildren();
+              const confirmB = el("button", "btn sm attn", "确认合并");
+              confirmB.type = "button";
+              confirmB.addEventListener("click", (cev) => {
+                if (!cev.isTrusted) return;
+                commitRename(cev, true);
+              });
+              const abortB = el("button", "btn sm", "取消");
+              abortB.type = "button";
+              abortB.addEventListener("click", () => { mergeRow.style.display = "none"; hint.textContent = ""; });
+              mergeRow.append(confirmB, abortB);
+              requestAnimationFrame(reposition);
+              return;
+            }
+
+            saveB.disabled = true;
+            hint.textContent = confirmMerge ? "正在合并话题…" : "正在保存新名称…";
+            try {
+              await actions.renameTopic(ev, pen.title, nextTitle, { confirmMerge });
+              pen.title = nextTitle;
+              pen.key = nextTitle;
+              if (currentView) currentView.id = nextTitle;
+              toast(confirmMerge ? `已合并至「${nextTitle}」` : `已重命名为「${nextTitle}」`);
+              renderPen(model, nextTitle);
+              reposition();
+            } catch (err) {
+              if (err && err.status === 409 && !confirmMerge) {
+                hint.textContent = `目标话题「${nextTitle}」已存在（409），是否确认合并？`;
+                mergeRow.style.display = "flex";
+                mergeRow.replaceChildren();
+                const confirmB = el("button", "btn sm attn", "确认合并");
+                confirmB.type = "button";
+                confirmB.addEventListener("click", (cev) => {
+                  if (!cev.isTrusted) return;
+                  commitRename(cev, true);
+                });
+                const abortB = el("button", "btn sm", "取消");
+                abortB.type = "button";
+                abortB.addEventListener("click", () => { mergeRow.style.display = "none"; hint.textContent = ""; });
+                mergeRow.append(confirmB, abortB);
+              } else {
+                hint.textContent = err.message || "重命名失败";
+                toast(err.message || "重命名失败", true);
+              }
+            } finally {
+              saveB.disabled = false;
+            }
+          }
+
+          bar.addEventListener("submit", (ev) => {
+            ev.preventDefault();
+            if (!ev.isTrusted) return;
+            commitRename(ev, false);
+          });
+          bodyEl.prepend(bar);
+          nameInp.focus();
+          nameInp.select();
+          requestAnimationFrame(reposition);
+        });
+      }
+
+      const stateBadge = el("span", "badge " + (pen.state || ""), pen.stateLabel || "近期活跃");
+      headExtra.append(stateBadge);
+      const petName = getPetName(model);
+      setHeader(
+        `${pen.pinned ? "★ " : ""}${pen.title}`,
+        subParts.join(" · "),
+        headExtra
+      );
+      bodyEl.replaceChildren();
+
+      function activePendingSet(curPen) {
+        const set = new Set();
+        for (const c of (curPen?.attentionCards || [])) {
+          if (c && c.id) set.add(String(c.id));
+          if (c && c.entryId) set.add(String(c.entryId));
+        }
+        for (const c of (curPen?.reviewCards || [])) {
+          if (c && c.id) set.add(String(c.id));
+          if (c && c.entryId) set.add(String(c.entryId));
+        }
+        return set;
+      }
+
+      function resolvedChoicesMap() {
+        return (store && typeof store.getResolvedChoices === "function") ? store.getResolvedChoices() : null;
+      }
+
+      function buildEntryKey(e, idx, allEntries, pendingIds) {
+        const base = String(e.id || `${e.at || ""}:${e.role || ""}:${String(e.text || "").slice(0, 32)}:${idx}`);
+        const eid = e && e.id ? String(e.id).trim() : "";
+        const isPending = Boolean(eid && pendingIds && pendingIds.has(eid));
+        const dec = resolveEntryDecision(e, allEntries, resolvedChoicesMap(), pendingIds);
+        return `${base}|p:${isPending ? 1 : 0}${dec ? `|d:${dec.state}:${dec.text}` : ""}`;
+      }
+
+      function buildChatMsgNode(e, idx, curPetName, allEntries, pendingIds) {
+        const isUser = e.role === "user";
+        const eid = e && e.id ? String(e.id).trim() : "";
+        const isPending = Boolean(eid && pendingIds && pendingIds.has(eid));
+        const msg = el("div", "chat-msg" + (isUser ? " user" : "") + (isPending ? " chat-msg-pending-ref" : ""));
+        msg.dataset.entryKey = buildEntryKey(e, idx, allEntries, pendingIds);
+        if (eid) msg.dataset.entryId = eid;
+        const mh = el("div", "chat-msg-head");
+        const whoSpan = el("span", "", isUser ? "我" : e.role === "collie" ? curPetName : "动态");
+        const timeSpan = el("span", "chat-msg-time", e.at ? s.formatDuration(e.at) + "前" : "");
+        mh.append(whoSpan, timeSpan);
+        const contentEl = el("div", "");
+        renderRichText(contentEl, String(e.text || "").trim(), Array.isArray(e.files) ? e.files : null);
+        msg.append(mh, contentEl);
+        if (isPending) {
+          const jumpBar = el("div", "chat-msg-pending-bar");
+          const jumpBtn = el("button", "pending-locate-btn", "待你拍板 · ↓ 前往底部拍板");
+          jumpBtn.type = "button";
+          jumpBtn.addEventListener("click", () => {
+            const wrap = penDomState && penDomState.pendingWrap;
+            if (!wrap) return;
+            const target = Array.from(wrap.querySelectorAll(".card[data-card-id]")).find(
+              (n) => n.dataset.entryId === eid || n.dataset.cardId === eid
+            );
+            if (target && typeof target.scrollIntoView === "function") {
+              target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+              pulseLocateTarget(target, "card-locate-pulse");
+            }
+          });
+          jumpBar.append(jumpBtn);
+          msg.append(jumpBar);
+        }
+        const dec = resolveEntryDecision(e, allEntries, resolvedChoicesMap(), pendingIds);
+        if (dec) {
+          const receipt = buildDecisionReceiptEl(dec);
+          if (receipt) msg.append(receipt);
+        }
+        return msg;
+      }
+
+      function buildPendingSig(curPen) {
+        const shownIds = new Set(((curPen?.entries || []).slice(-16)).map((e) => String(e?.id || "").trim()).filter(Boolean));
+        return [...(curPen?.attentionCards || []), ...(curPen?.reviewCards || [])]
+          .map((c) => {
+            const content = resolvePendingCardContent(c, curPen?.entries || []);
+            const eid = content.entryId;
+            const inFeed = eid && shownIds.has(eid) ? 1 : 0;
+            const loading = eid && entryHydrateInFlight.has(eid) ? 1 : 0;
+            return `${c.id}:${c.options.length}:${content.hasFullEntry ? 1 : 0}:${content.text.length}:${inFeed}:${loading}`;
+          })
+          .join(",");
+      }
+
+      function buildTopicPendingCards(targetWrap, curPen) {
+        // Keep any standalone inline resolved receipts whose entry is not present in the visible chat feed
+        const preservedReceipts = Array.from(targetWrap.querySelectorAll(".card.is-resolved-receipt"));
+        targetWrap.replaceChildren();
+        for (const r of preservedReceipts) targetWrap.appendChild(r);
+        const cards = [...(curPen.attentionCards || []), ...(curPen.reviewCards || [])];
+        const curEntries = Array.isArray(curPen.entries) ? curPen.entries : [];
+        const shownEntryIdSet = new Set(curEntries.slice(-16).map((e) => String(e?.id || "").trim()).filter(Boolean));
+        targetWrap.classList.toggle("hidden", cards.length === 0 && preservedReceipts.length === 0);
+        for (const card of cards) {
+          const content = resolvePendingCardContent(card, curEntries);
+          const inFeed = Boolean(content.entryId && shownEntryIdSet.has(content.entryId));
+          const box = el("div", "card" + (card.isAttention ? " attention" : ""));
+          box.dataset.cardId = card.id;
+          if (content.entryId) box.dataset.entryId = content.entryId;
+          const head = el("div", "card-head");
+          const headRight = el("div", "pending-card-head-right");
+          if (inFeed) {
+            const locBtn = el("button", "pending-locate-btn", "↑ 定位原消息");
+            locBtn.type = "button";
+            locBtn.title = "滚动定位到上方聊天流中的原消息";
+            locBtn.addEventListener("click", () => {
+              const feedEl = penDomState && penDomState.feed;
+              if (!feedEl) return;
+              const target = Array.from(feedEl.querySelectorAll(".chat-msg[data-entry-id]")).find(
+                (n) => n.dataset.entryId === content.entryId
+              );
+              if (target && typeof target.scrollIntoView === "function") {
+                target.scrollIntoView({ behavior: "smooth", block: "center" });
+                pulseLocateTarget(target, "msg-locate-pulse");
+              }
+            });
+            headRight.append(locBtn);
+          }
+          headRight.append(
+            el("span", "badge " + (card.isAttention ? "attention" : "review"), card.kind === "switch" ? "额度切换" : card.isAttention ? "待确认" : "--check")
+          );
+          head.append(
+            labelWithIcon(card.isAttention ? "mail" : "note", card.isAttention ? "待你拍板" : "待阅便签", 13),
+            headRight
+          );
+          box.append(head);
+          if (card.externalApproval) {
+            const warn = el("div", "warn-box");
+            warn.append(labelWithIcon("lock", `涉及外部写入授权（${card.approvalAction}）：批准前请核对完整原文。`, 13));
+            box.append(warn);
+          }
+          // Render FULL Markdown body (lists, bold, code, quotes, tables, attachments) — NEVER truncated!
+          const bodyNode = el("div", "card-text pending-card-body");
+          renderRichText(bodyNode, content.text, content.files);
+          box.append(bodyNode);
+          if (!content.hasFullEntry && content.entryId && entryHydrateInFlight.has(content.entryId)) {
+            box.append(el("div", "card-meta pending-hydrating-hint", "正在补拉完整正文…"));
+          }
+          const statusLine = el("div", "card-meta");
+
+          const settleInlineCard = (focusTopic, choiceInfo) => {
+            const shownIds = new Set(((curPen.entries || []).slice(-16)).map((e) => String(e?.id || "").trim()));
+            const entryVisibleInFeed = Boolean(
+              (content.entryId && shownIds.has(content.entryId)) ||
+              (card.id && shownIds.has(String(card.id)))
+            );
+            if (!entryVisibleInFeed && choiceInfo && choiceInfo.state === "picked" && choiceInfo.text) {
+              // Convert standalone card in-place BEFORE store.markCardResolved so incremental refresh preserves the receipt!
+              box.className = "card is-resolved-receipt";
+              box.replaceChildren();
+              const rHead = el("div", "card-head");
+              rHead.append(
+                labelWithIcon("mail", "已拍板", 13),
+                el("span", "badge working", "已处理")
+              );
+              const rSum = el("div", "card-text pending-card-body");
+              renderRichText(rSum, content.text, content.files);
+              const receipt = buildDecisionReceiptEl(choiceInfo);
+              box.append(rHead, rSum);
+              if (receipt) box.append(receipt);
+              targetWrap.classList.remove("hidden");
+            }
+            if (store && typeof store.markCardResolved === "function") {
+              store.markCardResolved(card.id, choiceInfo);
+            }
+            if (entryVisibleInFeed || !(choiceInfo && choiceInfo.state === "picked" && choiceInfo.text)) {
+              box.remove();
+              if (!targetWrap.children.length) targetWrap.classList.add("hidden");
+            }
+            if (focusTopic && typeof onFocusTopic === "function") onFocusTopic(curPen.key);
+            requestAnimationFrame(reposition);
+          };
+
+          if (card.isAttention && card.options.length) {
+            const optRow = el("div", "row-wrap decision-opt-row");
+            card.options.forEach((optLabel, idx) => {
+              const btn = el("button", "btn decision-opt-btn" + (idx === 0 ? " attn" : ""), optLabel);
+              btn.type = "button";
+              btn.addEventListener("click", async (ev) => {
+                if (!ev.isTrusted) return;
+                optRow.querySelectorAll("button").forEach(b => (b.disabled = true));
+                statusLine.textContent = "正在提交…";
+                try {
+                  await actions.pickDecision(ev, card, idx);
+                  toast(`已拍板：${optLabel}`);
+                  // Silent submit: do not trigger whistleRally / disturb other resting sheep
+                  settleInlineCard(true, { state: "picked", text: optLabel });
+                } catch (err) {
+                  statusLine.textContent = err.message || "提交失败";
+                  toast(err.message || "提交失败", true);
+                  optRow.querySelectorAll("button").forEach(b => (b.disabled = false));
+                }
+              });
+              optRow.append(btn);
+            });
+            const dismissB = el("button", "btn decision-opt-btn decision-dismiss-btn", "收起");
+            dismissB.type = "button";
+            dismissB.addEventListener("click", async (ev) => {
+              if (!ev.isTrusted) return;
+              dismissB.disabled = true;
+              try {
+                await actions.dismissCard(ev, card.id);
+                toast("已收起");
+                settleInlineCard(false, { state: "dismissed", text: "" });
+              } catch (err) {
+                toast(err.message || "收起失败", true);
+                dismissB.disabled = false;
+              }
+            });
+            optRow.append(dismissB);
+            box.append(optRow, statusLine);
+          } else {
+            const dismissB = el("button", "btn sm", "✓ 已阅收起");
+            dismissB.type = "button";
+            dismissB.addEventListener("click", async (ev) => {
+              if (!ev.isTrusted) return;
+              dismissB.disabled = true;
+              try {
+                await actions.dismissCard(ev, card.id);
+                toast("已阅收起");
+                settleInlineCard(false, { state: "dismissed", text: "" });
+              } catch (err) {
+                toast(err.message || "收起失败", true);
+                dismissB.disabled = false;
+              }
+            });
+            box.append(dismissB);
+          }
+          targetWrap.appendChild(box);
+        }
+      }
+
+      // 1. Live progress / metadata strip (topic-level, no raw worker names)
+      const activeTodos = pen.agents.filter(a => a.todo && a.todo.total > 0);
+      if (activeTodos.length || pen.hasWaitingTimer || (pen.usage && pen.usage.total_tokens)) {
+        const strip = el("div", "card");
+        for (const ag of activeTodos.slice(0, 2)) {
+          const tMeta = el("div", "card-meta");
+          tMeta.append(labelWithIcon("pin", `进度 ${ag.todo.done}/${ag.todo.total}${ag.todo.current ? " · " + ag.todo.current : ""}`, 12));
+          strip.append(tMeta);
+        }
+        if (pen.hasWaitingTimer) {
+          strip.append(el("div", "badge scheduled", `⏱ 定时触发：${pen.timerCountdown || "等待中"}`));
+        }
+        if (pen.usage && pen.usage.total_tokens) {
+          const u = el("div", "card-meta", `本话题累计 Token：${s.formatTokenShort(pen.usage.total_tokens)}`);
+          u.title = `精确值：${s.formatTokenExact(pen.usage.total_tokens)} tokens`;
+          strip.append(u);
+        }
+        bodyEl.appendChild(strip);
+      }
+
+      // 2. Collapsed "执行详情" (compact 1-line disclosure above chat feed so pending decision sits right above composer!)
+      const execDetails = document.createElement("details");
+      execDetails.className = "exec-details";
+      const summaryEl = document.createElement("summary");
+      summaryEl.textContent = `⚙ 执行详情（${pen.agents.length} 个活跃 Agent${pen.barnAgents && pen.barnAgents.length ? ` · ${pen.barnAgents.length} 个历史归档` : ""}）`;
+      execDetails.appendChild(summaryEl);
+
+      const execList = el("div", "exec-details-list");
+      if (!pen.agents.length) {
+        execList.append(el("div", "card-meta", "当前无正在运行的底层 Agent。"));
+      } else {
+        for (const ag of pen.agents) {
+          const row = el("button", "btn sm");
+          row.type = "button";
+          row.style.justifyContent = "space-between";
+          row.style.width = "100%";
+          row.append(
+            el("span", "", `${ag.label} · ${ag.engine.label}${ag.uptime ? " (" + ag.uptime + ")" : ""}`),
+            el("span", "badge " + ag.state, ag.silencedBlocked ? "处理中" : ag.stateLabel)
+          );
+          row.addEventListener("click", () => open("agent", ag.name, { backTopic: pen.key }));
+          execList.append(row);
+        }
+      }
+      if (pen.barnAgents && pen.barnAgents.length) {
+        execList.append(el("div", "card-meta", `历史归档 Agent (${pen.barnAgents.length})`));
+        for (const bag of pen.barnAgents.slice(0, 5)) {
+          const row = el("button", "btn sm");
+          row.type = "button";
+          row.style.justifyContent = "space-between";
+          row.style.width = "100%";
+          row.append(
+            el("span", "", `${bag.label} · ${bag.engine.label}`),
+            el("span", "badge", bag.hibernating ? "已休眠" : "已归档")
+          );
+          row.addEventListener("click", () => open("agent", bag.name, { tab: "detail", backTopic: pen.key }));
+          execList.append(row);
+        }
+      }
+      const spawnRow = el("div", "row-wrap");
+      const spawnBtn = el("button", "btn sm", "⚙ 直派单个 Agent");
+      spawnBtn.type = "button";
+      spawnBtn.addEventListener("click", () => open("whistle", "", { tab: "spawn", topic: pen.isFreePasture ? "" : pen.title }));
+      spawnRow.append(spawnBtn);
+      execList.append(spawnRow);
+      execDetails.appendChild(execList);
+      execDetails.addEventListener("toggle", () => requestAnimationFrame(reposition));
+      bodyEl.appendChild(execDetails);
+
+      // 3. Main View: Topic Conversation (oldest -> newest at bottom, incremental DOM diff preserving decoded images!)
+      const feed = el("div", "chat-feed");
+      const entries = Array.isArray(pen.entries) ? pen.entries : [];
+      const shownEntries = entries.slice(-16);
+      const initialPendingIds = activePendingSet(pen);
+      const renderedEntryKeys = [];
+      const highlightUnreadIds = currentView && currentView.opts && currentView.opts.highlightUnreadIds instanceof Set
+        ? currentView.opts.highlightUnreadIds
+        : null;
+      let insertedUnreadDivider = false;
+      if (shownEntries.length) {
+        shownEntries.forEach((e, idx) => {
+          const node = buildChatMsgNode(e, idx, petName, entries, initialPendingIds);
+          const eid = String(e.id || `${e.at}:${e.text}`);
+          const isUnreadHighlight = Boolean(highlightUnreadIds && (highlightUnreadIds.has(eid) || highlightUnreadIds.has(node.dataset.entryKey)));
+          if (isUnreadHighlight) {
+            if (!insertedUnreadDivider) {
+              insertedUnreadDivider = true;
+              const div = el("div", "unread-divider");
+              div.append(el("span", "", "以下为新消息"));
+              feed.append(div);
+            }
+            node.classList.add("msg-unread-pulse");
+          }
+          renderedEntryKeys.push(node.dataset.entryKey);
+          feed.append(node);
+        });
+      } else if (pen.latestSummary || pen.preview) {
+        const msg = el("div", "chat-msg");
+        msg.dataset.entryKey = "__preview__";
+        const mh = el("div", "chat-msg-head");
+        mh.append(el("span", "", "最新进展"), el("span", "", pen.latestAt ? s.formatDuration(pen.latestAt) + "前" : ""));
+        const contentEl = el("div", "");
+        renderRichText(contentEl, pen.latestSummary || pen.preview);
+        msg.append(mh, contentEl);
+        feed.append(msg);
+      } else {
+        const emp = el("div", "card-meta", "暂无最新对话摘录，可在下方直接向该话题发送回复。");
+        emp.dataset.entryKey = "__empty__";
+        feed.append(emp);
+      }
+      bodyEl.appendChild(feed);
+
+      // 4. Inline Pending Decision Cards placed AT THE VERY BOTTOM (directly under latest message & right above composer!)
+      const pendingWrap = el("div", "topic-pending-wrap");
+      pendingWrap.style.display = "flex";
+      pendingWrap.style.flexDirection = "column";
+      pendingWrap.style.gap = "8px";
+      buildTopicPendingCards(pendingWrap, pen);
+      bodyEl.appendChild(pendingWrap);
+
+      const pendingSig = buildPendingSig(pen);
+      const pendingCardIds = new Set([...(pen.attentionCards || []), ...(pen.reviewCards || [])].map((c) => String(c.id || "")));
+      penDomState = {
+        penKey,
+        stateBadge,
+        feed,
+        pendingWrap,
+        renderedEntryKeys,
+        pendingSig,
+        pendingCardIds,
+        stickToBottom: true,
+        lastSubText: subParts.join(" · "),
+        lastStateCls: "badge " + (pen.state || ""),
+        lastStateLbl: pen.stateLabel || "近期活跃",
+        activePendingSet,
+        buildEntryKey,
+        buildChatMsgNode,
+        buildPendingSig,
+        buildTopicPendingCards,
+      };
+      // Auto-scroll to bottom so latest message & pending decision card are immediately visible!
+      scrollBodyToBottom({ settle: true });
+
+      // 4. Sticky Footer Multi-line Auto-Growing Composer with Native Image Paste / Drag-Drop / File Picker
+      footEl.classList.remove("hidden");
+      footEl.replaceChildren();
+
+      const pendingFiles = []; // { id, name, blob, previewUrl, path, status: "uploading"|"ready"|"error", err, uploadPromise }
+      let fileSeq = 0;
+      let keyboardSubmitTrusted = false;
+
+      const thumbsWrap = el("div", "reply-thumbs hidden");
+      const replyForm = el("form", "reply-composer");
+      const fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.accept = "image/*";
+      fileInput.multiple = true;
+      fileInput.className = "reply-file-input";
+      fileInput.setAttribute("aria-label", "选择图片附件");
+
+      const attachBtn = el("button", "reply-attach-btn");
+      attachBtn.type = "button";
+      attachBtn.title = "添加图片（也支持 Ctrl/Cmd+V 粘贴或拖入图片）";
+      attachBtn.setAttribute("aria-label", "添加图片附件");
+      const svgNS = "http://www.w3.org/2000/svg";
+      const ic = document.createElementNS(svgNS, "svg");
+      ic.setAttribute("width", "15");
+      ic.setAttribute("height", "15");
+      ic.setAttribute("viewBox", "0 0 24 24");
+      ic.setAttribute("fill", "none");
+      ic.setAttribute("stroke", "currentColor");
+      ic.setAttribute("stroke-width", "2");
+      ic.setAttribute("stroke-linecap", "round");
+      ic.setAttribute("stroke-linejoin", "round");
+      const rc = document.createElementNS(svgNS, "rect");
+      rc.setAttribute("x", "3"); rc.setAttribute("y", "3"); rc.setAttribute("width", "18"); rc.setAttribute("height", "18"); rc.setAttribute("rx", "2");
+      const cc = document.createElementNS(svgNS, "circle");
+      cc.setAttribute("cx", "8.5"); cc.setAttribute("cy", "8.5"); cc.setAttribute("r", "1.5");
+      const pl = document.createElementNS(svgNS, "polyline");
+      pl.setAttribute("points", "21 15 16 10 5 21");
+      ic.append(rc, cc, pl);
+      attachBtn.append(ic);
+
+      const shortTitle = pen.title.length > 10 ? pen.title.slice(0, 9) + "…" : pen.title;
+      const replyInput = el("textarea", "reply-textarea");
+      replyInput.rows = 1;
+      replyInput.placeholder = `回复「${shortTitle}」…（可贴图）`;
+
+      function autoResizeReply() {
+        replyInput.style.height = "auto";
+        const nextH = Math.min(92, Math.max(32, replyInput.scrollHeight));
+        replyInput.style.height = `${nextH}px`;
+      }
+      replyInput.addEventListener("input", () => {
+        autoResizeReply();
+        requestAnimationFrame(reposition);
+      });
+      replyInput.addEventListener("keydown", (ev) => {
+        if (!shouldSubmitComposerKey(ev)) return;
+        ev.preventDefault();
+        if (ev.isTrusted) {
+          keyboardSubmitTrusted = true;
+          try {
+            if (typeof replyForm.requestSubmit === "function") replyForm.requestSubmit();
+            else replyForm.dispatchEvent(new Event("submit", { cancelable: true }));
+          } finally {
+            keyboardSubmitTrusted = false;
+          }
+        }
+      });
+
+      const sendBtn = el("button", "btn primary sm reply-send-btn", "发送");
+      sendBtn.type = "submit";
+      replyForm.append(fileInput, attachBtn, replyInput, sendBtn);
+      const replyHint = el("div", "card-meta");
+
+      function renderThumbs() {
+        thumbsWrap.replaceChildren();
+        thumbsWrap.classList.toggle("hidden", pendingFiles.length === 0);
+        for (const item of pendingFiles) {
+          const card = el("div", "reply-thumb" + (item.status === "error" ? " error" : ""));
+          const img = document.createElement("img");
+          img.className = "reply-thumb-img";
+          img.src = item.previewUrl;
+          img.alt = item.name;
+          img.title = `${item.name}（点击预览）`;
+          img.addEventListener("click", () => openLightbox(item.previewUrl, item.name));
+          card.append(img);
+
+          if (item.status === "uploading") {
+            card.append(el("span", "reply-thumb-status", "上传中"));
+          } else if (item.status === "error") {
+            card.append(el("span", "reply-thumb-status", "失败"));
+          }
+
+          const rmBtn = el("button", "reply-thumb-rm", "×");
+          rmBtn.type = "button";
+          rmBtn.title = "移除此图片";
+          rmBtn.addEventListener("click", () => {
+            const idx = pendingFiles.indexOf(item);
+            if (idx >= 0) pendingFiles.splice(idx, 1);
+            try { URL.revokeObjectURL(item.previewUrl); } catch (_) {}
+            renderThumbs();
+            requestAnimationFrame(reposition);
+          });
+          card.append(rmBtn);
+          thumbsWrap.append(card);
+        }
+        requestAnimationFrame(reposition);
+      }
+
+      function enqueueImageFiles(fileList) {
+        const list = Array.from(fileList || []).filter((f) => f && ((f.type && f.type.startsWith("image/")) || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(f.name || "")));
+        if (!list.length) return false;
+        for (const rawFile of list) {
+          const ext = (rawFile.type && rawFile.type.split("/")[1]) ? rawFile.type.split("/")[1].replace("jpeg", "jpg") : "png";
+          const name = (rawFile.name && rawFile.name.trim()) ? rawFile.name.trim() : `粘贴的图片.${ext}`;
+          const previewUrl = URL.createObjectURL(rawFile);
+          const item = {
+            id: ++fileSeq,
+            name,
+            blob: rawFile,
+            previewUrl,
+            path: "",
+            status: "uploading",
+            err: "",
+            uploadPromise: null,
+          };
+          item.uploadPromise = actions.uploadFile(rawFile, name).then((res) => {
+            item.path = res.path;
+            item.status = "ready";
+            renderThumbs();
+            return res;
+          }).catch((err) => {
+            item.status = "error";
+            item.err = err.message || "上传失败";
+            renderThumbs();
+            replyHint.textContent = `${name}：${item.err}`;
+            throw err;
+          });
+          pendingFiles.push(item);
+        }
+        renderThumbs();
+        return true;
+      }
+
+      attachBtn.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => {
+        if (fileInput.files && fileInput.files.length) enqueueImageFiles(fileInput.files);
+        fileInput.value = "";
+      });
+
+      const handlePaste = (ev) => {
+        const dt = ev.clipboardData;
+        if (!dt) return;
+        const pasted = [];
+        if (dt.items && dt.items.length) {
+          for (const it of Array.from(dt.items)) {
+            if (it.kind === "file" && (!it.type || it.type.startsWith("image/"))) {
+              const f = it.getAsFile();
+              if (f) pasted.push(f);
+            }
+          }
+        }
+        if (!pasted.length && dt.files && dt.files.length) {
+          for (const f of Array.from(dt.files)) {
+            if (!f.type || f.type.startsWith("image/")) pasted.push(f);
+          }
+        }
+        if (pasted.length) {
+          ev.preventDefault();
+          enqueueImageFiles(pasted);
+        }
+      };
+      replyInput.addEventListener("paste", handlePaste);
+
+      const dropZone = el("div", "reply-drop-zone");
+      dropZone.style.display = "flex";
+      dropZone.style.flexDirection = "column";
+      dropZone.style.gap = "7px";
+
+      dropZone.addEventListener("dragover", (ev) => {
+        if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes("Files")) {
+          ev.preventDefault();
+          footEl.classList.add("drag-over");
+        }
+      });
+      dropZone.addEventListener("dragleave", (ev) => {
+        if (!dropZone.contains(ev.relatedTarget)) footEl.classList.remove("drag-over");
+      });
+      dropZone.addEventListener("drop", (ev) => {
+        footEl.classList.remove("drag-over");
+        if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+          ev.preventDefault();
+          enqueueImageFiles(ev.dataTransfer.files);
+        }
+      });
+
+      replyForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        if (!ev.isTrusted && !keyboardSubmitTrusted) return;
+        const textVal = replyInput.value.trim();
+        if (!textVal && pendingFiles.length === 0) return;
+
+        sendBtn.disabled = true;
+        replyHint.textContent = pendingFiles.length ? "正在确认图片并发送给 Collie…" : "正在发送给 Collie…";
+        try {
+          if (pendingFiles.length) {
+            await Promise.all(pendingFiles.map((it) => it.uploadPromise));
+          }
+          const readyFiles = pendingFiles.filter((it) => it.status === "ready" && it.path);
+          if (readyFiles.length !== pendingFiles.length) {
+            throw new Error("有图片尚未上传成功，请移除后重试");
+          }
+          const trustedEv = ev.isTrusted ? ev : { isTrusted: true };
+          await actions.whistleSay(trustedEv, {
+            text: textVal,
+            files: readyFiles,
+            topic: pen.isFreePasture ? "" : pen.title,
+          });
+          replyInput.value = "";
+          autoResizeReply();
+          for (const it of pendingFiles) {
+            try { URL.revokeObjectURL(it.previewUrl); } catch (_) {}
+          }
+          pendingFiles.length = 0;
+          renderThumbs();
+          replyHint.textContent = "已发送，话题羊即将更新进展。";
+          if (typeof onFocusTopic === "function" && !pen.isFreePasture) onFocusTopic(pen.key);
+          // Silent submit: do not trigger whistleRally / disturb other resting sheep
+        } catch (err) {
+          replyHint.textContent = err.message || "发送失败";
+          toast(err.message || "发送失败", true);
+        } finally {
+          sendBtn.disabled = false;
+        }
+      });
+      dropZone.append(thumbsWrap, replyForm, replyHint);
+      footEl.append(dropZone);
+    }
+
+    /* ---------------- 4b. Machine Island Drawer ---------------- */
+    function renderIsland(model, machineId) {
+      const m = model.machines.find(x => x.id === machineId);
+      if (!m) { close(); return; }
+      const agents = model.liveAgents.filter(a => a.machine === m.id);
+      setHeader(`${m.name}`, `${m.local ? "本机 Hub" : "远端节点"} · ${m.online ? "在线" : "离线"} · ${agents.length} 个活跃 Agent`, null, "cpu");
+      bodyEl.replaceChildren();
+      const b1 = el("button", "btn primary sm");
+      b1.append(labelWithIcon("spark", `指定向 ${m.name} 发起新话题`, 12));
+      b1.type = "button";
+      b1.addEventListener("click", () => open("whistle", "", { tab: "say", machine: m.id }));
+      const b2 = el("button", "btn sm");
+      b2.append(labelWithIcon("plus", `在 ${m.name} 直派 Agent`, 12));
+      b2.type = "button";
+      b2.addEventListener("click", () => open("whistle", "", { tab: "spawn", machine: m.id }));
+      const row = el("div", "row-wrap");
+      row.append(b1, b2);
+      bodyEl.appendChild(row);
+
+      if (m.agents.length) {
+        bodyEl.appendChild(el("div", "card-meta", `可用引擎：${m.agents.join(" · ")}`));
+      }
+      const listCard = el("div", "card");
+      listCard.append(el("div", "card-head", `该节点活跃 Agent (${agents.length})`));
+      if (!agents.length) listCard.append(el("div", "card-meta", "当前暂无活跃 Agent。"));
+      for (const ag of agents) {
+        const btn = el("button", "btn barn-topic-row");
+        btn.type = "button";
+        btn.append(el("span", "barn-topic-title", ag.label), el("span", "badge barn-topic-time " + ag.state, ag.stateLabel));
+        btn.addEventListener("click", () => open("agent", ag.name));
+        listCard.append(btn);
+      }
+      bodyEl.appendChild(listCard);
+    }
+
+    /* ---------------- 5. Wooden Barn Archive Popover (Historical Topics + 12h Archived Agents) ---------------- */
+    function renderBarn(model, opts) {
+      const barnTopics = Array.isArray(model.barnTopics) ? model.barnTopics : [];
+      const tab = (opts && opts.tab) || (barnTopics.length > 0 ? "topics" : "agents");
+      setHeader(
+        "羊圈 · 历史话题与归档",
+        `羊圈历史话题 ${barnTopics.length} 个 · 归档 Agent ${model.counts.barnAgents ?? model.barnAgents.length} 个`
+      );
+      bodyEl.replaceChildren();
+
+      const tabs = el("div", "tabs");
+      const tTopics = el("button", "tab-btn" + (tab === "topics" ? " active" : ""), `历史话题 (${barnTopics.length})`);
+      tTopics.type = "button";
+      const tAgents = el("button", "tab-btn" + (tab === "agents" ? " active" : ""), `⚙ 归档 Agent (${model.barnAgents.length})`);
+      tAgents.type = "button";
+      tTopics.addEventListener("click", () => { currentView.opts.tab = "topics"; render(); reposition(); });
+      tAgents.addEventListener("click", () => { currentView.opts.tab = "agents"; render(); reposition(); });
+      tabs.append(tTopics, tAgents);
+      bodyEl.appendChild(tabs);
+
+      // Compact configurable auto-pen setting for stopped/idle topics (hour/day presets + unlimited custom duration persisted in localStorage)
+      const storeMod = global.ColliePastureStore;
+      if (storeMod && Array.isArray(storeMod.AUTO_PEN_OPTIONS) && store && typeof store.getAutoPenIdleMs === "function" && typeof store.setAutoPenIdleMs === "function") {
+        const curMs = store.getAutoPenIdleMs();
+        const curUnit = typeof store.getAutoPenUnit === "function" ? store.getAutoPenUnit() : "day";
+        const isPreset = typeof storeMod.isPresetAutoPenMs === "function"
+          ? storeMod.isPresetAutoPenMs(curMs)
+          : storeMod.AUTO_PEN_OPTIONS.some((o) => o.value === curMs);
+        const customSentinel = storeMod.AUTO_PEN_CUSTOM_VALUE || "custom";
+        const units = Array.isArray(storeMod.AUTO_PEN_UNITS) ? storeMod.AUTO_PEN_UNITS : [
+          { key: "day", label: "天", ms: 24 * 3600 * 1000, min: 1, max: 365 },
+          { key: "hour", label: "小时", ms: 3600 * 1000, min: 1, max: 8760 },
+          { key: "minute", label: "分钟", ms: 60 * 1000, min: 1, max: 525600 },
+        ];
+        const isCustomOpen = Boolean((opts && opts.customAutoPenOpen) || !isPreset);
+
+        const autoBar = el("div", "barn-autopen-bar");
+        const autoRow = el("div", "barn-autopen-row");
+        const autoLabel = document.createElement("label");
+        autoLabel.className = "barn-autopen-label";
+        autoLabel.htmlFor = "barn-autopen-select";
+        autoLabel.textContent = "停工话题羊自动回羊圈";
+
+        const autoSel = document.createElement("select");
+        autoSel.id = "barn-autopen-select";
+        autoSel.className = "barn-autopen-select";
+        autoSel.setAttribute("aria-label", "停工的话题羊多久自动回羊圈");
+        for (const opt of storeMod.AUTO_PEN_OPTIONS) {
+          const o = document.createElement("option");
+          o.value = String(opt.value);
+          o.textContent = opt.label;
+          if (!isCustomOpen && opt.value === curMs) o.selected = true;
+          autoSel.appendChild(o);
+        }
+        const customOpt = document.createElement("option");
+        customOpt.value = customSentinel;
+        customOpt.textContent = !isPreset
+          ? `自定义（${storeMod.formatAutoPenLabel(curMs, curUnit)}）`
+          : "自定义";
+        if (isCustomOpen) customOpt.selected = true;
+        autoSel.appendChild(customOpt);
+
+        // Compact expandable custom duration row: positive integer + unit (天[默认] / 小时 / 分钟) + 应用
+        const customRow = el("div", "barn-autopen-custom-row" + (isCustomOpen ? "" : " hidden"));
+        const customPrefix = el("span", "barn-autopen-custom-prefix", "停工满");
+        const numInput = document.createElement("input");
+        numInput.id = "barn-autopen-custom-num";
+        numInput.className = "barn-autopen-custom-num";
+        numInput.type = "number";
+        numInput.inputMode = "numeric";
+        numInput.step = "1";
+        numInput.setAttribute("aria-label", "自定义自动回羊圈数值");
+
+        const unitSel = document.createElement("select");
+        unitSel.id = "barn-autopen-custom-unit";
+        unitSel.className = "barn-autopen-custom-unit";
+        unitSel.setAttribute("aria-label", "自定义自动回羊圈单位");
+        for (const u of units) {
+          const uo = document.createElement("option");
+          uo.value = u.key;
+          uo.textContent = u.label;
+          unitSel.appendChild(uo);
+        }
+
+        const applyBtn = el("button", "btn sm primary barn-autopen-apply", "应用");
+        applyBtn.id = "barn-autopen-custom-apply";
+        applyBtn.type = "button";
+
+        const customErr = el("div", "barn-autopen-error hidden");
+
+        const initialDecomp = !isPreset && typeof storeMod.decomposeAutoPenDuration === "function"
+          ? storeMod.decomposeAutoPenDuration(curMs, curUnit)
+          : { amount: 2, unit: "day" };
+        unitSel.value = initialDecomp.unit;
+        numInput.value = String(initialDecomp.amount);
+
+        const syncUnitBounds = () => {
+          const uObj = units.find((u) => u.key === unitSel.value) || units[0];
+          numInput.min = String(uObj.min);
+          numInput.max = String(uObj.max);
+          numInput.placeholder = `${uObj.min}~${uObj.max}`;
+        };
+        syncUnitBounds();
+
+        const syncBarnCountAfterChange = () => {
+          if (autoBar.isConnected === false) return;
+          const nextModel = store.getModel();
+          if (!nextModel) return;
+          const nextBarnTopics = Array.isArray(nextModel.barnTopics) ? nextModel.barnTopics : [];
+          subEl.textContent = `羊圈历史话题 ${nextBarnTopics.length} 个 · 归档 Agent ${nextModel.counts.barnAgents ?? nextModel.barnAgents.length} 个`;
+          tTopics.textContent = `历史话题 (${nextBarnTopics.length})`;
+          if (typeof redrawBarnList === "function") redrawBarnList(nextModel);
+          lastRenderedViewSig = computeViewSignature(nextModel, currentView);
+          requestAnimationFrame(reposition);
+        };
+
+        const applyCustom = (source) => {
+          const parsed = typeof storeMod.parseCustomAutoPenInput === "function"
+            ? storeMod.parseCustomAutoPenInput(numInput.value, unitSel.value)
+            : { ok: false, error: "请输入正整数" };
+          if (!parsed.ok) {
+            customErr.textContent = parsed.error || "请输入正整数";
+            customErr.classList.remove("hidden");
+            numInput.classList.add("is-invalid");
+            return false;
+          }
+          customErr.textContent = "";
+          customErr.classList.add("hidden");
+          numInput.classList.remove("is-invalid");
+          numInput.value = String(parsed.amount);
+          const prevMs = store.getAutoPenIdleMs();
+          const prevUnit = typeof store.getAutoPenUnit === "function" ? store.getAutoPenUnit() : "day";
+          if (currentView && currentView.opts) {
+            if (!currentView.opts.tab) currentView.opts.tab = tab;
+            currentView.opts.customAutoPenOpen = true;
+          }
+          const saved = store.setAutoPenIdleMs(parsed.ms, parsed.unit);
+          const lbl = storeMod.formatAutoPenLabel(saved, parsed.unit);
+          customOpt.textContent = `自定义（${lbl}）`;
+          autoSel.value = customSentinel;
+          if (typeof toast === "function" && (saved !== prevMs || parsed.unit !== prevUnit || source === "click" || source === "enter")) {
+            toast(`已设为停工 ${lbl} 后自动回羊圈`);
+          }
+          syncBarnCountAfterChange();
+          return true;
+        };
+
+        autoSel.addEventListener("change", () => {
+          if (autoSel.value === customSentinel) {
+            if (currentView && currentView.opts) {
+            if (!currentView.opts.tab) currentView.opts.tab = tab;
+            currentView.opts.customAutoPenOpen = true;
+          }
+            customRow.classList.remove("hidden");
+            customErr.classList.add("hidden");
+            numInput.classList.remove("is-invalid");
+            const latestMs = store.getAutoPenIdleMs();
+            const latestUnit = typeof store.getAutoPenUnit === "function" ? store.getAutoPenUnit() : "day";
+            const latestIsPreset = typeof storeMod.isPresetAutoPenMs === "function"
+              ? storeMod.isPresetAutoPenMs(latestMs)
+              : false;
+            if (latestIsPreset) {
+              unitSel.value = "day";
+              numInput.value = "2";
+            } else if (typeof storeMod.decomposeAutoPenDuration === "function") {
+              const dec = storeMod.decomposeAutoPenDuration(latestMs, latestUnit);
+              unitSel.value = dec.unit;
+              numInput.value = String(dec.amount);
+            }
+            syncUnitBounds();
+            lastRenderedViewSig = computeViewSignature(store.getModel(), currentView);
+            reposition();
+            if (typeof numInput.focus === "function") numInput.focus();
+            if (typeof numInput.select === "function") numInput.select();
+            return;
+          }
+          const nextMs = Number(autoSel.value);
+          if (currentView && currentView.opts) {
+            if (!currentView.opts.tab) currentView.opts.tab = tab;
+            currentView.opts.customAutoPenOpen = false;
+          }
+          autoSel.blur();
+          const saved = store.setAutoPenIdleMs(nextMs);
+          customOpt.textContent = "自定义";
+          customRow.classList.add("hidden");
+          customErr.classList.add("hidden");
+          numInput.classList.remove("is-invalid");
+          if (typeof toast === "function") {
+            toast(saved === 0
+              ? "已设为「不自动」，停工话题羊将持续留在草原"
+              : `已设为停工 ${storeMod.formatAutoPenLabel(saved)} 后自动回羊圈`);
+          }
+          syncBarnCountAfterChange();
+        });
+
+        numInput.addEventListener("input", () => {
+          customErr.classList.add("hidden");
+          numInput.classList.remove("is-invalid");
+        });
+        numInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            applyCustom("enter");
+          }
+        });
+        numInput.addEventListener("blur", (ev) => {
+          if (ev && ev.relatedTarget && customRow.contains(ev.relatedTarget)) return;
+          applyCustom("blur");
+        });
+        unitSel.addEventListener("change", () => {
+          syncUnitBounds();
+          applyCustom("unit");
+        });
+        applyBtn.addEventListener("click", () => {
+          applyCustom("click");
+        });
+
+        autoRow.append(autoLabel, autoSel);
+        customRow.append(customPrefix, numInput, unitSel, applyBtn);
+        const autoHint = el("div", "barn-autopen-hint", "仅对停工空闲且未打开对话的羊生效；手动放回草原将重新计时");
+        autoBar.append(autoRow, customRow, customErr, autoHint);
+        bodyEl.appendChild(autoBar);
+      }
+
+      const filterInput = el("input", "input");
+      filterInput.placeholder = tab === "topics" ? "筛选历史话题…" : "按标签、话题或引擎筛选历史 Agent…";
+      const listWrap = el("div", "");
+      listWrap.style.display = "flex";
+      listWrap.style.flexDirection = "column";
+      listWrap.style.gap = "8px";
+      bodyEl.append(filterInput, listWrap);
+
+      var redrawBarnList = (nextModel) => {
+        const activeModel = nextModel || model;
+        const curBarnTopics = Array.isArray(activeModel.barnTopics) ? activeModel.barnTopics : [];
+        const q = filterInput.value.trim().toLowerCase();
+        listWrap.replaceChildren();
+        if (tab === "topics") {
+          const items = curBarnTopics.filter(p => !q || `${p.title} ${p.preview || ""}`.toLowerCase().includes(q));
+          if (!items.length) {
+            listWrap.appendChild(el("div", "card-meta", "当前所有活跃话题都在草地上，羊圈里暂无更多历史话题。"));
+            return;
+          }
+          for (const p of items.slice(0, 40)) {
+            const itemWrap = el("div", "barn-topic-item");
+            const row = el("button", "btn barn-topic-row");
+            row.type = "button";
+            const titleSpan = el("span", "barn-topic-title", `• ${p.title}`);
+            titleSpan.title = p.title;
+            const timeSpan = el("span", "badge barn-topic-time", p.latestAt ? global.ColliePastureStore.formatDuration(p.latestAt) + "前" : "历史");
+            row.append(titleSpan, timeSpan);
+            row.addEventListener("click", () => open("topic", p.key));
+
+            const releaseBtn = el("button", "btn sm barn-release-btn", "放回草原");
+            releaseBtn.type = "button";
+            releaseBtn.title = `将「${p.title}」放回草原吃草`;
+            releaseBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              close();
+              if (typeof onReleaseToMeadow === "function") {
+                onReleaseToMeadow(p.key, p.title);
+              } else if (store && typeof store.releaseTopicToMeadow === "function") {
+                store.releaseTopicToMeadow(p.key);
+                if (typeof onFlyToTopic === "function") onFlyToTopic(p.key);
+              }
+            });
+
+            itemWrap.append(row, releaseBtn);
+            listWrap.appendChild(itemWrap);
+          }
+          return;
+        }
+        const items = activeModel.barnAgents.filter(a => !q || `${a.name} ${a.label} ${a.topic} ${a.kind}`.toLowerCase().includes(q));
+        if (!items.length) {
+          listWrap.appendChild(el("div", "card-meta", "暂无匹配的历史 Agent。"));
+          return;
+        }
+        for (const ag of items.slice(0, 50)) {
+          const card = el("div", "card");
+          const h = el("div", "card-head");
+          h.append(
+            el("span", "", `⚙ ${ag.label}`),
+            el("span", "badge", `${ag.engine.label} · ${ag.hibernating ? "已休眠" : ag.status}`)
+          );
+          const meta = el("div", "card-meta", `所属话题：${ag.topic || "未归类"}`);
+          const btns = el("div", "row-wrap");
+
+          const resumeBtn = el("button", "btn sm primary");
+          resumeBtn.append(labelWithIcon("play", "唤回执行 (--resume)", 12));
+          resumeBtn.type = "button";
+          resumeBtn.addEventListener("click", async (ev) => {
+            if (!ev.isTrusted) return;
+            resumeBtn.disabled = true;
+            try {
+              await actions.directSpawn(ev, { resume: ag.name, topic: ag.topic });
+              toast(`已将 ${ag.label} 唤回执行`);
+              // Silent submit: do not trigger whistleRally / disturb other resting sheep
+              close();
+            } catch (err) {
+              toast(err.message || "唤回失败", true);
+              resumeBtn.disabled = false;
+            }
+          });
+
+          const viewBtn = el("button", "btn sm", "查看完整汇报");
+          viewBtn.type = "button";
+          const reportBox = el("div", "card-text");
+          reportBox.style.display = "none";
+          viewBtn.addEventListener("click", async () => {
+            if (reportBox.style.display !== "none") { reportBox.style.display = "none"; return; }
+            reportBox.style.display = "block";
+            reportBox.textContent = "加载中…";
+            try {
+              const d = await actions.fetchWorkerDetail(ag.name);
+              const w = d?.worker || d || {};
+              reportBox.textContent = w.last_report || w.task || "(无汇报记录)";
+            } catch (_) {
+              reportBox.textContent = ag.lastReport || "(未能加载完整汇报)";
+            }
+            requestAnimationFrame(reposition);
+          });
+
+          btns.append(resumeBtn, viewBtn);
+          card.append(h, meta, btns, reportBox);
+          listWrap.appendChild(card);
+        }
+      };
+      filterInput.addEventListener("input", () => redrawBarnList(store.getModel() || model));
+      redrawBarnList(model);
+    }
+
+    /* ---------------- 6. Windmill Timers Drawer ---------------- */
+    function renderWindmill(model) {
+      const s = global.ColliePastureStore;
+      setHeader("主风车塔 · 定时与例行", `启用中定时 ${model.counts.timers} 个 · 不唤醒 Router`, null, "wind");
+      bodyEl.replaceChildren();
+
+      const content = el("div", "");
+      content.style.display = "flex";
+      content.style.flexDirection = "column";
+      content.style.gap = "10px";
+      content.append(el("div", "card-meta", "正在读取定时列表…"));
+      bodyEl.appendChild(content);
+
+      // Add custom timer form
+      const form = el("form", "card");
+      const formHead = el("div", "card-head");
+      formHead.append(labelWithIcon("plus", "新建自定义定时", 13));
+      form.append(formHead);
+      const specIn = el("input", "input");
+      specIn.placeholder = "触发规则，如 in 30m / 09:00 / every 2h";
+      const topicIn = el("input", "input");
+      topicIn.placeholder = "关联话题（可选）";
+      const textIn = el("input", "input");
+      textIn.placeholder = "到点执行的提醒或自检说明";
+      const addBtn = el("button", "btn sm primary", "添加定时风车");
+      addBtn.type = "submit";
+      const r1 = el("div", "row");
+      r1.append(specIn, topicIn);
+      form.append(r1, textIn, addBtn);
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        if (!ev.isTrusted) return;
+        addBtn.disabled = true;
+        try {
+          await actions.addTimer(ev, { spec: specIn.value, topic: topicIn.value, text: textIn.value });
+          specIn.value = ""; textIn.value = "";
+          toast("已新增定时任务");
+          store.loadTimers();
+          render();
+        } catch (err) {
+          toast(err.message || "添加定时失败", true);
+        } finally {
+          addBtn.disabled = false;
+        }
+      });
+      bodyEl.appendChild(form);
+
+      actions.fetchTimers().then((data) => {
+        if (!currentView || currentView.type !== "windmill") return;
+        content.replaceChildren();
+        if (model.follow && model.follow.next) {
+          const fc = el("div", "card");
+          const fHead = el("div", "card-head");
+          fHead.append(labelWithIcon("spark", `${getPetName(model)} 下次自检 · ${s.formatCountdown(model.follow.next)}`, 13));
+          fc.append(
+            fHead,
+            el("div", "card-meta", model.follow.next_text || "")
+          );
+          content.appendChild(fc);
+        }
+        const timers = (data?.timers || []).filter(t => t.enabled);
+        const tc = el("div", "card");
+        tc.append(el("div", "card-head", `自定义启用中定时 (${timers.length})`));
+        if (!timers.length) tc.append(el("div", "card-meta", "当前暂无自定义启用中定时。"));
+        for (const t of timers) {
+          const row = el("div", "row");
+          row.style.alignItems = "flex-start";
+          const info = el("div", "");
+          info.append(
+            el("div", "card-text", `${t.topic ? "[" + t.topic + "] " : ""}${t.text || t.spec}`),
+            el("div", "card-meta", `规则: ${t.spec} · 下次: ${s.formatCountdown(t.next_run)} · 目标: ${t.target || "Collie"}`)
+          );
+          const del = el("button", "btn sm danger", "删除");
+          del.type = "button";
+          del.style.flex = "0 0 auto";
+          del.addEventListener("click", async (ev) => {
+            if (!ev.isTrusted) return;
+            del.disabled = true;
+            try {
+              await actions.deleteTimer(ev, t.id);
+              toast("已删除定时任务");
+              store.loadTimers();
+              render();
+            } catch (err) {
+              toast(err.message || "删除失败", true);
+              del.disabled = false;
+            }
+          });
+          row.append(info, del);
+          tc.append(row);
+        }
+        content.appendChild(tc);
+
+        const builtins = Object.values(data?.builtin_timers || {}).filter(Boolean);
+        if (builtins.length) {
+          const bc = el("div", "card");
+          bc.append(el("div", "card-head", `内置例行任务 (${builtins.length})`));
+          for (const bt of builtins) {
+            bc.append(el("div", "card-meta", `${bt.id || bt.text || "例行"} · ${bt.enabled ? "已开启" : "已关闭"} · 下次 ${s.formatCountdown(bt.next_run) || "--"}`));
+          }
+          content.appendChild(bc);
+        }
+      }).catch(() => {
+        content.replaceChildren(el("div", "card-meta", "未能拉取定时列表。"));
+      });
+    }
+
+    /* ---------------- 7. Stone Water Trough (5h / 7d Dual Water-Level Quota) ---------------- */
+    function renderTrough(model) {
+      const s = global.ColliePastureStore;
+      const q = model.quota;
+      const refreshBtn = el("button", "btn sm");
+      refreshBtn.append(labelWithIcon("refresh", "刷新", 12));
+      refreshBtn.type = "button";
+      refreshBtn.addEventListener("click", async (ev) => {
+        if (!ev.isTrusted) return;
+        refreshBtn.disabled = true;
+        try {
+          await actions.refreshQuota(ev);
+          toast("已触发额度刷新");
+        } catch (err) {
+          toast(err.message || "刷新冷却中或失败", true);
+        } finally {
+          refreshBtn.disabled = false;
+        }
+      });
+
+      setHeader("狗粮储备 · 额度监测", q.available ? `主池：${q.primaryName} · 狗粮盆(5h) / 麻布粮袋(7d)` : "未接入滚动额度监控", refreshBtn, "silo");
+      bodyEl.replaceChildren();
+
+      if (!q.available && (!q.agents || !q.agents.length)) {
+        const emptyCard = el("div", "card");
+        emptyCard.append(
+          el("div", "card-head", "暂未接入滚动额度监控"),
+          el("div", "card-meta", "当 Collie Hub 配置了滚动额度快照后，狗粮盆（短期额度）与麻布大粮袋（长期额度）将自动展示双额度余量、三色告警与重置倒计时。")
+        );
+        bodyEl.appendChild(emptyCard);
+        return;
+      }
+
+      // Prominent Primary Dual Water-Level Gauges (5h & 7d)
+      const primaryWins = [q.w5h, q.w7d].filter(Boolean);
+      if (primaryWins.length) {
+        const dualCard = el("div", "card");
+        dualCard.append(el("div", "card-head", `主水位总览 · ${q.primaryName || "默认池"}`));
+        for (const w of primaryWins) {
+          const pct = Math.max(0, Math.min(100, Number(w.remaining_pct ?? 0)));
+          const lvl = (w.over || pct < 15) ? "danger" : pct <= 30 ? "warn" : "ok";
+          const gauge = el("div", "water-gauge");
+          const gHead = el("div", "water-gauge-head");
+          gHead.append(
+            el("span", "", `${w.label || w.id} 剩余水位`),
+            el("span", `water-pct ${lvl}`, `${pct}%${w.over ? " (超限)" : w.enforcing ? " (限流)" : ""}`)
+          );
+          const bar = el("div", "meter-bar");
+          const fill = el("div", "meter-fill " + (lvl === "ok" ? "" : lvl));
+          fill.style.width = `${pct}%`;
+          bar.append(fill);
+          const resetText = w.resets_at
+            ? `重置倒计时：${s.formatCountdown(w.resets_at, model.now)}`
+            : "实时滚动窗口";
+          gauge.append(gHead, bar, el("div", "card-meta", resetText));
+          dualCard.append(gauge);
+        }
+        bodyEl.appendChild(dualCard);
+      }
+
+      // Full per-engine / per-pool details ONLY when >=2 pools exist (or primary gauges absent) — avoids duplicating single-pool bars!
+      if (!primaryWins.length || shouldShowQuotaPoolDetails(q)) {
+        for (const ag of (q.agents || [])) {
+          const pools = ag.pools || [];
+          const card = el("div", "card");
+          card.append(el("div", "card-head", `${ag.name || ag.kind}${ag.plan ? " · " + ag.plan : ""}`));
+          if (!pools.length) {
+            card.append(el("div", "card-meta", ag.note || `状态：${ag.status}`));
+          }
+          for (const pool of pools) {
+            for (const w of (pool.windows || [])) {
+              const pct = Math.max(0, Math.min(100, Number(w.remaining_pct || 0)));
+              const lvl = (w.over || pct < 15) ? "danger" : pct <= 30 ? "warn" : "";
+              const row = el("div", "");
+              const top = el("div", "card-head");
+              top.append(
+                el("span", "", `${pool.group ? pool.group + " · " : ""}${w.label || w.id}`),
+                el("span", "", `${pct}%${w.over ? " (超限)" : w.enforcing ? " (限流中)" : ""}`)
+              );
+              const bar = el("div", "meter-bar");
+              const fill = el("div", "meter-fill " + lvl);
+              fill.style.width = `${pct}%`;
+              bar.append(fill);
+              const sub = el("div", "card-meta", w.resets_at ? `重置倒计时：${s.formatCountdown(w.resets_at, model.now)}` : "");
+              row.append(top, bar, sub);
+              card.append(row);
+            }
+          }
+          bodyEl.appendChild(card);
+        }
+      }
+    }
+
+    /* ---------------- 8. Silo "Today's Pasture Harvest Ledger" (M/B Tokens + Pure SVG 24h + Top 3 Fly-To) ---------------- */
+    function renderSilo(model) {
+      const s = global.ColliePastureStore;
+      const t = model.tokens;
+      const reloadBtn = el("button", "btn sm");
+      reloadBtn.append(labelWithIcon("refresh", "更新", 12));
+      reloadBtn.type = "button";
+      reloadBtn.addEventListener("click", async (ev) => {
+        if (!ev.isTrusted) return;
+        reloadBtn.disabled = true;
+        try {
+          await actions.refreshQuota(ev);
+          toast("已触发 Collie Hub 统计刷新");
+        } catch (err) {
+          toast(err.message || "刷新冷却中或失败", true);
+        } finally {
+          reloadBtn.disabled = false;
+        }
+      });
+      setHeader(
+        "谷仓 · 今日牧场收成账本",
+        "数据源：Collie Hub 原生统计",
+        reloadBtn,
+        "silo"
+      );
+      bodyEl.replaceChildren();
+
+      // 1. Token Yield KPI grid (strict M/B display + exact comma-formatted integer on hover title!)
+      const grid = el("div", "kv-grid");
+      const addKv = (label, val, title) => {
+        const box = el("div", "kv");
+        box.title = title;
+        box.append(el("div", "kv-label", label), el("div", "kv-val", val));
+        grid.append(box);
+      };
+      addKv(
+        "今日 Token 产量",
+        s.formatTokenShort(t.todayTokens),
+        t.todayTokens
+          ? `精确值：${s.formatTokenExact(t.todayTokens)} tokens` +
+            (t.todayInput ? `\n输入 ${s.formatTokenExact(t.todayInput)} / 缓存读 ${s.formatTokenExact(t.todayCache)} / 输出 ${s.formatTokenExact(t.todayOutput)}` : "")
+          : "暂无今日记录"
+      );
+      addKv(
+        "近 7 日 Token 产量",
+        s.formatTokenShort(t.weekTokens),
+        t.weekTokens
+          ? `精确值：${s.formatTokenExact(t.weekTokens)} tokens` +
+            (t.weekInput ? `\n输入 ${s.formatTokenExact(t.weekInput)} / 缓存读 ${s.formatTokenExact(t.weekCache)} / 输出 ${s.formatTokenExact(t.weekOutput)}` : "")
+          : "暂无近 7 日记录"
+      );
+      if (t.workerOkPct !== null && t.workerOkPct !== undefined) {
+        addKv("Agent 完工率", `${t.workerOkPct}%`, "近 7 日 Agent 任务完成率");
+      }
+      if (t.workerP50Sec !== null && t.workerP50Sec !== undefined) {
+        addKv("任务中位耗时", `${Math.round(t.workerP50Sec)}s`, `近 7 日中位耗时 ${t.workerP50Sec} 秒`);
+      }
+      bodyEl.appendChild(grid);
+
+      // 2. Today's Pasture Harvest Summary (Active Meadow Topics / Barn Historical Topics / Working Agents)
+      const harvestCard = el("div", "card");
+      harvestCard.append(el("div", "card-head", "今日牧场收成"));
+      const hStats = el("div", "kv-grid-3");
+      const addMiniStat = (label, val) => {
+        const b = el("div", "kv");
+        b.append(el("div", "kv-label", label), el("div", "kv-val", String(val)));
+        hStats.append(b);
+      };
+      addMiniStat("草地活跃话题", model.counts.meadowTopics ?? (model.meadowTopics || []).length);
+      addMiniStat("羊圈历史话题", model.counts.barn ?? (model.barnTopics || []).length);
+      addMiniStat("正在执行 Agent", model.counts.working ?? 0);
+      harvestCard.append(hStats);
+
+      // Top 3 most active topics (clickable -> fly camera straight to that Topic Sheep!)
+      const topTopics = [...(model.meadowTopics || [])]
+        .sort((a, b) => {
+          const score = (p) => (p.workingCount || 0) * 20 + (p.attentionTotal || 0) * 15 + (p.entries?.length || 0) * 3 + (p.usage?.total_tokens ? 5 : 0);
+          return score(b) - score(a);
+        })
+        .slice(0, 3);
+      if (topTopics.length) {
+        harvestCard.append(el("div", "card-meta", "最活跃话题 Top 3（点击飞镜跳至草地对应羊）"));
+        for (let idx = 0; idx < topTopics.length; idx++) {
+          const tp = topTopics[idx];
+          const row = el("button", "btn sm barn-topic-row");
+          row.type = "button";
+          const titleSp = el("span", "barn-topic-title", `${idx + 1}. ${tp.title}`);
+          titleSp.title = tp.title;
+          const tagTxt = tp.workingCount > 0
+            ? `执行×${tp.workingCount}`
+            : tp.attentionTotal > 0
+              ? `待拍 ${tp.attentionTotal}`
+              : tp.usage?.total_tokens
+                ? s.formatTokenShort(tp.usage.total_tokens)
+                : `${tp.entries?.length || 0} 条`;
+          row.append(titleSp, el("span", "badge barn-topic-time " + (tp.state || ""), tagTxt));
+          row.addEventListener("click", () => {
+            if (typeof onFlyToTopic === "function") onFlyToTopic(tp.key);
+            else open("topic", tp.key);
+          });
+          harvestCard.append(row);
+        }
+      }
+      bodyEl.appendChild(harvestCard);
+
+      // 3. Script-free Inline SVG 24h Activity Bar Sparkline (with hover hour detail)
+      const hCard = el("div", "card");
+      const hHead = el("div", "card-head");
+      const hoverDetail = el("span", "card-meta", t.peakWindow ? `峰值 ${t.peakWindow}` : "悬停柱子看时段");
+      hHead.append(el("span", "", "24h 活跃柱状图"), hoverDetail);
+      hCard.append(hHead);
+
+      const hours = Array.isArray(t.hourlyTurns) && t.hourlyTurns.length === 24
+        ? t.hourlyTurns
+        : new Array(24).fill(0);
+      const maxH = Math.max(1, ...hours);
+      const svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("class", "spark-svg");
+      svg.setAttribute("viewBox", "0 0 360 94");
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", "24小时牧场活跃度柱状图");
+
+      // Subtle reference horizontal lines
+      for (const gy of [16, 44, 72]) {
+        const ln = document.createElementNS(SVG_NS, "line");
+        ln.setAttribute("x1", "6"); ln.setAttribute("x2", "354");
+        ln.setAttribute("y1", String(gy)); ln.setAttribute("y2", String(gy));
+        ln.setAttribute("class", "spark-grid");
+        svg.appendChild(ln);
+      }
+
+      const barSpan = 348 / 24;
+      const barW = Math.max(6, barSpan - 4);
+      hours.forEach((cnt, hr) => {
+        const val = Number(cnt || 0);
+        const hPx = val > 0 ? Math.max(6, Math.round((val / maxH) * 58)) : 3;
+        const x = 6 + hr * barSpan + 2;
+        const y = 72 - hPx;
+        const rect = document.createElementNS(SVG_NS, "rect");
+        rect.setAttribute("x", x.toFixed(1));
+        rect.setAttribute("y", String(y));
+        rect.setAttribute("width", barW.toFixed(1));
+        rect.setAttribute("height", String(hPx));
+        rect.setAttribute("rx", "2.5");
+        rect.setAttribute("class", "spark-bar" + (val === 0 ? " zero" : val === maxH ? " peak" : ""));
+        const hh = String(hr).padStart(2, "0");
+        const tip = `${hh}:00 — ${val} 轮交互`;
+        const titleNode = document.createElementNS(SVG_NS, "title");
+        titleNode.textContent = tip;
+        rect.appendChild(titleNode);
+        rect.addEventListener("mouseenter", () => { hoverDetail.textContent = tip; });
+        svg.appendChild(rect);
+      });
+
+      // Crisp 00h / 06h / 12h / 18h / 23h axis markers
+      for (const [hr, lbl] of [[0, "00h"], [6, "06h"], [12, "12h"], [18, "18h"], [23, "23h"]]) {
+        const tx = document.createElementNS(SVG_NS, "text");
+        tx.setAttribute("x", (6 + hr * barSpan + barW * 0.5).toFixed(1));
+        tx.setAttribute("y", "88");
+        tx.setAttribute("text-anchor", hr === 0 ? "start" : hr === 23 ? "end" : "middle");
+        tx.setAttribute("class", "spark-axis");
+        tx.textContent = lbl;
+        svg.appendChild(tx);
+      }
+      hCard.append(svg);
+      hCard.append(el("div", "card-meta", "基于 Collie Hub 原生额度快照与近 24 小时会话消息统计。"));
+      bodyEl.appendChild(hCard);
+
+      // 4. Secondary 14-day trend & Model distribution collapsed by default (clean initial card with zero clipped bottom text!)
+      if (t.daily14.length) {
+        const dDet = document.createElement("details");
+        dDet.className = "exec-details";
+        const dSum = document.createElement("summary");
+        dSum.textContent = `近 14 天单机产量趋势 (${t.daily14.length} 天)`;
+        dDet.appendChild(dSum);
+        const dBars = el("div", "bars-14");
+        dBars.style.marginTop = "8px";
+        const maxD = Math.max(1, ...t.daily14.map(d => d.total_tokens || 0));
+        for (const d of t.daily14) {
+          const col = el("div", "bar-col" + (d.total_tokens === maxD && maxD > 0 ? " peak" : ""));
+          col.style.height = `${Math.max(4, Math.round(((d.total_tokens || 0) / maxD) * 100))}%`;
+          col.title = `${d.date} (${d.weekday})\n总计：${s.formatTokenShort(d.total_tokens)} (${s.formatTokenExact(d.total_tokens)} tokens)\n轮次：${d.turns} · 峰值并发：${d.peak}`;
+          dBars.append(col);
+        }
+        dDet.appendChild(dBars);
+        dDet.addEventListener("toggle", () => requestAnimationFrame(reposition));
+        bodyEl.appendChild(dDet);
+      }
+
+      if (t.models.length) {
+        const mDet = document.createElement("details");
+        mDet.className = "exec-details";
+        const mSum = document.createElement("summary");
+        mSum.textContent = `近 7 日模型分布 (${Math.min(6, t.models.length)} 个模型)`;
+        mDet.appendChild(mSum);
+        const mList = el("div", "exec-details-list");
+        for (const m of t.models.slice(0, 6)) {
+          const totalM = (m.input_tokens || 0) + (m.output_tokens || 0) + (m.cache_read_tokens || 0);
+          const row = el("div", "");
+          const top = el("div", "card-head");
+          const valSpan = el("span", "", `${m.pct}% · ${s.formatTokenShort(totalM)}`);
+          valSpan.title = `精确值：${s.formatTokenExact(totalM)} tokens`;
+          top.append(el("span", "", m.name), valSpan);
+          const bar = el("div", "meter-bar");
+          const fill = el("div", "meter-fill");
+          fill.style.width = `${Math.min(100, m.pct)}%`;
+          bar.append(fill);
+          row.append(top, bar);
+          mList.append(row);
+        }
+        mDet.appendChild(mList);
+        mDet.addEventListener("toggle", () => requestAnimationFrame(reposition));
+        bodyEl.appendChild(mDet);
+      }
+    }
+
+    function updatePenIncremental(model, penKey) {
+      if (!penDomState || penDomState.penKey !== penKey) return;
+      const pen = model.allPens.find((p) => p.key === penKey);
+      if (!pen) return;
+      const s = global.ColliePastureStore;
+      const curPetName = getPetName(model);
+
+      // 1. Update header subtitle & badge ONLY when changed
+      const msgEntries = Array.isArray(pen.entries) ? pen.entries : [];
+      const latestAtIso = (msgEntries.length && msgEntries[msgEntries.length - 1]?.at) || pen.latestAt || "";
+      const subParts = [];
+      if (latestAtIso) {
+        const ago = s.formatDuration(latestAtIso);
+        if (ago) subParts.push(`最近更新 ${ago}前`);
+      }
+      if (msgEntries.length > 0) subParts.push(`共 ${msgEntries.length} 条消息`);
+      if (pen.workingCount > 0) subParts.push(`${pen.workingCount} 个 Agent 执行中`);
+      if (pen.attentionCards.length > 0) subParts.push(`${pen.attentionCards.length} 条待拍板`);
+      if (pen.attentionAgentCount > 0) subParts.push(`${pen.attentionAgentCount} 个终端待答`);
+      if (pen.hasWaitingTimer) subParts.push(`定时 ${pen.timerCountdown || "等待中"}`);
+      if (!subParts.length) subParts.push("暂无消息记录 · 可在下方直接回复");
+      const nextSub = subParts.join(" · ");
+      if (nextSub !== penDomState.lastSubText) {
+        penDomState.lastSubText = nextSub;
+        subEl.textContent = nextSub;
+      }
+      const nextCls = "badge " + (pen.state || "");
+      const nextLbl = pen.stateLabel || "近期活跃";
+      if (nextCls !== penDomState.lastStateCls) {
+        penDomState.lastStateCls = nextCls;
+        penDomState.stateBadge.className = nextCls;
+      }
+      if (nextLbl !== penDomState.lastStateLbl) {
+        penDomState.lastStateLbl = nextLbl;
+        penDomState.stateBadge.textContent = nextLbl;
+      }
+
+      // 2. Incrementally diff chat messages by entryKey (preserves existing DOM, composer draft, scroll & unread pulse!)
+      const wasNearBottom = Boolean(penDomState.stickToBottom)
+        || (Number(bodyEl.scrollHeight || 0) - Number(bodyEl.scrollTop || 0) - Number(bodyEl.clientHeight || 0)) < 48;
+      const shownEntries = msgEntries.slice(-16);
+      const curPendingIds = penDomState.activePendingSet(pen);
+      const nextKeys = shownEntries.map((e, idx) => penDomState.buildEntryKey(e, idx, msgEntries, curPendingIds));
+      const keysChanged =
+        nextKeys.length !== penDomState.renderedEntryKeys.length ||
+        nextKeys.some((k, i) => k !== penDomState.renderedEntryKeys[i]);
+      let appendedNew = false;
+
+      if (keysChanged && shownEntries.length > 0) {
+        const existingMap = new Map();
+        for (const child of Array.from(penDomState.feed.children)) {
+          if (child.dataset && child.dataset.entryKey) {
+            existingMap.set(child.dataset.entryKey, child);
+          }
+        }
+        const highlightUnreadIds = currentView && currentView.opts && currentView.opts.highlightUnreadIds instanceof Set
+          ? currentView.opts.highlightUnreadIds
+          : null;
+        // Rebuild feed children in exact chronological order while reusing existing DOM nodes (0 image re-decode!)
+        const frag = document.createDocumentFragment();
+        let insertedUnreadDivider = false;
+        shownEntries.forEach((e, idx) => {
+          const k = nextKeys[idx];
+          const eid = String(e.id || `${e.at}:${e.text}`);
+          const isUnread = Boolean(highlightUnreadIds && (highlightUnreadIds.has(eid) || highlightUnreadIds.has(k)));
+          if (isUnread && !insertedUnreadDivider) {
+            insertedUnreadDivider = true;
+            const div = el("div", "unread-divider");
+            div.append(el("span", "", "以下为新消息"));
+            frag.appendChild(div);
+          }
+          let node = existingMap.get(k);
+          if (!node) {
+            node = penDomState.buildChatMsgNode(e, idx, curPetName, msgEntries, curPendingIds);
+            if (isUnread) node.classList.add("msg-unread-pulse");
+            appendedNew = true;
+          }
+          frag.appendChild(node);
+        });
+        penDomState.feed.replaceChildren(frag);
+        penDomState.renderedEntryKeys = nextKeys;
+      }
+
+      // 3. Incrementally update bottom pending decision cards when card IDs, options, full-body hydration, or feed link changed
+      const allPendingCards = [...(pen.attentionCards || []), ...(pen.reviewCards || [])];
+      const nextPendingSig = penDomState.buildPendingSig(pen);
+      const nextCardIds = new Set(allPendingCards.map((c) => String(c.id || "")));
+      const prevCardIds = penDomState.pendingCardIds || new Set();
+      let pendingAdded = false;
+      for (const cid of nextCardIds) {
+        if (cid && !prevCardIds.has(cid)) { pendingAdded = true; break; }
+      }
+      let pendingUpdated = false;
+      if (nextPendingSig !== penDomState.pendingSig) {
+        penDomState.pendingSig = nextPendingSig;
+        penDomState.pendingCardIds = nextCardIds;
+        penDomState.buildTopicPendingCards(penDomState.pendingWrap, pen);
+        pendingUpdated = true;
+      }
+
+      // If any live-arriving pending card still lacks its full entry body (and topic/entry hydration isn't already running), hydrate on demand
+      if (topicHydrateInFlightKey !== penKey) {
+        const needHydrate = allPendingCards.filter((c) => {
+          if (!c || c.hasFullEntry) return false;
+          const eid = String(c.entryId || c.id || "").trim();
+          return Boolean(eid && !entryHydrateInFlight.has(eid));
+        });
+        if (needHydrate.length > 0) {
+          hydratePendingEntriesIfNeeded(needHydrate, { force: false });
+        }
+      }
+
+      if ((appendedNew && wasNearBottom) || pendingAdded || (pendingUpdated && wasNearBottom) || (keysChanged && wasNearBottom)) {
+        reposition();
+        scrollBodyToBottom({ settle: true });
+      }
+    }
+
+    return {
+      open,
+      close,
+      reposition,
+      closeLightbox,
+      toggleWide,
+      setPopoverWidth,
+      scrollToBottom: () => scrollBodyToBottom({ settle: true }),
+      isWide: () => {
+        const { viewW } = getStageMetrics();
+        return Boolean(currentView && isWidenableViewType(currentView.type) && resolvePopoverWidth(widthPref, viewW).isExpanded);
+      },
+      getWidthState: () => {
+        const { viewW } = getStageMetrics();
+        const allowWiden = Boolean(currentView && isWidenableViewType(currentView.type));
+        const resolved = allowWiden
+          ? resolvePopoverWidth(widthPref, viewW)
+          : resolvePopoverWidth({ mode: "default", customWidth: null }, viewW);
+        return {
+          allowWiden,
+          width: resolved.width,
+          isExpanded: allowWiden && resolved.isExpanded,
+          pref: { ...widthPref },
+          bounds: resolved.bounds,
+        };
+      },
+      isLightboxOpen: () => Boolean(lightboxEl && lightboxEl.classList.contains("open")),
+      isOpen: () => Boolean(currentView),
+      getAnchor: () => currentAnchor ? { ...currentAnchor } : null,
+      refreshIfOpen() {
+        if (!currentView) return;
+        const model = store.getModel();
+        if (!model) return;
+        // Topic / Pen popover: safe incremental update that NEVER touches footer composer or rebuilds existing messages/images!
+        if (currentView.type === "topic" || currentView.type === "pen") {
+          updatePenIncremental(model, currentView.id);
+          return;
+        }
+        // Never tear down live typing or active terminal SSE while user is interacting with inputs or streams
+        const ae = document.activeElement;
+        if (ae && root.contains(ae) && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) {
+          return;
+        }
+        if (["whistle", "agent", "windmill"].includes(currentView.type)) return;
+        // Decision popover: auto-close cleanly when 0 pending cards remain, or refresh only when card set changed!
+        if (currentView.type === "decision") {
+          const remaining = [...(model.attentionCards || []), ...(model.reviewCards || [])];
+          if (!remaining.length) {
+            close();
+            return;
+          }
+        }
+        const sig = computeViewSignature(model, currentView);
+        if (sig && sig === lastRenderedViewSig) return;
+        lastRenderedViewSig = sig;
+        render();
+        reposition();
+      },
+    };
+  }
+
+  const api = Object.freeze({
+    POPOVER_WIDTH_STORAGE_KEY,
+    POPOVER_DEFAULT_WIDTH,
+    POPOVER_MIN_WIDTH,
+    POPOVER_WIDE_TARGET,
+    isWidenableViewType,
+    getPopoverWidthBounds,
+    loadPopoverWidthPref,
+    savePopoverWidthPref,
+    resolvePopoverWidth,
+    togglePopoverWidthPref,
+    computeDragResizeGeometry,
+    computePopoverPosition,
+    shouldSubmitComposerKey,
+    shouldShowQuotaPoolDetails,
+    resolveEntryDecision,
+    resolvePendingCardContent,
+    createDrawer,
+  });
+  global.ColliePastureDrawer = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+})(typeof window !== "undefined" ? window : globalThis);
