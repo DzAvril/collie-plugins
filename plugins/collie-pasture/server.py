@@ -27,7 +27,9 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -249,28 +251,46 @@ class _StaticAssetCache:
 
 
 class _ExternalAssetCache:
-    """Mtime/size-validated bounded cache for external skin image assets."""
+    """Mtime/size-validated LRU-bounded cache for external skin image assets."""
 
-    def __init__(self, max_entries: int = 128):
-        self._max_entries = max_entries
+    def __init__(self, max_entries: int = 128, max_bytes: int = 64 * 1024 * 1024):
+        self._max_entries = max(1, int(max_entries))
+        self._max_bytes = max(1, int(max_bytes))
         self._lock = threading.Lock()
-        self._entries: dict[str, tuple[int, int, bytes, str]] = {}
+        self._entries: OrderedDict[str, tuple[int, int, bytes, str]] = OrderedDict()
+        self._total_bytes: int = 0
 
     def get(self, path: Path) -> tuple[bytes, str]:
         key = str(path)
         st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > skins_loader.MAX_ASSET_BYTES:
+            raise OSError("external skin asset size out of bounds")
         sig_mtime = st.st_mtime_ns
         sig_size = st.st_size
         with self._lock:
             cached = self._entries.get(key)
             if cached is not None and cached[0] == sig_mtime and cached[1] == sig_size:
+                self._entries.move_to_end(key)
                 return cached[2], cached[3]
-        raw = path.read_bytes()
+        with open(path, "rb") as f:
+            raw = f.read(skins_loader.MAX_ASSET_BYTES + 1)
+        if not raw or len(raw) > skins_loader.MAX_ASSET_BYTES:
+            raise OSError("external skin asset size out of bounds")
         etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+        raw_len = len(raw)
         with self._lock:
-            if len(self._entries) >= self._max_entries:
-                self._entries.clear()
-            self._entries[key] = (sig_mtime, sig_size, raw, etag)
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total_bytes -= len(old[2])
+            if raw_len <= self._max_bytes:
+                while self._entries and (
+                    len(self._entries) >= self._max_entries
+                    or self._total_bytes + raw_len > self._max_bytes
+                ):
+                    _, evicted = self._entries.popitem(last=False)
+                    self._total_bytes -= len(evicted[2])
+                self._entries[key] = (sig_mtime, sig_size, raw, etag)
+                self._total_bytes += raw_len
         return raw, etag
 
 
@@ -320,7 +340,10 @@ class Application:
         if resolved is None:
             return None
         target, mime = resolved
-        raw, etag = self.external_skin_cache.get(target)
+        try:
+            raw, etag = self.external_skin_cache.get(target)
+        except OSError:
+            return None
         return raw, mime, etag
 
     def public_config(self) -> dict:
@@ -378,11 +401,11 @@ class PastureHandler(BaseHTTPRequestHandler):
         if not host or not re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?", host, re.I):
             raise RequestError(403, "仅允许本机回环访问")
 
-    def _require_hub_proxy(self) -> None:
+    def _verify_hub_proxy(self, *, require_pasture_header: bool) -> None:
         site = self._one("Sec-Fetch-Site")
         if site is not None and site != "same-origin":
             raise RequestError(403, "仅接受同源页面的请求")
-        if self._one("X-Collie-Pasture") != "1":
+        if require_pasture_header and self._one("X-Collie-Pasture") != "1":
             raise RequestError(403, "缺少牧场只读请求标记")
         if self._one("X-Forwarded-Prefix") != PREFIX:
             raise RequestError(403, "直连端口不支持内部数据接口，请从已登录的 Hub 打开", "hub_required")
@@ -423,6 +446,12 @@ class PastureHandler(BaseHTTPRequestHandler):
             )
             if not ref_ok:
                 raise RequestError(403, "来源页面与牧场不一致")
+
+    def _require_hub_proxy(self) -> None:
+        self._verify_hub_proxy(require_pasture_header=True)
+
+    def _require_hub_asset_proxy(self) -> None:
+        self._verify_hub_proxy(require_pasture_header=False)
 
     def _headers(
         self,
@@ -550,6 +579,7 @@ class PastureHandler(BaseHTTPRequestHandler):
                     self.send_data(200, ctype, payload, extra, cache_control=cache_ctl)
                     return
                 if path.startswith("/skins/"):
+                    self._require_hub_asset_proxy()
                     rest = path[len("/skins/"):]
                     if "/" not in rest:
                         raise RequestError(404, "未找到此皮肤资源")
@@ -563,7 +593,10 @@ class PastureHandler(BaseHTTPRequestHandler):
                     if asset_res is None:
                         raise RequestError(404, "未找到此皮肤资源")
                     raw_asset, mime, etag = asset_res
-                    extra = {"ETag": etag}
+                    extra = {
+                        "ETag": etag,
+                        "Cross-Origin-Resource-Policy": "same-origin",
+                    }
                     if _etag_matches(self.headers.get("If-None-Match"), etag):
                         self.send_not_modified(etag, cache_control="no-cache", extra=extra)
                         return

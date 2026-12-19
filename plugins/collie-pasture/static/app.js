@@ -653,7 +653,7 @@
       if (!supported) {
         gBtn.title = `当前皮肤「${skinCfg?.label || sid}」暂不支持游戏（点击查看说明）`;
       } else {
-        gBtn.title = "游乐模式（牧羊赶圈 / 跳山羊 · 纯前端零侵入）";
+        gBtn.title = "游乐模式（牧羊赶圈 / 跳山羊 / 草原数羊眼力王 · 纯前端零侵入）";
       }
     }
 

@@ -270,6 +270,16 @@ def resolve_external_skin_asset(skins_dir: Path, skin_id: str, rel_asset: str) -
         skin_dir = skin_dir_raw.resolve(strict=True)
         if skin_dir == skins_root or not _is_within(skin_dir, skins_root) or not skin_dir.is_dir():
             return None
+        manifest_path = (skin_dir / "skin.json").resolve(strict=True)
+        if not _is_within(manifest_path, skin_dir):
+            return None
+        manifest_st = os.stat(manifest_path)
+        if (
+            not stat.S_ISREG(manifest_st.st_mode)
+            or manifest_st.st_size <= 0
+            or manifest_st.st_size > MAX_MANIFEST_BYTES
+        ):
+            return None
         target = (skin_dir / norm_rel).resolve(strict=True)
         if not _is_within(target, skin_dir) or target == skin_dir:
             return None
@@ -780,7 +790,8 @@ def discover_external_skins(skins_dir: Path) -> list[dict[str, Any]]:
     try:
         if not skins_dir.exists() or not skins_dir.is_dir():
             return []
-        entries = sorted(os.scandir(skins_dir), key=lambda e: e.name)
+        with os.scandir(skins_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
     except OSError:
         return []
 

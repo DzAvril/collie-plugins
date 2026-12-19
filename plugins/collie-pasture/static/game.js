@@ -224,6 +224,13 @@
     return null;
   }
 
+  function isSpriteSheet2x4(img) {
+    if (!img) return false;
+    const w = img.naturalWidth || img.width || 0;
+    const h = img.naturalHeight || img.height || 0;
+    return w >= 1024 && h >= 512 && Math.abs((w / h) - 2) < 0.15;
+  }
+
   function getSkinSheepCast(skinId, skinCfgOverride) {
     const cfg = getSkinConfigForGame(skinId, skinCfgOverride);
     const chars = cfg && cfg.sheep && Array.isArray(cfg.sheep.characters) ? cfg.sheep.characters : [];
@@ -3056,8 +3063,22 @@
       const overrideSheet = theme.sprites && theme.sprites.player && assets.getBakedImage
         ? assets.getBakedImage(`game:${LEAPFROG_GAME_ID}:player`, "none", isNight)
         : null;
-      const sheetObj = !overrideSheet && assets.getPetSheet ? assets.getPetSheet(coat || "border-collie", isNight) : null;
-      const sheet = overrideSheet || (sheetObj ? sheetObj.sheet : null);
+      const isSinglePet = Boolean(skinCfg?.pet?.sheetLayout === "single" && skinCfg?.pet?.sprite);
+      let sheet = null;
+      let useSingleSprite = false;
+      if (overrideSheet) {
+        sheet = overrideSheet;
+        useSingleSprite = !isSpriteSheet2x4(overrideSheet);
+      } else if (isSinglePet && assets.getBakedImage) {
+        const coatCfg = global.ColliePastureSprites
+          ? global.ColliePastureSprites.getCoatConfig(coat || "border-collie", skinId)
+          : { filter: "none" };
+        sheet = assets.getBakedImage("pet-single", coatCfg.filter, isNight);
+        useSingleSprite = Boolean(sheet);
+      } else {
+        const sheetObj = assets.getPetSheet ? assets.getPetSheet(coat || "border-collie", isNight) : null;
+        sheet = sheetObj ? sheetObj.sheet : null;
+      }
 
       let headTopY = drawY - spriteSize * 0.86;
       if (sheet) {
@@ -3068,6 +3089,9 @@
           : (player.inAir ? 1 : (player.moving ? (((Math.floor(player.gaitPhase) % 4) + 4) % 4) : 0));
         const sx = col * 256;
         const sy = row * 256;
+        const iw = sheet.naturalWidth || sheet.width || 1;
+        const ih = sheet.naturalHeight || sheet.height || 1;
+        const singleW = spriteSize * (iw / ih);
 
         ctx.save();
         if (isTumbling) {
@@ -3100,14 +3124,18 @@
           ctx.translate(player.x, player.y - 26 * sc + flopOffsetY);
           ctx.rotate(rotRad);
           ctx.scale(flipX * sqX, sqY);
-          ctx.drawImage(
-            sheet,
-            sx, sy, 256, 256,
-            -spriteSize * 0.50,
-            -spriteSize * 0.68,
-            spriteSize,
-            spriteSize
-          );
+          if (useSingleSprite) {
+            ctx.drawImage(sheet, -singleW * 0.50, -spriteSize * 0.68, singleW, spriteSize);
+          } else {
+            ctx.drawImage(
+              sheet,
+              sx, sy, 256, 256,
+              -spriteSize * 0.50,
+              -spriteSize * 0.68,
+              spriteSize,
+              spriteSize
+            );
+          }
           headTopY = player.y - 68 * sc;
         } else {
           // Normal running / crisp airborne jump arc with upward/downward pitch tilt!
@@ -3117,18 +3145,25 @@
           const stretchY = player.inAir
             ? (1 + clamp(Math.abs(player.vz) / 3800, 0, 0.08))
             : (1 + Math.sin(clk * 2.4) * 0.015);
-          ctx.translate(player.x, drawY);
+          const runBob = (useSingleSprite && !player.inAir && player.moving)
+            ? (-Math.abs(Math.sin((player.gaitPhase || 0) * Math.PI * 0.5)) * (Number(skinCfg?.pet?.runBob) || 3.0) * sc)
+            : 0;
+          ctx.translate(player.x, drawY + runBob);
           if (airTilt) ctx.rotate(airTilt);
           ctx.scale(flipX, stretchY);
-          ctx.drawImage(
-            sheet,
-            sx, sy, 256, 256,
-            -spriteSize * 0.50,
-            -spriteSize * (242 / 256),
-            spriteSize,
-            spriteSize
-          );
-          headTopY = drawY - spriteSize * headTopRatio;
+          if (useSingleSprite) {
+            ctx.drawImage(sheet, -singleW * 0.50, -spriteSize * 0.92, singleW, spriteSize);
+          } else {
+            ctx.drawImage(
+              sheet,
+              sx, sy, 256, 256,
+              -spriteSize * 0.50,
+              -spriteSize * (242 / 256),
+              spriteSize,
+              spriteSize
+            );
+          }
+          headTopY = drawY + runBob - spriteSize * headTopRatio;
         }
         ctx.restore();
       } else {
@@ -4137,23 +4172,51 @@
         ? assets.getBakedImage(`game:${COUNTING_GAME_ID}:decoy`, "none", isNight)
         : null;
       const coatKey = theme.decoySprite === "husky" ? "husky" : "border-collie";
-      const sheetObj = !customDecoy && assets.getPetSheet ? assets.getPetSheet(coatKey, isNight) : null;
-      const sheet = customDecoy || (sheetObj ? sheetObj.sheet : null);
-      let headY = drawY - spriteSize * 0.86;
+      const isSinglePetDecoy = Boolean(
+        theme.decoySprite !== "husky" && skinCfg?.pet?.sheetLayout === "single" && skinCfg?.pet?.sprite
+      );
+      let sheet = null;
+      let useSingleDecoy = false;
+      if (customDecoy) {
+        sheet = customDecoy;
+        useSingleDecoy = !isSpriteSheet2x4(customDecoy);
+      } else if (isSinglePetDecoy && assets.getBakedImage) {
+        const coatCfg = global.ColliePastureSprites
+          ? global.ColliePastureSprites.getCoatConfig(coatKey, skinId)
+          : { filter: "none" };
+        sheet = assets.getBakedImage("pet-single", coatCfg.filter, isNight);
+        useSingleDecoy = Boolean(sheet);
+      } else {
+        const sheetObj = assets.getPetSheet ? assets.getPetSheet(coatKey, isNight) : null;
+        sheet = sheetObj ? sheetObj.sheet : null;
+      }
+      const headTopRatio = Number(theme.playerHeadTopRatio) || Number(skinCfg?.pet?.anchorY) || 0.86;
+      let headY = drawY - spriteSize * headTopRatio;
 
       if (sheet) {
-        const col = ((Math.floor(rn.gaitPhase) % 4) + 4) % 4;
         ctx.save();
-        ctx.translate(rn.x, drawY);
-        ctx.scale(flipX, 1);
-        ctx.drawImage(
-          sheet,
-          col * 256, 0, 256, 256,
-          -spriteSize * 0.50,
-          -spriteSize * (242 / 256),
-          spriteSize,
-          spriteSize
-        );
+        if (useSingleDecoy) {
+          const iw = sheet.naturalWidth || sheet.width || 1;
+          const ih = sheet.naturalHeight || sheet.height || 1;
+          const sw = spriteSize * (iw / ih);
+          const runBob = -Math.abs(Math.sin((rn.gaitPhase || 0) * Math.PI * 0.5)) * (Number(skinCfg?.pet?.runBob) || 3.0) * sc;
+          ctx.translate(rn.x, drawY + runBob);
+          ctx.scale(flipX, 1);
+          ctx.drawImage(sheet, -sw * 0.50, -spriteSize * 0.92, sw, spriteSize);
+          headY = drawY + runBob - spriteSize * headTopRatio;
+        } else {
+          const col = ((Math.floor(rn.gaitPhase) % 4) + 4) % 4;
+          ctx.translate(rn.x, drawY);
+          ctx.scale(flipX, 1);
+          ctx.drawImage(
+            sheet,
+            col * 256, 0, 256, 256,
+            -spriteSize * 0.50,
+            -spriteSize * (242 / 256),
+            spriteSize,
+            spriteSize
+          );
+        }
         ctx.restore();
       } else {
         const geom = CreaturesMod.drawRouterPet(ctx, {

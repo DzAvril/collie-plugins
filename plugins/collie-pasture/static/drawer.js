@@ -5539,13 +5539,6 @@
         const costCard = el("div", "card quota-cost-card");
         const cHead = el("div", "card-head");
         cHead.append(el("span", "", `费用摘要（${costSummary.currency || "CNY"}）`));
-        const maskBtn = el("button", "btn sm quota-mask-btn");
-        maskBtn.type = "button";
-        maskBtn.append(labelWithIcon(prefs.hideCost ? "eye" : "eyeOff", prefs.hideCost ? "显示金额" : "隐藏金额", 12));
-        maskBtn.addEventListener("click", () => {
-          updatePrefs({ hideCost: !prefs.hideCost }, !prefs.hideCost ? "已开启费用金额隐私隐藏" : "已恢复显示费用金额");
-        });
-        cHead.append(maskBtn);
         costCard.append(cHead);
 
         const tiles = [];

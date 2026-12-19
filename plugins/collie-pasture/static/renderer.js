@@ -4696,7 +4696,7 @@
             isSelected: true,
             isHovered: false,
             selectRingColor: sheepDrag.overBarn ? pal.amber : pal.ok,
-            topicKey: sheepDrag.topicKey,
+            topicKey: sheepDrag.key,
           });
           const hintTxt = sheepDrag.overBarn
             ? "松手收进羊圈"
@@ -5166,6 +5166,7 @@
     });
 
     canvas.addEventListener("contextmenu", (e) => {
+      if (isGameActive()) return;
       if (viewMode !== "topic" || typeof onResetTopicSheepPosition !== "function") return;
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;

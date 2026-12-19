@@ -1083,6 +1083,19 @@ class TestExternalSkinsPlugin(unittest.TestCase):
         )
         (skins_dir / "escaped-skin").symlink_to(ext_skin_real)
 
+        # 4. Directory without skin.json -> assets must NOT be served (404)
+        no_manifest_dir = skins_dir / "no-manifest"
+        no_manifest_dir.mkdir()
+        (no_manifest_dir / "stray.png").write_bytes(self.TINY_PNG)
+
+        # 5. Directory whose skin.json is a symlink escaping skin_dir -> assets must NOT be served (404)
+        outside_manifest = outside_dir / "outside-skin.json"
+        outside_manifest.write_text(json.dumps({"id": "symlink-manifest", "name": "Symlink"}), encoding="utf-8")
+        symlink_manifest_dir = skins_dir / "symlink-manifest"
+        symlink_manifest_dir.mkdir()
+        (symlink_manifest_dir / "bg.png").write_bytes(self.TINY_PNG)
+        (symlink_manifest_dir / "skin.json").symlink_to(outside_manifest)
+
         try:
             with mock.patch.dict(os.environ, {skins_loader.SKINS_ENV_VAR: str(skins_dir)}):
                 app = server.Application(
@@ -1104,14 +1117,31 @@ class TestExternalSkinsPlugin(unittest.TestCase):
                         finally:
                             conn.close()
 
-                    # /api/skins requires proxy_guard & rejects writes
+                    # /api/skins and /skins/* require Hub proxy verification & reject writes
                     self.assertEqual(req("GET", "/api/skins")[0], 403)
                     self.assertEqual(req("POST", "/api/skins")[0], 405)
+                    # Direct loopback GET /skins/... without Hub proxy -> 403
+                    self.assertEqual(req("GET", "/skins/starry-camp/bg.png")[0], 403)
+                    # Even with X-Forwarded-Prefix, unverified direct loopback (trusted_hub=False) -> 403
+                    with mock.patch("proxy_guard.trusted_hub", return_value=False):
+                        self.assertEqual(
+                            req(
+                                "GET",
+                                "/skins/starry-camp/bg.png",
+                                {"X-Forwarded-Prefix": server.PREFIX, "Sec-Fetch-Site": "same-origin"},
+                            )[0],
+                            403,
+                        )
 
                     hub_hdrs = {
                         "X-Collie-Pasture": "1",
                         "X-Forwarded-Prefix": server.PREFIX,
                         "Origin": f"http://127.0.0.1:{port}",
+                    }
+                    # Asset requests from <img> omit X-Collie-Pasture but still require Hub proxy + same-origin
+                    asset_hub_hdrs = {
+                        "X-Forwarded-Prefix": server.PREFIX,
+                        "Sec-Fetch-Site": "same-origin",
                     }
                     with mock.patch("proxy_guard.trusted_hub", return_value=True):
                         st, _, body = req("GET", "/api/skins", hub_hdrs)
@@ -1129,26 +1159,61 @@ class TestExternalSkinsPlugin(unittest.TestCase):
                         # CSS injection values stripped while safe --bg retained
                         self.assertEqual(diy["theme"]["light"], {"--bg": "#112233"})
 
-                        # Valid image asset served cleanly with ETag + 304 + strict script-src 'none' CSP
-                        st_img, hdr_img, raw_img = req("GET", "/skins/starry-camp/bg.png")
+                        # Cross-site Sec-Fetch-Site or untrusted Origin/Referer on /skins/* -> 403
+                        self.assertEqual(
+                            req(
+                                "GET",
+                                "/skins/starry-camp/bg.png",
+                                {"X-Forwarded-Prefix": server.PREFIX, "Sec-Fetch-Site": "cross-site"},
+                            )[0],
+                            403,
+                        )
+                        self.assertEqual(
+                            req(
+                                "GET",
+                                "/skins/starry-camp/bg.png",
+                                {"X-Forwarded-Prefix": server.PREFIX, "Origin": "https://evil.example"},
+                            )[0],
+                            403,
+                        )
+                        self.assertEqual(
+                            req(
+                                "GET",
+                                "/skins/starry-camp/bg.png",
+                                {"X-Forwarded-Prefix": server.PREFIX, "Referer": "https://evil.example/page"},
+                            )[0],
+                            403,
+                        )
+
+                        # Valid Hub-proxied same-origin image asset served cleanly with ETag + 304 + CORP + strict CSP
+                        st_img, hdr_img, raw_img = req("GET", "/skins/starry-camp/bg.png", asset_hub_hdrs)
                         self.assertEqual(st_img, 200)
                         self.assertEqual(hdr_img.get("Content-Type"), "image/png")
+                        self.assertEqual(hdr_img.get("Cross-Origin-Resource-Policy"), "same-origin")
                         self.assertEqual(raw_img, self.TINY_PNG)
                         self.assertIn("script-src 'none'", hdr_img.get("Content-Security-Policy", ""))
                         etag = hdr_img.get("ETag")
                         self.assertTrue(etag)
-                        self.assertEqual(req("GET", "/skins/starry-camp/bg.png", {"If-None-Match": etag})[0], 304)
+                        st_304, hdr_304, _ = req(
+                            "GET",
+                            "/skins/starry-camp/bg.png",
+                            {**asset_hub_hdrs, "If-None-Match": etag},
+                        )
+                        self.assertEqual(st_304, 304)
+                        self.assertEqual(hdr_304.get("Cross-Origin-Resource-Policy"), "same-origin")
 
-                        # Strict security checks: traversal, encoded separators, non-image extensions, symlink escape, shadowing
-                        self.assertEqual(req("GET", "/skins/starry-camp/../outside/secret.png")[0], 400)
-                        self.assertEqual(req("GET", "/skins/starry-camp/%2e%2e/outside/secret.png")[0], 400)
-                        self.assertEqual(req("GET", "/skins/starry-camp/a%2fb.png")[0], 400)
-                        self.assertEqual(req("GET", "/skins/starry-camp/a%5cb.png")[0], 400)
-                        self.assertEqual(req("GET", "/skins/starry-camp/skin.json")[0], 403)
-                        self.assertEqual(req("GET", "/skins/starry-camp/evil.js")[0], 403)
-                        self.assertEqual(req("GET", "/skins/starry-camp/escape.png")[0], 404)
-                        self.assertEqual(req("GET", "/skins/escaped-skin/bg.png")[0], 404)
-                        self.assertEqual(req("GET", "/skins/pasture/bg.png")[0], 404)
+                        # Strict security checks: traversal, encoded separators, non-image extensions, symlink escape, shadowing, missing/escaped skin.json
+                        self.assertEqual(req("GET", "/skins/starry-camp/../outside/secret.png", asset_hub_hdrs)[0], 400)
+                        self.assertEqual(req("GET", "/skins/starry-camp/%2e%2e/outside/secret.png", asset_hub_hdrs)[0], 400)
+                        self.assertEqual(req("GET", "/skins/starry-camp/a%2fb.png", asset_hub_hdrs)[0], 400)
+                        self.assertEqual(req("GET", "/skins/starry-camp/a%5cb.png", asset_hub_hdrs)[0], 400)
+                        self.assertEqual(req("GET", "/skins/starry-camp/skin.json", asset_hub_hdrs)[0], 403)
+                        self.assertEqual(req("GET", "/skins/starry-camp/evil.js", asset_hub_hdrs)[0], 403)
+                        self.assertEqual(req("GET", "/skins/starry-camp/escape.png", asset_hub_hdrs)[0], 404)
+                        self.assertEqual(req("GET", "/skins/escaped-skin/bg.png", asset_hub_hdrs)[0], 404)
+                        self.assertEqual(req("GET", "/skins/no-manifest/stray.png", asset_hub_hdrs)[0], 404)
+                        self.assertEqual(req("GET", "/skins/symlink-manifest/bg.png", asset_hub_hdrs)[0], 404)
+                        self.assertEqual(req("GET", "/skins/pasture/bg.png", asset_hub_hdrs)[0], 404)
 
                         # Hot discovery: drop a second skin pack AFTER server started -> immediately listed!
                         hot_dir = skins_dir / "hot-added"
@@ -1261,6 +1326,10 @@ class TestExternalSkinsPlugin(unittest.TestCase):
                     "X-Forwarded-Prefix": server.PREFIX,
                     "Origin": f"http://127.0.0.1:{port}",
                 }
+                asset_hub_hdrs = {
+                    "X-Forwarded-Prefix": server.PREFIX,
+                    "Sec-Fetch-Site": "same-origin",
+                }
                 with mock.patch("proxy_guard.trusted_hub", return_value=True):
                     st, _, body = req("GET", "/api/skins", hub_hdrs)
                     self.assertEqual(st, 200)
@@ -1280,13 +1349,43 @@ class TestExternalSkinsPlugin(unittest.TestCase):
                         if not rel_url:
                             continue
                         self.assertTrue(rel_url.startswith("./skins/forest-folk/"))
-                        st_a, _, raw_a = req("GET", rel_url[1:])
+                        st_a, hdr_a, raw_a = req("GET", rel_url[1:], asset_hub_hdrs)
                         self.assertEqual(st_a, 200, f"External skin asset {rel_url} returned {st_a}")
+                        self.assertEqual(hdr_a.get("Cross-Origin-Resource-Policy"), "same-origin")
                         self.assertEqual(raw_a, self.TINY_PNG)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
                 t.join(timeout=2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_external_asset_cache_lru_max_bytes_and_size_recheck(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-cache-test-"))
+        try:
+            f1 = tmp / "a.png"
+            f2 = tmp / "b.png"
+            f3 = tmp / "c.png"
+            f1.write_bytes(b"A" * 60)
+            f2.write_bytes(b"B" * 60)
+            f3.write_bytes(b"C" * 60)
+
+            cache = server._ExternalAssetCache(max_entries=10, max_bytes=120)
+            cache.get(f1)
+            cache.get(f2)
+            self.assertEqual(cache._total_bytes, 120)
+            # Touch f1 so f2 becomes least recently used
+            cache.get(f1)
+            cache.get(f3)
+            self.assertLessEqual(cache._total_bytes, 120)
+            self.assertIn(str(f1), cache._entries)
+            self.assertIn(str(f3), cache._entries)
+            self.assertNotIn(str(f2), cache._entries)
+
+            # Re-check MAX_ASSET_BYTES on read rejects oversized files cleanly
+            with mock.patch.object(skins_loader, "MAX_ASSET_BYTES", 32):
+                with self.assertRaises(OSError):
+                    cache.get(f1)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

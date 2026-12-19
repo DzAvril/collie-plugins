@@ -283,6 +283,7 @@
   const BUILTIN_GAMES_SUPPORTED = Object.freeze({
     herding: Object.freeze({ supported: true }),
     leapfrog: Object.freeze({ supported: true }),
+    counting: Object.freeze({ supported: true }),
   });
 
   /**

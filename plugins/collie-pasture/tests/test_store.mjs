@@ -7442,3 +7442,127 @@ test("R37: Pending reminder strip never overlaps latest message, hides immediate
     globalThis.requestAnimationFrame = prevRaf;
   }
 });
+
+test("PR9 review fixes: BUILTIN_GAMES_SUPPORTED counting, null-proto sheep positions, deduplicated Trough hide-cost, single-sprite Leapfrog & Counting, renderer drag/contextmenu", () => {
+  // 1. BUILTIN_GAMES_SUPPORTED includes counting for both pasture and shanshui
+  const pastureCfg = sprites.getSkinConfig("pasture");
+  const shanshuiCfg = sprites.getSkinConfig("shanshui");
+  assert.equal(pastureCfg.games.counting?.supported, true);
+  assert.equal(shanshuiCfg.games.counting?.supported, true);
+
+  // 2. normalizeCustomSheepPositions returns null-prototype object and drops prototype pollution keys
+  const normPos = store.normalizeCustomSheepPositions({
+    "话题A": { x: 800, y: 600 },
+    "__proto__": { x: 700, y: 550 },
+    "constructor": { x: 710, y: 560 },
+    "prototype": { x: 720, y: 570 },
+  });
+  assert.equal(Object.getPrototypeOf(normPos), null, "normalizeCustomSheepPositions must return Object.create(null)");
+  assert.deepEqual(normPos["话题A"], { x: 800, y: 600 });
+  assert.equal("constructor" in normPos, false);
+  assert.equal("prototype" in normPos, false);
+
+  // 3. Single-sprite external skin renders full image (5-arg drawImage) in Leapfrog.renderPlayer & Counting.renderExtraSheep
+  const prevSkins = sprites.getExternalSkins ? sprites.getExternalSkins() : [];
+  try {
+    sprites.registerExternalSkins([
+      {
+        id: "single-diy",
+        name: "单图测试皮肤",
+        shortName: "单图",
+        source: "external",
+        backdrops: { day: "./skins/single-diy/bg.png" },
+        pet: { sheetLayout: "single", sprite: "./skins/single-diy/pet.png", baseHeight: 120 },
+        games: {
+          leapfrog: { supported: true, title: "单图跳羊" },
+          counting: {
+            supported: true,
+            title: "单图数羊",
+            decoySprite: "pet",
+            sprites: { decoy: "./skins/single-diy/decoy.png" },
+          },
+        },
+      },
+    ]);
+
+    const singlePetImg = { naturalWidth: 300, naturalHeight: 400, width: 300, height: 400 };
+    const singleDecoyImg = { naturalWidth: 256, naturalHeight: 320, width: 256, height: 320 };
+    const drawCalls = [];
+    const mockCtx = {
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      scale() {},
+      beginPath() {},
+      ellipse() {},
+      arc() {},
+      arcTo() {},
+      moveTo() {},
+      lineTo() {},
+      quadraticCurveTo() {},
+      closePath() {},
+      fill() {},
+      stroke() {},
+      setLineDash() {},
+      fillRect() {},
+      strokeRect() {},
+      drawImage(...args) { drawCalls.push(args); },
+    };
+    const mockAssets = {
+      getBakedImage(key) {
+        if (key === "pet-single") return singlePetImg;
+        if (key === "game:counting:decoy") return singleDecoyImg;
+        return null;
+      },
+      getPetSheet() { return null; },
+      getSkinConfig: () => sprites.getSkinConfig("single-diy"),
+      getSkinId: () => "single-diy",
+    };
+
+    const lf = gameMod.createLeapfrogSession({ skinId: "single-diy" });
+    lf.renderPlayer(mockCtx, {
+      assets: mockAssets,
+      CreaturesMod: { drawContactShadow() {}, drawRouterPet() { return { topY: 100 }; } },
+      wState: { nightAlpha: 0 },
+      coat: "border-collie",
+      animClock: 1.2,
+    });
+    assert.ok(
+      drawCalls.some((a) => a[0] === singlePetImg && a.length === 5),
+      "Leapfrog.renderPlayer must draw single-sprite pet with full-image 5-arg drawImage"
+    );
+
+    drawCalls.length = 0;
+    const cnt = gameMod.createCountingSession({ skinId: "single-diy" });
+    cnt.renderExtraSheep(
+      mockCtx,
+      { id: "d1", isDecoy: true, x: 960, y: 680, vx: 180, vy: 0, dir: "SE", gaitPhase: 1.5, hopY: 0 },
+      {
+        assets: mockAssets,
+        CreaturesMod: { drawContactShadow() {}, drawRouterPet() { return { topY: 100 }; } },
+        wState: { nightAlpha: 0 },
+        animClock: 1.2,
+      }
+    );
+    assert.ok(
+      drawCalls.some((a) => a[0] === singleDecoyImg && a.length === 5),
+      "Counting.renderExtraSheep must draw single-sprite games.counting.sprites.decoy with full-image 5-arg drawImage"
+    );
+  } finally {
+    sprites.registerExternalSkins(prevSkins);
+  }
+
+  // 4. Verify renderer.js uses sheepDrag.key and guards contextmenu with isGameActive()
+  const staticDir = fileURLToPath(new URL("../static/", import.meta.url));
+  const rendererSrc = fs.readFileSync(path.join(staticDir, "renderer.js"), "utf8");
+  assert.ok(!rendererSrc.includes("sheepDrag.topicKey"), "renderer.js must not reference undefined sheepDrag.topicKey");
+  assert.ok(rendererSrc.includes("topicKey: sheepDrag.key"), "renderer.js lifted drag sheep must pass sheepDrag.key");
+  assert.match(rendererSrc, /canvas\.addEventListener\("contextmenu",\s*\(e\)\s*=>\s*\{\s*if\s*\(isGameActive\(\)\)\s*return;/);
+
+  // 5. Verify app.js tooltip mentions 数羊眼力王 and drawer.js has no duplicate quota-mask-btn
+  const appSrc = fs.readFileSync(path.join(staticDir, "app.js"), "utf8");
+  assert.ok(appSrc.includes("牧羊赶圈 / 跳山羊 / 草原数羊眼力王"), "syncGameButtonSupportUI tooltip must include counting game");
+  const drawerSrc = fs.readFileSync(path.join(staticDir, "drawer.js"), "utf8");
+  assert.ok(!drawerSrc.includes("quota-mask-btn"), "Trough popover must not render duplicate quota-mask-btn alongside #quota-toggle-hide-cost");
+});

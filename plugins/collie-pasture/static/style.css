@@ -612,6 +612,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   border-radius: 4px;
   background: color-mix(in srgb, var(--bg) 70%, transparent);
   color: var(--fg-2);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Floating Tooltip */
@@ -4289,6 +4291,8 @@ button.chat-msg-re:hover {
   border: 1px solid var(--glass-border);
   color: var(--fg);
   font-weight: 650;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .game-action-chip.ready {
   background: var(--ok-soft);
@@ -4677,7 +4681,46 @@ button.chat-msg-re:hover {
   .game-stat-wave, .game-foot-legend { display: none; }
 }
 @media (max-width: 860px) {
-  .game-hud { left: 6px; right: 6px; gap: 4px; }
+  .game-hud {
+    left: 6px;
+    right: 6px;
+    gap: 4px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .game-hud-left {
+    order: 1;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .game-hud-right {
+    order: 2;
+    margin-left: auto;
+    max-width: 100%;
+    gap: 4px;
+  }
+  .game-hud-center {
+    order: 3;
+    width: 100%;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .game-hud-right .pill-game-ctrl,
+  .game-hud-right .pill-game-exit {
+    white-space: nowrap;
+    padding: 0 7px;
+  }
+  .game-foot {
+    left: 6px;
+    right: 6px;
+  }
+  .game-foot-capsule {
+    flex-wrap: wrap;
+    max-width: 100%;
+    gap: 6px;
+    padding: 4px 8px;
+  }
   .game-stat { padding: 0 6px; }
   .game-stat-best { display: none; }
 }

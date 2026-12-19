@@ -313,7 +313,7 @@
   }
 
   function normalizeCustomSheepPositions(raw) {
-    const out = {};
+    const out = Object.create(null);
     if (!raw || typeof raw !== "object") return out;
     const entries = Object.entries(raw);
     const slice = entries.length > MAX_CUSTOM_SHEEP_POSITIONS
@@ -321,7 +321,7 @@
       : entries;
     for (const [k, v] of slice) {
       const key = String(k || "").trim();
-      if (!key || key === "__free__") continue;
+      if (!key || key === "__free__" || key === "__proto__" || key === "constructor" || key === "prototype") continue;
       const norm = normalizeCustomSheepPosition(v);
       if (norm) out[key] = norm;
     }

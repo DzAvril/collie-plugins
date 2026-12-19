@@ -136,6 +136,9 @@
       "subtitle": "5 轮眼力抢答！数清奔跑真羊数量，识破混入队伍的干扰角色",
       "decoyLabel": "捣蛋星犬",
       "decoySprite": "pet",
+      "sprites": {
+        "decoy": "sprites/decoy.png"
+      },
       "decoyAccessory": "sunglasses",
       "decoyHint": "混入队伍的捣蛋星犬不计入真羊！",
       "answerPrompt": "刚才跑过去几只真羊？（不算捣蛋星犬哦！）",
@@ -159,9 +162,11 @@
 }
 ```
 
-> `games.counting` 干扰角色渲染字段说明：
-> - `decoySprite`：`"pet"`（复用当前皮肤主角色精灵）、`"husky"`（使用哈士奇精灵）或配合 `sprites.decoy` 提供自定义相对图片路径；
-> - `decoyAccessory`：`"sunglasses"`（墨镜）、`"disguise"`（头顶伪装羊毛团）或 `"none"`（无附加饰品）。
+> `games.counting` 干扰角色与单图精灵说明：
+> - `games.counting.sprites.decoy`：可选自定义干扰角色相对图片路径（放在 `games.counting.sprites` 对象内，如 `"sprites": { "decoy": "sprites/decoy.png" }`）。系统按图片尺寸自动识别：标准 `1024×512`（2×4 步态表）按步态帧裁切，其余单图素材自动按原比例整图绘制并附带轻盈奔跑弹跳；
+> - `decoySprite`：未提供 `games.counting.sprites.decoy` 时的回退精灵，支持 `"pet"`（复用当前皮肤主角色，兼容 `pet.sheetLayout: "single"` 单图与 `sheet-2x4` 步态表）或 `"husky"`（使用哈士奇精灵）；
+> - `decoyAccessory`：`"sunglasses"`（墨镜）、`"disguise"`（头顶伪装羊毛团）或 `"none"`（无附加饰品）；
+> - 跳山羊（`games.leapfrog`）同样原生兼容 `pet.sheetLayout: "single"` 与单图 `games.leapfrog.sprites.player`。
 
 ## 4. 安全与校验约束
 
