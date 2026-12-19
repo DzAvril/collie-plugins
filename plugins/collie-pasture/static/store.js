@@ -12,7 +12,17 @@
   const STORAGE_LAST_READ_ENTRY = "collie.pasture.lastReadEntryId";
   const STORAGE_UNREAD_DONE = "collie.pasture.unreadFinishedTopics";
   const STORAGE_PEER_LAST_READ = "collie.pasture.peerLastReadAt";
+  const STORAGE_QUOTA_PREFS = "collie.pasture.quotaPrefs";
+  const STORAGE_SHEEP_POSITIONS = "collie.pasture.sheepPositions";
+  const MAX_CUSTOM_SHEEP_POSITIONS = 200;
   const MAIN_READ_CURSOR_KEY = "collie.chatReadEntryId";
+  const COST_MASK_TEXT = "¥••••";
+  const DEFAULT_QUOTA_PREFS = Object.freeze({
+    primaryProvider: "auto",
+    showCost24h: true,
+    showCost7d: true,
+    hideCost: false,
+  });
   const MINUTE_MS = 60 * 1000;
   const HOUR_MS = 60 * MINUTE_MS;
   const DAY_MS = 24 * HOUR_MS;
@@ -291,15 +301,232 @@
     };
   }
 
-  function extractPrimaryQuota(quotaSnap) {
+  function normalizeCustomSheepPosition(pos) {
+    if (!pos || typeof pos !== "object") return null;
+    const x = Number(pos.x);
+    const y = Number(pos.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    return {
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+    };
+  }
+
+  function normalizeCustomSheepPositions(raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object") return out;
+    const entries = Object.entries(raw);
+    const slice = entries.length > MAX_CUSTOM_SHEEP_POSITIONS
+      ? entries.slice(-MAX_CUSTOM_SHEEP_POSITIONS)
+      : entries;
+    for (const [k, v] of slice) {
+      const key = String(k || "").trim();
+      if (!key || key === "__free__") continue;
+      const norm = normalizeCustomSheepPosition(v);
+      if (norm) out[key] = norm;
+    }
+    return out;
+  }
+
+  function normalizeQuotaPrefs(raw) {
+    const src = (raw && typeof raw === "object") ? raw : {};
+    const rawProv = String(src.primaryProvider ?? src.primary_provider ?? "auto").trim().toLowerCase();
+    const primaryProvider = rawProv && rawProv !== "auto" ? rawProv.slice(0, 64) : "auto";
+    return {
+      primaryProvider,
+      showCost24h: src.showCost24h === undefined ? DEFAULT_QUOTA_PREFS.showCost24h : Boolean(src.showCost24h),
+      showCost7d: src.showCost7d === undefined ? DEFAULT_QUOTA_PREFS.showCost7d : Boolean(src.showCost7d),
+      hideCost: src.hideCost === undefined ? DEFAULT_QUOTA_PREFS.hideCost : Boolean(src.hideCost),
+    };
+  }
+
+  /**
+   * Format a currency amount (defaulting to ¥, or custom symbol like $) cleanly.
+   */
+  function formatCurrencyAmount(amount, status, symbol) {
+    const n = Number(amount);
+    if (!Number.isFinite(n) || n < 0) return "";
+    const sym = String(symbol || "¥");
+    let core;
+    if (n === 0) core = sym + "0";
+    else if (n >= 100) core = sym + Math.round(n).toLocaleString("en-US");
+    else if (n >= 1) core = sym + n.toFixed(2).replace(/\.?0+$/, "");
+    else if (n < 0.01) core = "<" + sym + "0.01";
+    else core = sym + n.toFixed(2);
+    return status === "partial" ? core + "+" : core;
+  }
+
+  /**
+   * Parse optional 24h / 7d cost figures (e.g. "24h ¥120 · 7d ¥540+" or "24h $12.50 · 7d $48")
+   * from any Collie Hub quota provider's native note string.
+   */
+  function parseQuotaCostFromNote(note) {
+    const text = String(note || "");
+    if (!text) return null;
+    const out = {};
+    let detectedSymbol = "¥";
+    for (const rng of ["24h", "7d"]) {
+      const re = new RegExp(`\\b${rng}\\s*(<)?([¥$])\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)(\\+)?`, "i");
+      const m = text.match(re);
+      if (!m) continue;
+      const isLt = Boolean(m[1]);
+      const sym = m[2] || "¥";
+      detectedSymbol = sym;
+      const num = Number(String(m[3]).replace(/,/g, ""));
+      if (!Number.isFinite(num) || num < 0) continue;
+      const status = m[4] === "+" ? "partial" : "priced";
+      const val = isLt ? 0.005 : num;
+      out[rng] = {
+        amount: val,
+        costStatus: status,
+        symbol: sym,
+        formatted: isLt ? ("<" + sym + m[3]) : formatCurrencyAmount(val, status, sym),
+        requests: 0,
+        pricedRequests: 0,
+        unpricedRequests: 0,
+        totalTokens: 0,
+      };
+    }
+    if (!out["24h"] && !out["7d"]) return null;
+    out.symbol = detectedSymbol;
+    out.currency = detectedSymbol === "$" ? "USD" : "CNY";
+    return out;
+  }
+
+  /**
+   * Mask concrete currency amounts inside quota provider notes when hideCost is enabled.
+   */
+  function redactCostNote(note, hideCost) {
+    const text = String(note || "");
+    if (!text || !hideCost) return text;
+    return text.replace(/(<)?[¥$]\s*[0-9][0-9,]*(?:\.[0-9]+)?\+?/g, COST_MASK_TEXT);
+  }
+
+  function normalizeQuotaCost(quotaSnap, preferredNormKind) {
     const agents = list(quotaSnap?.agents);
-    if (!agents.length) return { available: false, windows: [], agents: [] };
+    const ordered = preferredNormKind && preferredNormKind !== "auto"
+      ? [
+          ...agents.filter((a) => String(a?.kind || a?.name || "").trim().toLowerCase() === preferredNormKind),
+          ...agents.filter((a) => String(a?.kind || a?.name || "").trim().toLowerCase() !== preferredNormKind),
+        ]
+      : agents;
+
+    for (const ag of ordered) {
+      if (!ag || !ag.note) continue;
+      const parsed = parseQuotaCostFromNote(ag.note);
+      if (parsed) {
+        return {
+          available: true,
+          source: "quota-note",
+          providerName: String(ag.name || ag.kind || "").trim(),
+          currency: parsed.currency || "CNY",
+          symbol: parsed.symbol || "¥",
+          updatedAt: String(ag.updated_at || quotaSnap?.updated_at || ""),
+          entry24h: parsed["24h"] || null,
+          entry7d: parsed["7d"] || null,
+        };
+      }
+    }
+
+    return {
+      available: false,
+      source: "none",
+      providerName: "",
+      currency: "CNY",
+      symbol: "¥",
+      updatedAt: "",
+      entry24h: null,
+      entry7d: null,
+    };
+  }
+
+  function formatQuotaCostSummary(costSummary, rawPrefs) {
+    const prefs = normalizeQuotaPrefs(rawPrefs);
+    if (!costSummary || !costSummary.available) {
+      return {
+        visible: false,
+        hidden: prefs.hideCost,
+        text: "",
+        compactText: "",
+        parts: [],
+      };
+    }
+    const enabled = [];
+    if (prefs.showCost24h && costSummary.entry24h) {
+      enabled.push({ key: "24h", label: "24H 费用", entry: costSummary.entry24h });
+    }
+    if (prefs.showCost7d && costSummary.entry7d) {
+      enabled.push({ key: "7d", label: "7d 费用", entry: costSummary.entry7d });
+    }
+    if (!enabled.length) {
+      return {
+        visible: false,
+        hidden: prefs.hideCost,
+        text: "",
+        compactText: "",
+        parts: [],
+      };
+    }
+    if (prefs.hideCost) {
+      const parts = enabled.map((item) => ({
+        key: item.key,
+        label: item.label,
+        display: COST_MASK_TEXT,
+        masked: true,
+      }));
+      return {
+        visible: true,
+        hidden: true,
+        text: parts.map((p) => `${p.key} ${COST_MASK_TEXT}`).join(" · "),
+        compactText: "费用已隐藏",
+        parts,
+      };
+    }
+    const parts = enabled.map((item) => ({
+      key: item.key,
+      label: item.label,
+      display: item.entry.formatted,
+      masked: false,
+      costStatus: item.entry.costStatus,
+    }));
+    const text = parts.map((p) => `${p.key} ${p.display}`).join(" · ");
+    return {
+      visible: true,
+      hidden: false,
+      text,
+      compactText: text,
+      parts,
+    };
+  }
+
+  function shortProviderName(name, kind) {
+    const rawName = String(name || "").trim();
+    const normKind = String(kind || "").trim().toLowerCase();
+    if (normKind === "claude") return "Claude";
+    if (normKind === "codex") return "Codex";
+    if (normKind === "agy") return "Antigravity";
+    if (normKind === "cursor") return "Cursor";
+    const cleaned = rawName.replace(/\s*个人额度$/u, "").trim() || normKind || "默认";
+    return cleaned.length > 12 ? cleaned.slice(0, 12) : cleaned;
+  }
+
+  function extractPrimaryQuota(quotaSnap, quotaPrefs) {
+    const prefs = normalizeQuotaPrefs(quotaPrefs);
+    const costSummary = normalizeQuotaCost(quotaSnap, prefs.primaryProvider);
+    const costDisplay = formatQuotaCostSummary(costSummary, prefs);
+    const agents = list(quotaSnap?.agents);
 
     const flatWindows = (ag) => {
       const wins = [];
-      for (const pool of list(ag.pools)) {
-        for (const w of list(pool.windows)) {
-          wins.push({ ...w, group: pool.group || "", agentKind: ag.kind, agentName: ag.name || ag.kind });
+      for (const pool of list(ag?.pools)) {
+        for (const w of list(pool?.windows)) {
+          wins.push({
+            ...w,
+            resets_at: w.resets_at || w.reset_at || "",
+            group: pool.group || "",
+            agentKind: ag.kind,
+            agentName: ag.name || ag.kind,
+          });
         }
       }
       return wins;
@@ -307,59 +534,119 @@
 
     const pickBest = (ag) => {
       const wins = flatWindows(ag);
-      const w5h = wins.find(w => /5h|5\s*小时|short/i.test(w.id + " " + w.label) || w.duration_mins === 300) || wins[0] || null;
-      const w7d = wins.find(w => w !== w5h && (/7d|7\s*天|week/i.test(w.id + " " + w.label) || w.duration_mins === 10080)) || wins[1] || null;
+      const w5h = wins.find(w => /5h|5\s*小时|short/i.test((w.id || "") + " " + (w.label || "")) || w.duration_mins === 300) || wins[0] || null;
+      const w7d = wins.find(w => w !== w5h && (/7d|7\s*天|week/i.test((w.id || "") + " " + (w.label || "")) || w.duration_mins === 10080)) || wins[1] || null;
       return { wins, w5h, w7d };
     };
 
-    const chosen = agents.find(a => flatWindows(a).length > 0) || null;
-    if (!chosen) return { available: false, windows: [], agents };
+    const providers = agents
+      .filter((ag) => ag && (ag.kind || ag.name))
+      .map((ag) => {
+        const { wins, w5h, w7d } = pickBest(ag);
+        const kind = String(ag.kind || ag.name || "").trim();
+        const normKind = kind.toLowerCase();
+        const name = String(ag.name || ag.kind || "").trim() || kind;
+        const minPct = wins.length
+          ? Math.min(w5h ? Number(w5h.remaining_pct) : 100, w7d ? Number(w7d.remaining_pct) : 100)
+          : 100;
+        const over = Boolean((w5h && w5h.over) || (w7d && w7d.over));
+        const level = (over || minPct < 15) ? "danger" : (minPct <= 30 ? "warn" : "ok");
+        return {
+          kind,
+          normKind,
+          name,
+          shortName: shortProviderName(name, normKind),
+          plan: String(ag.plan || ""),
+          status: String(ag.status || ""),
+          note: String(ag.note || ""),
+          hasWindows: wins.length > 0,
+          w5h,
+          w7d,
+          minPct,
+          over,
+          level,
+          windows: wins,
+          pools: list(ag.pools),
+          raw: ag,
+        };
+      });
 
-    const { wins, w5h, w7d } = pickBest(chosen);
-    const minPct = Math.min(
-      w5h ? Number(w5h.remaining_pct) : 100,
-      w7d ? Number(w7d.remaining_pct) : 100
-    );
-    const over = Boolean((w5h && w5h.over) || (w7d && w7d.over));
-    const level = (over || minPct < 15) ? "danger" : (minPct <= 30 ? "warn" : "ok");
+    if (!providers.length) {
+      return {
+        available: false,
+        windows: [],
+        agents: [],
+        providers: [],
+        prefs,
+        fallbackActive: false,
+        missingPreferredProvider: prefs.primaryProvider !== "auto" ? prefs.primaryProvider : "",
+        costSummary,
+        costDisplay,
+        updatedAt: quotaSnap?.updated_at || "",
+        refreshCooldownSec: Number(quotaSnap?.refresh_cooldown_sec || 0),
+      };
+    }
+
+    const autoChoice = providers.find((p) => p.hasWindows) || null;
+
+    let chosen = autoChoice;
+    let fallbackActive = false;
+    let missingPreferredProvider = "";
+
+    if (prefs.primaryProvider !== "auto") {
+      const preferred = providers.find((p) => p.normKind === prefs.primaryProvider && p.hasWindows);
+      if (preferred) {
+        chosen = preferred;
+      } else {
+        missingPreferredProvider = prefs.primaryProvider;
+        chosen = autoChoice;
+        fallbackActive = Boolean(autoChoice);
+      }
+    }
+
+    if (!chosen) {
+      return {
+        available: false,
+        windows: [],
+        agents,
+        providers,
+        prefs,
+        fallbackActive: false,
+        missingPreferredProvider,
+        costSummary,
+        costDisplay,
+        updatedAt: quotaSnap?.updated_at || "",
+        refreshCooldownSec: Number(quotaSnap?.refresh_cooldown_sec || 0),
+      };
+    }
+
     return {
       available: true,
       primaryKind: chosen.kind,
-      primaryName: chosen.name || chosen.kind,
-      w5h,
-      w7d,
-      minPct,
-      over,
-      level,
-      windows: wins,
+      primaryNormKind: chosen.normKind,
+      primaryName: chosen.name,
+      primaryShortName: chosen.shortName,
+      primaryPlan: chosen.plan,
+      w5h: chosen.w5h,
+      w7d: chosen.w7d,
+      minPct: chosen.minPct,
+      over: chosen.over,
+      level: chosen.level,
+      windows: chosen.windows,
       agents,
+      providers,
+      prefs,
+      fallbackActive,
+      missingPreferredProvider,
+      costSummary,
+      costDisplay,
       updatedAt: quotaSnap?.updated_at || "",
       refreshCooldownSec: Number(quotaSnap?.refresh_cooldown_sec || 0),
     };
   }
 
-  function extractTokenSummary(quotaSnap, entries, nowMs) {
+  function extractTokenSummary(quotaSnap) {
     const tu = quotaSnap?.token_usage || {};
-    const hourlyTurns = new Array(24).fill(0);
-    const now = Number(nowMs || Date.now());
-    const cutoff = now - DAY_MS;
-    for (const e of list(entries)) {
-      const ts = Date.parse(e?.at || "");
-      if (!Number.isFinite(ts) || ts < cutoff || ts > now + 60000) continue;
-      const hr = new Date(ts).getHours();
-      if (hr >= 0 && hr < 24) hourlyTurns[hr]++;
-    }
-    let peakHour = null;
-    let peakCount = 0;
-    for (let h = 0; h < 24; h++) {
-      if (hourlyTurns[h] > peakCount) {
-        peakCount = hourlyTurns[h];
-        peakHour = h;
-      }
-    }
-    const peakWindow = peakHour !== null
-      ? `${String(peakHour).padStart(2, "0")}:00 — ${String((peakHour + 1) % 24).padStart(2, "0")}:00`
-      : "";
     return {
       source: (tu.today_tokens || tu.week_tokens) ? "hub-quota" : "none",
       todayTokens: Number(tu.today_tokens || 0),
@@ -367,9 +654,8 @@
       weekTokens: Number(tu.week_tokens || 0),
       weekInput: 0, weekOutput: 0, weekCache: 0, weekPeak: 0,
       workerOkPct: null, workerP50Sec: null,
-      hourlyTurns,
-      peakHour,
-      peakWindow,
+      hourlyTurns: new Array(24).fill(0),
+      peakHour: null, peakWindow: "",
       models: [], engines: [], daily14: [],
     };
   }
@@ -588,12 +874,13 @@
   }
 
   /**
-   * Compute full normalized pasture domain model from native Collie Hub super + state + quota + timers + identity + peers + allTopicsSnap.
+   * Compute full normalized pasture domain model from super + state + quota + identity + peers + allTopicsSnap.
    */
   function computePastureModel({
     superSnap,
     stateSnap,
     quotaSnap,
+    quotaPrefs,
     timersSnap,
     allTopicsSnap,
     identitySnap,
@@ -604,6 +891,7 @@
     manualPenTopics,
     manualMeadowTopics,
     meadowReleasedAt,
+    customSheepPositions,
     autoPenIdleMs,
     openTopicKey,
     lastReadAt,
@@ -868,7 +1156,7 @@
           agents: [],
           attentionCards: [],
           reviewCards: [],
-          usage: meta?.usage || null,
+          usage: null,
           isFreePasture: key === "__free__",
         });
       }
@@ -1267,6 +1555,7 @@
       archiveTopics,
       autoPennedKeys,
       autoPenIdleMs: effectiveAutoPenMs,
+      customSheepPositions: normalizeCustomSheepPositions(customSheepPositions),
       pens: activePens,
       quietPens,
       allPens,
@@ -1275,8 +1564,8 @@
       attentionCards,
       reviewCards,
       counts,
-      quota: extractPrimaryQuota(quotaSnap),
-      tokens: extractTokenSummary(quotaSnap, superData.entries, now),
+      quota: extractPrimaryQuota(quotaSnap, quotaPrefs),
+      tokens: extractTokenSummary(quotaSnap),
       follow: superData.follow || null,
       recentEntries: list(superData.entries).slice(-8).reverse(),
       tasksSig: superData.tasks_sig || "",
@@ -1336,6 +1625,7 @@
     const manualPenTopics = loadJsonSet(STORAGE_MANUAL_PEN);
     const manualMeadowTopics = loadJsonSet(STORAGE_MANUAL_MEADOW);
     const meadowReleasedAt = loadJsonMap(STORAGE_MEADOW_RELEASED_AT);
+    let customSheepPositions = normalizeCustomSheepPositions(loadJsonMap(STORAGE_SHEEP_POSITIONS));
     const unreadFinishedTopics = loadJsonSet(STORAGE_UNREAD_DONE);
     const lastReadAt = loadJsonMap(STORAGE_LAST_READ);
     const lastReadEntryId = loadJsonMap(STORAGE_LAST_READ_ENTRY);
@@ -1351,6 +1641,7 @@
     let openTopicKey = "";
     let autoPenIdleMs = DEFAULT_AUTO_PEN_IDLE_MS;
     let autoPenUnit = "day";
+    let quotaPrefs = normalizeQuotaPrefs(null);
     try {
       if (storage) {
         const savedAutoPen = storage.getItem(STORAGE_AUTO_PEN_IDLE_MS);
@@ -1361,10 +1652,15 @@
         if (AUTO_PEN_UNITS.some((u) => u.key === savedUnit)) {
           autoPenUnit = savedUnit;
         }
+        const savedQuotaPrefs = storage.getItem(STORAGE_QUOTA_PREFS);
+        if (savedQuotaPrefs) {
+          quotaPrefs = normalizeQuotaPrefs(JSON.parse(savedQuotaPrefs));
+        }
       }
     } catch (_) {
       autoPenIdleMs = DEFAULT_AUTO_PEN_IDLE_MS;
       autoPenUnit = "day";
+      quotaPrefs = normalizeQuotaPrefs(null);
     }
 
     function readMainReadCursorId() {
@@ -1490,10 +1786,63 @@
       manualPenTopics.add(k);
       manualMeadowTopics.delete(k);
       unreadFinishedTopics.delete(k);
+      if (Object.prototype.hasOwnProperty.call(customSheepPositions, k)) {
+        delete customSheepPositions[k];
+        saveJsonMap(STORAGE_SHEEP_POSITIONS, customSheepPositions);
+      }
       saveJsonSet(STORAGE_MANUAL_PEN, manualPenTopics);
       saveJsonSet(STORAGE_MANUAL_MEADOW, manualMeadowTopics);
       saveJsonSet(STORAGE_UNREAD_DONE, unreadFinishedTopics);
       recompute("manual-pen");
+      return true;
+    }
+
+    function getCustomSheepPositions() {
+      const copy = {};
+      for (const [k, v] of Object.entries(customSheepPositions)) {
+        copy[k] = { x: v.x, y: v.y };
+      }
+      return copy;
+    }
+
+    function getCustomSheepPosition(topicKey) {
+      const k = String(topicKey || "").trim();
+      if (!k || !Object.prototype.hasOwnProperty.call(customSheepPositions, k)) return null;
+      const v = customSheepPositions[k];
+      return { x: v.x, y: v.y };
+    }
+
+    function setCustomSheepPosition(topicKey, pos) {
+      const k = String(topicKey || "").trim();
+      if (!k || k === "__free__") return null;
+      const norm = normalizeCustomSheepPosition(pos);
+      if (!norm) return null;
+      customSheepPositions[k] = norm;
+      const keys = Object.keys(customSheepPositions);
+      if (keys.length > MAX_CUSTOM_SHEEP_POSITIONS) {
+        for (const oldKey of keys.slice(0, keys.length - MAX_CUSTOM_SHEEP_POSITIONS)) {
+          delete customSheepPositions[oldKey];
+        }
+      }
+      saveJsonMap(STORAGE_SHEEP_POSITIONS, customSheepPositions);
+      recompute("sheep-position");
+      return { x: norm.x, y: norm.y };
+    }
+
+    function clearCustomSheepPosition(topicKey) {
+      const k = String(topicKey || "").trim();
+      if (!k || !Object.prototype.hasOwnProperty.call(customSheepPositions, k)) return false;
+      delete customSheepPositions[k];
+      saveJsonMap(STORAGE_SHEEP_POSITIONS, customSheepPositions);
+      recompute("sheep-position-reset");
+      return true;
+    }
+
+    function clearAllCustomSheepPositions() {
+      if (!Object.keys(customSheepPositions).length) return false;
+      customSheepPositions = {};
+      saveJsonMap(STORAGE_SHEEP_POSITIONS, customSheepPositions);
+      recompute("sheep-position-reset-all");
       return true;
     }
 
@@ -1508,6 +1857,22 @@
       saveJsonMap(STORAGE_MEADOW_RELEASED_AT, meadowReleasedAt);
       recompute("manual-meadow");
       return true;
+    }
+
+    function getQuotaPrefs() {
+      return { ...quotaPrefs };
+    }
+
+    function setQuotaPrefs(patch) {
+      const merged = (patch && typeof patch === "object")
+        ? { ...quotaPrefs, ...patch }
+        : { ...quotaPrefs };
+      quotaPrefs = normalizeQuotaPrefs(merged);
+      try {
+        if (storage) storage.setItem(STORAGE_QUOTA_PREFS, JSON.stringify(quotaPrefs));
+      } catch (_) {}
+      recompute("quota-prefs");
+      return { ...quotaPrefs };
     }
 
     function getAutoPenIdleMs() {
@@ -1678,7 +2043,8 @@
       const pSig = m.pens.map(p => `${p.key}:${p.state}:${p.agents.length}:${p.attentionTotal}:${p.hasWaitingTimer ? 1 : 0}:${p.timerCount || 0}:${p.pinned ? 1 : 0}`).join("|");
       const mSig = m.machines.map(x => `${x.id}:${x.online ? 1 : 0}`).join("|");
       const peerSig = list(m.peers).map(p => `${p.id}:${p.online ? 1 : 0}:${p.status}`).join("|");
-      return pSig + "#" + mSig + "#" + peerSig;
+      const posSig = Object.entries(m.customSheepPositions || {}).sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}:${v.x},${v.y}`).join("|");
+      return pSig + "#" + mSig + "#" + peerSig + "#" + posSig;
     }
 
     function recompute(reason) {
@@ -1692,6 +2058,7 @@
         superSnap: state.superSnap,
         stateSnap: state.stateSnap,
         quotaSnap: state.quotaSnap,
+        quotaPrefs,
         timersSnap: state.timersSnap,
         allTopicsSnap: state.allTopicsSnap,
         identitySnap: state.identitySnap,
@@ -1702,6 +2069,7 @@
         manualPenTopics,
         manualMeadowTopics,
         meadowReleasedAt,
+        customSheepPositions,
         autoPenIdleMs,
         openTopicKey,
         lastReadAt,
@@ -1786,6 +2154,7 @@
           superSnap: state.superSnap,
           stateSnap: state.stateSnap,
           quotaSnap: state.quotaSnap,
+          quotaPrefs,
           timersSnap: state.timersSnap,
           allTopicsSnap: state.allTopicsSnap,
           identitySnap: state.identitySnap,
@@ -1796,6 +2165,7 @@
           manualPenTopics,
           manualMeadowTopics,
           meadowReleasedAt,
+          customSheepPositions,
           autoPenIdleMs,
           openTopicKey,
           lastReadAt,
@@ -2066,13 +2436,24 @@
       }
       if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
         window.addEventListener("storage", (ev) => {
-          if (ev && (ev.key === MAIN_READ_CURSOR_KEY || ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === STORAGE_AUTO_PEN_UNIT || ev.key === null)) {
+          if (ev && (ev.key === MAIN_READ_CURSOR_KEY || ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === STORAGE_AUTO_PEN_UNIT || ev.key === STORAGE_QUOTA_PREFS || ev.key === STORAGE_SHEEP_POSITIONS || ev.key === null)) {
             if ((ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === null) && storage) {
               autoPenIdleMs = normalizeAutoPenIdleMs(storage.getItem(STORAGE_AUTO_PEN_IDLE_MS));
             }
             if ((ev.key === STORAGE_AUTO_PEN_UNIT || ev.key === null) && storage) {
               const u = storage.getItem(STORAGE_AUTO_PEN_UNIT);
               autoPenUnit = AUTO_PEN_UNITS.some((x) => x.key === u) ? u : "day";
+            }
+            if ((ev.key === STORAGE_QUOTA_PREFS || ev.key === null) && storage) {
+              try {
+                const rawQp = storage.getItem(STORAGE_QUOTA_PREFS);
+                quotaPrefs = normalizeQuotaPrefs(rawQp ? JSON.parse(rawQp) : null);
+              } catch (_) {
+                quotaPrefs = normalizeQuotaPrefs(null);
+              }
+            }
+            if ((ev.key === STORAGE_SHEEP_POSITIONS || ev.key === null) && storage) {
+              customSheepPositions = normalizeCustomSheepPositions(loadJsonMap(STORAGE_SHEEP_POSITIONS));
             }
             recompute("main-read-cursor");
           }
@@ -2102,6 +2483,13 @@
       getResolvedChoices,
       sendTopicToPen,
       releaseTopicToMeadow,
+      getCustomSheepPositions,
+      getCustomSheepPosition,
+      setCustomSheepPosition,
+      clearCustomSheepPosition,
+      clearAllCustomSheepPositions,
+      getQuotaPrefs,
+      setQuotaPrefs,
       getAutoPenIdleMs,
       getAutoPenUnit,
       setAutoPenIdleMs,
@@ -2475,7 +2863,11 @@
     STORAGE_LAST_READ_ENTRY,
     STORAGE_UNREAD_DONE,
     STORAGE_PEER_LAST_READ,
+    STORAGE_QUOTA_PREFS,
+    STORAGE_SHEEP_POSITIONS,
     MAIN_READ_CURSOR_KEY,
+    COST_MASK_TEXT,
+    DEFAULT_QUOTA_PREFS,
     MINUTE_MS,
     HOUR_MS,
     DAY_MS,
@@ -2508,6 +2900,15 @@
     classifyWorker,
     resolvePendingEntryId,
     classifyPending,
+    normalizeCustomSheepPosition,
+    normalizeCustomSheepPositions,
+    normalizeQuotaPrefs,
+    formatCurrencyAmount,
+    parseQuotaCostFromNote,
+    redactCostNote,
+    normalizeQuotaCost,
+    formatQuotaCostSummary,
+    shortProviderName,
     extractPrimaryQuota,
     extractTokenSummary,
     isPeerOnline,

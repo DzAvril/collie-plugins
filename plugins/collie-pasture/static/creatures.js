@@ -90,64 +90,25 @@
   }
 
   /**
-   * Draw a fluttering amber flag held beside an attention-seeking Topic Sheep!
-   */
-  function drawAmberFlag(ctx, fx, fy, sc, clock, count) {
-    const wave = Math.sin(clock * 6.2) * 3.0 * sc;
-    const wave2 = Math.cos(clock * 5.0) * 2.0 * sc;
-    const poleH = 44 * sc;
-    ctx.save();
-    ctx.strokeStyle = "#6e4c2a";
-    ctx.lineWidth = Math.max(1.8, 2.3 * sc);
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.moveTo(fx, fy);
-    ctx.lineTo(fx + 2 * sc, fy - poleH);
-    ctx.stroke();
-
-    const topX = fx + 2 * sc;
-    const topY = fy - poleH;
-    const flagW = 28 * sc;
-    const flagH = 18 * sc;
-    ctx.fillStyle = "#e37e22";
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = Math.max(1.2, 1.5 * sc);
-    ctx.beginPath();
-    ctx.moveTo(topX, topY);
-    ctx.quadraticCurveTo(topX + flagW * 0.55, topY - 2 * sc + wave * 0.4, topX + flagW, topY + 2 * sc + wave);
-    ctx.lineTo(topX + flagW * 0.82, topY + flagH * 0.5 + wave2);
-    ctx.lineTo(topX + flagW, topY + flagH + wave * 0.7);
-    ctx.quadraticCurveTo(topX + flagW * 0.5, topY + flagH - 1 * sc + wave2 * 0.5, topX, topY + flagH);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = "#ffffff";
-    ctx.font = `700 ${Math.round(10.5 * clamp(sc, 0.82, 1.08))}px "JetBrains Mono", sans-serif`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(count > 1 ? String(count) : "!", topX + flagW * 0.44, topY + flagH * 0.52 + wave * 0.25);
-    ctx.restore();
-  }
-
-  /**
    * Draw a neat slate-blue mini alarm clock badge above a napping scheduled Topic Sheep.
    */
-  function drawMiniAlarmClock(ctx, cx, cy, sc, clock) {
+  function drawMiniAlarmClock(ctx, cx, cy, sc, clock, skinScene) {
     const r = 8.5 * sc;
     const ring = Math.sin(clock * 2.4) * 0.06;
+    const bodyCol = (skinScene && skinScene.clockColor) || "#3f7196";
+    const trimCol = (skinScene && skinScene.clockTrim) || "#4d7ea3";
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(ring);
-    ctx.fillStyle = "#4d7ea3";
-    ctx.strokeStyle = "#ffffff";
+    ctx.fillStyle = trimCol;
+    ctx.strokeStyle = (skinScene && skinScene.foliageStyle === "shanshui") ? "#faf5ea" : "#ffffff";
     ctx.lineWidth = 1.4 * sc;
     ctx.beginPath();
     ctx.arc(-r * 0.68, -r * 0.72, r * 0.36, 0, Math.PI * 2);
     ctx.arc(r * 0.68, -r * 0.72, r * 0.36, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = "#3f7196";
+    ctx.fillStyle = bodyCol;
     ctx.beginPath();
     ctx.arc(0, 0, r, 0, Math.PI * 2);
     ctx.fill();
@@ -169,14 +130,14 @@
   }
 
   /**
-   * Draw a hand-painted Topic Sheep using the 2x4 sprite sheet (or sheep-rest.webp when napping).
+   * Draw a hand-painted Topic Sheep using the 2x4 sprite sheet (or sheep-rest.png when napping).
    * Row 0 = SE (mirror = SW), Row 1 = NE (mirror = NW). Pure drawImage, strict 60fps!
    */
   function drawTopicSheep(ctx, opts) {
     const {
       x, y, scale, dir, pose, gaitFrame, clock, phase,
       assets, nightAlpha, attentionCount, showClock,
-      isSelected, isHovered, selectRingColor,
+      isSelected, isHovered, selectRingColor, topicKey, sheetKey: explicitSheetKey,
     } = opts;
 
     const sc = scale || 1;
@@ -184,6 +145,13 @@
     const isBack = dir === "NE" || dir === "NW";
     const flipX = isRight ? 1 : -1;
     const isNight = (nightAlpha || 0) > 0.5;
+    const skinCfg = assets && typeof assets.getSkinConfig === "function" ? assets.getSkinConfig() : null;
+    const skinScene = skinCfg ? skinCfg.scene : null;
+    const skinId = (assets && typeof assets.getSkinId === "function" ? assets.getSkinId() : null) || (skinCfg && skinCfg.id) || "pasture";
+    const sheepSpec = (skinCfg && skinCfg.sheep) || null;
+    const sheetLayout = (sheepSpec && sheepSpec.sheetLayout) || "quadruped";
+    const isBipedal = sheetLayout === "bipedal-2x4";
+    const isSingleSprite = sheetLayout === "single";
 
     const isMoving = pose === "walk" || pose === "trot";
     const isNap = pose === "nap";
@@ -191,24 +159,115 @@
     const isGraze = pose === "graze";
     const isAttn = pose === "attention";
 
-    // Subtle natural breathing (±1.5%) when standing/resting, crisp 4-frame stride when moving
+    // Subtle natural breathing (±1.5%) when standing/resting, crisp stride when moving
     const breathScaleY = isMoving ? 1.0 : (1 + Math.sin(clock * 2.2 + (phase || 0)) * 0.015);
-    const drawSize = SHEEP_BASE_H * sc;
+    const baseHeight = Number(sheepSpec && sheepSpec.baseHeight) || (isBipedal ? 124 : SHEEP_BASE_H);
+    const drawSize = baseHeight * sc;
 
-    // 1. Soft radial-gradient ground contact shadow beneath hooves (strictly scaled by depthScale)
-    const shadowRx = ((isNap || isLie) ? 39 : 42) * sc;
-    const shadowRy = ((isNap || isLie) ? 12.5 : 14) * sc;
+    // 1. Soft radial-gradient ground contact shadow beneath hooves/feet (strictly scaled by depthScale)
+    const restShadowRx = Number(sheepSpec && sheepSpec.shadowRxRest) || (isBipedal ? 35 : 39);
+    const walkShadowRx = Number(sheepSpec && sheepSpec.shadowRx) || (isBipedal ? 31 : 42);
+    const shadowRx = ((isNap || isLie || (isBipedal && isGraze)) ? restShadowRx : walkShadowRx) * sc;
+    const shadowRy = (Number(sheepSpec && sheepSpec.shadowRy) || (isBipedal ? 10.5 : ((isNap || isLie) ? 12.5 : 14))) * sc;
     drawContactShadow(ctx, x, y - 3 * sc, shadowRx, shadowRy, nightAlpha);
 
     if (isSelected || isHovered) {
       drawHoverFocusRing(ctx, x, y - 2 * sc, shadowRx * 1.04, shadowRy * 1.08, isSelected ? (selectRingColor || "#37a368") : "rgba(255, 250, 224, 0.92)", clock);
     }
 
-    let topY = y - drawSize * 0.78;
-    let hitW = drawSize * 0.88;
-    let hitH = drawSize * 0.84;
+    const anchorYRatio = Number(sheepSpec && sheepSpec.anchorY) || (isBipedal ? 0.90 : 0.78);
+    const restAnchorYRatio = Number(sheepSpec && sheepSpec.restAnchorY) || (isBipedal ? 0.79 : 0.78);
+    const hitWRatio = Number(sheepSpec && sheepSpec.hitWidthRatio) || (isBipedal ? 0.78 : 0.88);
+    const hitHRatio = Number(sheepSpec && sheepSpec.hitHeightRatio) || (isBipedal ? 0.90 : 0.84);
+    const restHitHRatio = Number(sheepSpec && sheepSpec.restHitHeightRatio) || (isBipedal ? 0.80 : 0.84);
+    const runBobAmp = Number(sheepSpec && sheepSpec.runBob) || (isBipedal ? 2.4 : 0);
 
-    if (isNap && assets) {
+    let topY = y - drawSize * anchorYRatio;
+    let hitW = drawSize * hitWRatio;
+    let hitH = drawSize * hitHRatio;
+
+    // Resolve multi-character cast sheetKey when skin defines sheep.characters
+    const charInfo = (!explicitSheetKey && global.ColliePastureSprites && typeof global.ColliePastureSprites.resolveSkinSheepCharacter === "function")
+      ? global.ColliePastureSprites.resolveSkinSheepCharacter(skinId, topicKey)
+      : null;
+
+    if (isSingleSprite && assets) {
+      // Low-barrier DIY single-image sheep/character sprite (supports optional multi-character cast too!)
+      const singleKey = explicitSheetKey || (charInfo && charInfo.sheetKey) || (sheepSpec && sheepSpec.sprite ? "sheep-single" : "sheep-sheet");
+      const img = assets.getBakedImage(singleKey, "none", isNight) || assets.getBakedImage("sheep-graze", "none", isNight);
+      if (img) {
+        const iw = img.naturalWidth || img.width || 1;
+        const ih = img.naturalHeight || img.height || 1;
+        const sh = drawSize * ((isNap || isLie) ? 0.86 : 1.0);
+        const sw = sh * (iw / ih);
+        const bobY = isMoving ? (-Math.abs(Math.sin((gaitFrame || 0) * Math.PI * 0.5)) * (runBobAmp || 3.2) * sc) : 0;
+        const tilt = isGraze
+          ? Math.sin(clock * 3.8 + (phase || 0)) * 0.03
+          : (isAttn ? Math.sin(clock * 3.4 + (phase || 0)) * 0.024 : 0);
+        ctx.save();
+        ctx.translate(x, y + bobY);
+        ctx.scale(flipX, breathScaleY);
+        if (tilt) ctx.rotate(tilt);
+        ctx.drawImage(img, -sw * 0.50, -sh * 0.92, sw, sh);
+        ctx.restore();
+        topY = y - sh * anchorYRatio;
+        hitW = Math.max(sw * hitWRatio, drawSize * 0.56);
+        hitH = sh * hitHRatio;
+      }
+    } else if (isBipedal && assets) {
+      // Upright bipedal 2x4 character sprite sheets:
+      // Row 0 Col 0..3 = SE front-right stand/4-frame walk; Row 1 Col 0..1 = NE back-right walk;
+      // Row 1 Col 2 = sitting/resting awake; Row 1 Col 3 = napping/sleeping eyes shut.
+      const sheetKey = explicitSheetKey || (charInfo && charInfo.sheetKey) || "sheep-sheet";
+      const sheet = assets.getBakedImage(sheetKey, "none", isNight) || assets.getBakedImage("sheep-sheet", "none", isNight);
+      if (sheet) {
+        let row = 0;
+        let col = 0;
+        let tilt = 0;
+        let bobY = 0;
+        if (isNap) {
+          row = 1;
+          col = 3;
+        } else if (isLie || isGraze) {
+          row = 1;
+          col = 2;
+          tilt = isGraze
+            ? Math.sin(clock * 3.8 + (phase || 0)) * 0.024
+            : Math.sin(clock * 1.6 + (phase || 0)) * 0.012;
+        } else if (isMoving) {
+          if (isBack) {
+            row = 1;
+            col = (((Math.floor(gaitFrame || 0) % 2) + 2) % 2);
+          } else {
+            row = 0;
+            col = (((Math.floor(gaitFrame || 0) % 4) + 4) % 4);
+          }
+          bobY = -Math.abs(Math.sin((gaitFrame || 0) * Math.PI * 0.5)) * runBobAmp * sc;
+        } else {
+          row = 0;
+          col = 0;
+          if (isAttn) tilt = Math.sin(clock * 3.4 + (phase || 0)) * 0.022;
+        }
+        const sx = col * SHEET_CELL;
+        const sy = row * SHEET_CELL;
+        ctx.save();
+        ctx.translate(x, y + bobY);
+        ctx.scale(flipX, breathScaleY);
+        if (tilt) ctx.rotate(tilt);
+        ctx.drawImage(
+          sheet,
+          sx, sy, SHEET_CELL, SHEET_CELL,
+          -drawSize * SHEET_ANCHOR_X,
+          -drawSize * SHEET_ANCHOR_Y,
+          drawSize,
+          drawSize
+        );
+        ctx.restore();
+        topY = y - drawSize * ((isNap || isLie || isGraze) ? restAnchorYRatio : anchorYRatio);
+        hitW = drawSize * hitWRatio;
+        hitH = drawSize * ((isNap || isLie || isGraze) ? restHitHRatio : hitHRatio);
+      }
+    } else if (isNap && assets) {
       // Curled-up eyes-closed sleeping sheep sprite (scheduled timers): physical body width ~90px*sc
       const restImg = assets.getBakedImage("sheep-rest", "none", isNight);
       if (restImg) {
@@ -295,18 +354,15 @@
           drawSize
         );
         ctx.restore();
-        topY = y - drawSize * (isAttn ? 0.94 : 0.78);
+        topY = y - drawSize * 0.78;
         hitW = drawSize * 0.88;
         hitH = drawSize * 0.84;
       }
     }
 
-    // State-specific props (amber flag for attention, mini alarm clock for windmill scheduled topics)
-    if (isAttn) {
-      drawAmberFlag(ctx, x + flipX * 26 * sc, y - 42 * sc, sc, clock, attentionCount || 1);
-      topY = Math.min(topY, y - 92 * sc);
-    } else if (isNap && showClock) {
-      drawMiniAlarmClock(ctx, x + flipX * 26 * sc, y - 48 * sc, sc, clock);
+    // State-specific props (mini alarm clock for windmill scheduled topics; pending attention uses the pill/head corner `!` badge)
+    if (isNap && showClock) {
+      drawMiniAlarmClock(ctx, x + flipX * 26 * sc, y - 48 * sc, sc, clock, skinScene);
     }
 
     return { topY, width: hitW, height: hitH };
@@ -330,30 +386,60 @@
 
     const isRun = pose === "run";
     const isSleep = pose === "sleep";
+    const skinCfg = assets && typeof assets.getSkinConfig === "function" ? assets.getSkinConfig() : null;
+    const petSpec = (skinCfg && skinCfg.pet) || null;
+    const petLayout = (petSpec && petSpec.sheetLayout) || "sheet-2x4";
+    const isSinglePet = petLayout === "single" && Boolean(petSpec && petSpec.sprite);
+    const baseHeight = Number(petSpec && petSpec.baseHeight) || PET_BASE_H;
+    const sleepHeight = Number(petSpec && petSpec.sleepHeight) || 74;
+    const anchorYRatio = Number(petSpec && petSpec.anchorY) || 0.82;
+    const hitWRatio = Number(petSpec && petSpec.hitWidthRatio) || 0.92;
+    const hitHRatio = Number(petSpec && petSpec.hitHeightRatio) || 0.86;
+    const runBobAmp = Number(petSpec && petSpec.runBob) || 0;
 
     const breathScaleY = isRun ? 1.0 : (1 + Math.sin(clock * 2.4) * 0.015);
-    const drawSize = PET_BASE_H * sc;
+    const drawSize = baseHeight * sc;
 
     // 1. Soft radial-gradient ground contact shadow beneath paws (zero hard black disc!)
-    const shadowRx = (isSleep ? 48 : 52) * sc;
-    const shadowRy = (isSleep ? 15 : 16) * sc;
+    const shadowRx = (isSleep ? (Number(petSpec && petSpec.shadowRxSleep) || 48) : (Number(petSpec && petSpec.shadowRx) || 52)) * sc;
+    const shadowRy = (isSleep ? (Number(petSpec && petSpec.shadowRySleep) || 15) : (Number(petSpec && petSpec.shadowRy) || 16)) * sc;
     drawContactShadow(ctx, x, y - 3 * sc, shadowRx, shadowRy, nightAlpha);
 
     if (isSelected || isHovered) {
       drawHoverFocusRing(ctx, x, y - 2 * sc, shadowRx * 1.04, shadowRy * 1.08, isSelected ? (selectRingColor || "#37a368") : "rgba(255, 250, 224, 0.92)", clock);
     }
 
-    let topY = y - drawSize * 0.80;
-    let hitW = drawSize * 0.92;
-    let hitH = drawSize * 0.86;
+    let topY = y - drawSize * anchorYRatio;
+    let hitW = drawSize * hitWRatio;
+    let hitH = drawSize * hitHRatio;
+
+    if (isSinglePet && assets) {
+      const skinId = typeof assets.getSkinId === "function" ? assets.getSkinId() : undefined;
+      const coatCfg = global.ColliePastureSprites ? global.ColliePastureSprites.getCoatConfig(coatId, skinId) : { filter: "none" };
+      const img = assets.getBakedImage("pet-single", coatCfg.filter, isNight);
+      if (img) {
+        const iw = img.naturalWidth || img.width || 1;
+        const ih = img.naturalHeight || img.height || 1;
+        const sh = (isSleep ? sleepHeight : baseHeight) * sc;
+        const sw = sh * (iw / ih);
+        const runBob = isRun ? (-Math.abs(Math.sin((gaitFrame || 0) * Math.PI * 0.5)) * (runBobAmp || 3.0) * sc) : 0;
+        ctx.save();
+        ctx.translate(x, y + runBob);
+        ctx.scale(flipX, breathScaleY);
+        ctx.drawImage(img, -sw * 0.50, -sh * 0.92, sw, sh);
+        ctx.restore();
+        return { topY: y - sh * anchorYRatio, width: Math.max(sw * hitWRatio, drawSize * 0.6), height: sh * hitHRatio };
+      }
+    }
 
     if (isSleep && assets) {
-      const coatCfg = global.ColliePastureSprites ? global.ColliePastureSprites.getCoatConfig(coatId) : { filter: "none" };
+      const skinId = typeof assets.getSkinId === "function" ? assets.getSkinId() : undefined;
+      const coatCfg = global.ColliePastureSprites ? global.ColliePastureSprites.getCoatConfig(coatId, skinId) : { filter: "none" };
       const sleepImg = assets.getBakedImage("collie-sleep", coatCfg.filter, isNight);
       if (sleepImg) {
         const iw = sleepImg.naturalWidth || sleepImg.width || 1;
         const ih = sleepImg.naturalHeight || sleepImg.height || 1;
-        const sh = 74 * sc;
+        const sh = sleepHeight * sc;
         const sw = sh * (iw / ih);
         ctx.save();
         ctx.translate(x, y);
@@ -371,8 +457,9 @@
         const col = isRun ? (((Math.floor(gaitFrame || 0) % 4) + 4) % 4) : 0;
         const sx = col * SHEET_CELL;
         const sy = row * SHEET_CELL;
+        const runBob = (runBobAmp > 0 && isRun) ? (-Math.abs(Math.sin((gaitFrame || 0) * Math.PI * 0.5)) * runBobAmp * sc) : 0;
         ctx.save();
-        ctx.translate(x, y);
+        ctx.translate(x, y + runBob);
         ctx.scale(flipX, breathScaleY);
         ctx.drawImage(
           sheet,
@@ -383,9 +470,9 @@
           drawSize
         );
         ctx.restore();
-        topY = y - drawSize * 0.82;
-        hitW = drawSize * 0.92;
-        hitH = drawSize * 0.86;
+        topY = y - drawSize * anchorYRatio;
+        hitW = drawSize * hitWRatio;
+        hitH = drawSize * hitHRatio;
       }
     }
 
@@ -429,7 +516,7 @@
   }
 
   const MAX_ECO_PARTICLES = 40;
-  const ECO_KINDS = Object.freeze(new Set(["butterfly", "dandelion", "gold-dust", "mist", "rain", "ripple", "firefly", "snow"]));
+  const ECO_KINDS = Object.freeze(new Set(["butterfly", "dandelion", "gold-dust", "mist", "rain", "ripple", "firefly", "snow", "leaf"]));
 
   const WEATHER_ECO_SPECS = Object.freeze({
     clear:        { maxEco: 12, butterflies: 3, dandelions: 7 },

@@ -35,6 +35,12 @@
     cpu:     ['M5 5h14v14H5Z', 'M9 9h6v6H9Z', 'M9 2v3', 'M15 2v3', 'M9 19v3', 'M15 19v3', 'M2 9h3', 'M2 15h3', 'M19 9h3', 'M19 15h3'],
     pin:     ['M12 17v5', 'M9 11V4h6v7l3 3H6Z'],
     spark:   ['M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8Z'],
+    eye:     ['M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z', 'M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z'],
+    eyeOff:  ['M3 3l18 18', 'M10.6 10.6a2.5 2.5 0 0 0 3.5 3.5', 'M9.9 5.2A10.4 10.4 0 0 1 12 5c6.5 0 10 7 10 7a16.7 16.7 0 0 1-3.2 4.3', 'M6.6 6.6C4 8.4 2 12 2 12s3.5 7 10 7c1.6 0 3.1-.4 4.4-1'],
+    edit:    ['M12 20h9', 'M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z'],
+    close:   ['M6 6l12 12', 'M18 6L6 18'],
+    sendUp:  ['M12 19V5', 'M5 12l7-7 7 7'],
+    chevDown:['M7 10l5 5 5-5'],
   };
 
   function svgIcon(name, size) {
@@ -104,11 +110,13 @@
     );
     if (isStillPending) return null;
 
-    // 1. Canonical Collie Hub field: entry.pick = { state: "picked"|"custom"|"dismissed", text, at, in_place }
+    // 1. Canonical Collie Hub field: entry.pick = { state: "picked"|"custom"|"dismissed"|"superseded"|"receded", text, at, in_place }
     if (entry.pick && typeof entry.pick === "object" && (entry.pick.state || entry.pick.text)) {
       const txt = String(entry.pick.text || "").trim();
       const st = String(entry.pick.state || (txt ? "picked" : "dismissed"));
-      return { state: st, text: txt, at: String(entry.pick.at || "") };
+      if (st !== "receded") {
+        return { state: st, text: txt, at: String(entry.pick.at || "") };
+      }
     }
 
     // 2. Compatible alternative fields: picked / choice / chosen / answered
@@ -168,17 +176,157 @@
 
   function buildDecisionReceiptEl(decision) {
     if (!decision) return null;
-    const bar = el("div", "decision-picked-bar" + (decision.state === "dismissed" ? " is-dismissed" : ""));
+    const isMuted = decision.state === "dismissed" || decision.state === "superseded";
+    const isCustom = decision.state === "custom";
+    const bar = el("div", "decision-picked-bar" + (isMuted ? " is-dismissed" : "") + (isCustom ? " is-custom" : ""));
     const pill = el("span", "decision-picked-pill");
     if (decision.state === "picked" && decision.text) {
       pill.textContent = `✓ 已选择：${decision.text}`;
     } else if (decision.state === "custom" && decision.text) {
-      pill.textContent = `✓ 已回复：${decision.text}`;
+      pill.textContent = `✓ 已补充：${decision.text}`;
+    } else if (decision.state === "custom") {
+      pill.textContent = "✓ 已文字回复";
+    } else if (decision.state === "superseded") {
+      pill.textContent = "已被新选项顶替";
     } else {
       pill.textContent = "已收起";
     }
     bar.append(pill);
     return bar;
+  }
+
+  /**
+   * Select chronological entries shown in the topic chat feed:
+   * always includes the most recent `limit` entries PLUS any earlier entry that still has an active
+   * pending decision (or was resolved in the current open view), so original pending bubbles always
+   * render inline in the feed without needing a duplicate bottom card.
+   */
+  function selectShownTopicEntries(entries, pendingIds, limit, keepIds) {
+    const list = Array.isArray(entries) ? entries : [];
+    const maxRecent = Number(limit) > 0 ? Number(limit) : 16;
+    if (list.length <= maxRecent) return list.slice();
+    const startIdx = list.length - maxRecent;
+    const hasId = (col, id) => {
+      if (!col || !id) return false;
+      if (col instanceof Set) return col.has(id);
+      if (Array.isArray(col)) return col.includes(id);
+      return false;
+    };
+    const olderPinned = [];
+    for (let i = 0; i < startIdx; i++) {
+      const e = list[i];
+      const eid = e && e.id ? String(e.id).trim() : "";
+      if (eid && (hasId(pendingIds, eid) || hasId(keepIds, eid))) {
+        olderPinned.push(e);
+      }
+    }
+    if (!olderPinned.length) return list.slice(startIdx);
+    return [...olderPinned, ...list.slice(startIdx)];
+  }
+
+  /**
+   * Compute visibility & copy for the compact single-line floating pending banner
+   * anchored at the bottom of the topic popover when one or more pending original
+   * message bubbles have scrolled out of the visible message list viewport.
+   * Never duplicates any message body text.
+   */
+  function computePendingFloatState(scrollerRect, targets) {
+    const empty = {
+      visible: false,
+      count: 0,
+      attentionCount: 0,
+      reviewCount: 0,
+      direction: "up",
+      targetEntryId: "",
+      offscreenIds: [],
+      label: "",
+    };
+    if (!scrollerRect || !Array.isArray(targets) || targets.length === 0) return empty;
+    const sTop = Number(scrollerRect.top);
+    const sBottom = Number(scrollerRect.bottom);
+    if (!Number.isFinite(sTop) || !Number.isFinite(sBottom) || sBottom <= sTop + 4) return empty;
+
+    const EDGE_PAD = 8;
+    const offscreen = [];
+    for (const t of targets) {
+      if (!t || !t.entryId) continue;
+      const r = t.decisionRect || t.rect;
+      if (!r) continue;
+      const rTop = Number(r.top);
+      const rBottom = Number(r.bottom);
+      if (!Number.isFinite(rTop) || !Number.isFinite(rBottom) || rBottom <= rTop) continue;
+      const above = rBottom <= sTop + EDGE_PAD;
+      const below = rTop >= sBottom - EDGE_PAD;
+      if (above || below) {
+        offscreen.push({
+          entryId: String(t.entryId),
+          isAttention: t.isAttention !== false,
+          direction: above ? "up" : "down",
+        });
+      }
+    }
+    if (!offscreen.length) return empty;
+
+    const offAttn = offscreen.filter((x) => x.isAttention);
+    const offRev = offscreen.filter((x) => !x.isAttention);
+    const primaryList = offAttn.length ? offAttn : offRev;
+    const primary = primaryList[0];
+    const arrow = primary.direction === "down" ? "↓" : "↑";
+    const count = primaryList.length;
+    const label = offAttn.length
+      ? `待你拍板（${count} 条）· ${arrow} 定位去拍板`
+      : `未勾选便签（${count} 条）· ${arrow} 定位查看`;
+
+    return {
+      visible: true,
+      count,
+      attentionCount: offAttn.length,
+      reviewCount: offRev.length,
+      direction: primary.direction,
+      targetEntryId: primary.entryId,
+      offscreenIds: primaryList.map((x) => x.entryId),
+      label,
+    };
+  }
+
+  function isInlineNoteCancelKey(ev) {
+    if (!ev) return false;
+    if (ev.isComposing || ev.keyCode === 229) return false;
+    return ev.key === "Escape";
+  }
+
+  /**
+   * Compute native Collie-style dispatch pill copy & override state for the whistle composer
+   * (1:1 aligned with Collie web/js/06-collie-asks-compose.js updateDispatchBar).
+   */
+  function formatWhistleDispatchPill({ expanded, defaultMachineId, machineId, machineName, kind, topic } = {}) {
+    const cleanMachine = String(machineId || "").trim();
+    const defMachine = String(defaultMachineId || "").trim();
+    const cleanKind = String(kind || "").trim();
+    const cleanTopic = String(topic || "").trim();
+    const machineChanged = cleanMachine !== defMachine;
+    const kindChanged = Boolean(cleanKind);
+    const topicChanged = Boolean(cleanTopic);
+    const hasOverride = machineChanged || kindChanged || topicChanged;
+    const KIND_LABELS = { claude: "Claude", codex: "Codex", agy: "Antigravity", cursor: "Cursor" };
+    const parts = [];
+    if (machineChanged) parts.push(String(machineName || cleanMachine));
+    if (kindChanged) parts.push(KIND_LABELS[cleanKind] || cleanKind);
+    if (topicChanged) parts.push(`#${cleanTopic}`);
+    let label = "派活 · 默认";
+    if (expanded) {
+      label = hasOverride ? "本次派活" : "派活";
+    } else if (hasOverride) {
+      label = `本次 · ${parts.join(" · ")}`;
+    }
+    return {
+      hasOverride,
+      machineChanged,
+      kindChanged,
+      topicChanged,
+      parts,
+      label,
+    };
   }
 
   /**
@@ -419,8 +567,8 @@
     "input", "textarea", "select", "button", "[contenteditable]",
     ".sel-quote-pop", ".sel-quote-bar", ".re-draft",
     ".popover-head", ".popover-foot", ".popover-resize-handle",
-    ".chat-msg-head", ".chat-msg-re", ".chat-msg-pending-bar", ".decision-picked-bar",
-    ".topic-pending-wrap", ".exec-details", ".rename-bar", ".unread-divider",
+    ".chat-msg-head", ".chat-msg-re", ".chat-msg-pending-bar", ".chat-msg-decision-wrap", ".decision-picked-bar",
+    ".pending-float-bar", ".topic-pending-wrap", ".exec-details", ".rename-bar", ".unread-divider",
     ".md-gallery", ".md-thumb-btn", ".md-file-chips",
   ].join(", ");
 
@@ -799,6 +947,10 @@
     let selQuoteActiveTarget = null;
     let selQuoteDismissedKey = "";
     let selQuotePointerDown = false;
+
+    // Inline 「补充一句」 decision note state (1:1 aligned with Collie native web/js/06-collie-asks-compose.js)
+    const inlineDecisionDrafts = new Map(); // entryId -> draft string
+    let openInlineDecisionId = null;
     let selQuoteTouchTimer = 0;
     let selQuoteEvalRAF = 0;
 
@@ -1219,6 +1371,9 @@
         } else {
           bodyEl.scrollTop = target;
         }
+        if (penDomState && typeof penDomState.syncPendingFloatBar === "function") {
+          penDomState.syncPendingFloatBar();
+        }
       };
       setOnce();
       if (cfg.settle && typeof requestAnimationFrame === "function") {
@@ -1241,6 +1396,9 @@
         selQuoteActiveTarget = null;
       }
       if (!bodyEl || !penDomState) return;
+      if (typeof penDomState.syncPendingFloatBar === "function") {
+        penDomState.syncPendingFloatBar();
+      }
       if (Date.now() < programmaticScrollGuard) return;
       const distFromBottom = Number(bodyEl.scrollHeight || 0) - Number(bodyEl.scrollTop || 0) - Number(bodyEl.clientHeight || 0);
       penDomState.stickToBottom = distFromBottom < 48;
@@ -1248,6 +1406,11 @@
 
     if (bodyEl && typeof bodyEl.addEventListener === "function") {
       bodyEl.addEventListener("scroll", syncStickToBottomOnScroll, { passive: true });
+      bodyEl.addEventListener("scrollend", () => {
+        if (penDomState && typeof penDomState.onScrollEnd === "function") {
+          penDomState.onScrollEnd();
+        }
+      }, { passive: true });
       bodyEl.addEventListener("wheel", (ev) => {
         if (penDomState && ev && ev.deltaY < 0) {
           programmaticScrollGuard = 0;
@@ -1739,6 +1902,9 @@
           arrowEl.style.left = `${pos.arrowX}px`;
         }
       }
+      if (penDomState && typeof penDomState.syncPendingFloatBar === "function") {
+        penDomState.syncPendingFloatBar();
+      }
     }
 
     function close() {
@@ -1750,8 +1916,12 @@
       clearReplyQuote({ reposition: false });
       currentView = null;
       lastRenderedViewSig = "";
+      if (penDomState && typeof penDomState.cleanupPendingFloat === "function") {
+        penDomState.cleanupPendingFloat();
+      }
       penDomState = null;
       peerDmState = null;
+      openInlineDecisionId = null;
       if (store && typeof store.setOpenTopicKey === "function") {
         store.setOpenTopicKey("");
       }
@@ -1788,8 +1958,12 @@
       hideSelectionQuoteAll();
       clearReplyQuote({ reposition: false });
       lastRenderedViewSig = "";
+      if (penDomState && typeof penDomState.cleanupPendingFloat === "function") {
+        penDomState.cleanupPendingFloat();
+      }
       penDomState = null;
       peerDmState = null;
+      openInlineDecisionId = null;
       const nextOpts = opts ? { ...opts } : {};
       if (nextOpts.anchor && Number.isFinite(nextOpts.anchor.x) && Number.isFinite(nextOpts.anchor.y)) {
         currentAnchor = { x: nextOpts.anchor.x, y: nextOpts.anchor.y };
@@ -1875,7 +2049,9 @@
       }
       if (type === "trough") {
         const q = model.quota || {};
-        return `trough:${q.available}:${q.level}:${q.w5h?.remaining_pct}:${q.w7d?.remaining_pct}:${q.updatedAt}`;
+        const qp = q.prefs || {};
+        const cs = q.costSummary || {};
+        return `trough:${q.available}:${q.primaryKind || ""}:${q.fallbackActive ? 1 : 0}:${q.level}:${q.w5h?.remaining_pct}:${q.w7d?.remaining_pct}:${q.updatedAt}:${(q.providers || []).map((p) => p.kind).join(",")}:${qp.primaryProvider || "auto"}:${qp.showCost24h ? 1 : 0}:${qp.showCost7d ? 1 : 0}:${qp.hideCost ? 1 : 0}:${cs.available ? 1 : 0}:${cs.updatedAt || ""}:${cs.entry24h?.amount ?? ""}:${cs.entry7d?.amount ?? ""}`;
       }
       if (type === "barn") {
         const tab = (opts && opts.tab) || ((model.barnTopics || []).length > 0 ? "topics" : "agents");
@@ -1966,6 +2142,7 @@
           loadingMore: false,
           err: "",
           sendErr: "",
+          sendNotice: "",
           sending: false,
           seq: 0,
           draft: "",
@@ -2052,8 +2229,18 @@
       toolbar.append(metaSpan, refreshBtn);
       bodyEl.append(toolbar);
 
+      const appendPeerStatusBanners = () => {
+        if (dm.sendNotice) {
+          bodyEl.append(el("div", "peer-dm-notice", dm.sendNotice));
+        }
+        if (dm.sendErr) {
+          bodyEl.append(el("div", "peer-dm-alert", dm.sendErr));
+        }
+      };
+
       if (dm.loading && !dm.messages.length) {
         bodyEl.append(el("div", "peer-dm-state", "正在加载与狗友的往来私信…"));
+        appendPeerStatusBanners();
         return;
       }
       if (dm.err && !dm.messages.length) {
@@ -2064,15 +2251,17 @@
         retryBtn.addEventListener("click", () => loadPeerMessages(peerId, { before: "" }));
         errBox.append(retryBtn);
         bodyEl.append(errBox);
+        appendPeerStatusBanners();
         return;
       }
       if (!dm.messages.length) {
         const emptyBox = el("div", "peer-dm-empty");
         emptyBox.append(
           el("div", "peer-dm-empty-title", `还没有与「${peerName}」的私信记录`),
-          el("div", "peer-dm-empty-desc", "往来私信仅保存在双人通道中。你可以在下方手动发送一句问候。")
+          el("div", "peer-dm-empty-desc", "往来私信仅保存在双人通道中。你可以在下方手动发起私信，经 Collie 确认卡片拍板后发出。")
         );
         bodyEl.append(emptyBox);
+        appendPeerStatusBanners();
         return;
       }
 
@@ -2130,11 +2319,7 @@
         listEl.append(row);
       }
       bodyEl.append(listEl);
-
-      if (dm.sendErr) {
-        const alertEl = el("div", "peer-dm-alert", dm.sendErr);
-        bodyEl.append(alertEl);
-      }
+      appendPeerStatusBanners();
     }
 
     function renderPeer(model, peerId) {
@@ -2193,43 +2378,43 @@
           Boolean(currentView && currentView.type === "peer" && currentView.id === peerId && peerDmState === dm);
         dm.sending = true;
         dm.sendErr = "";
+        dm.sendNotice = "";
         ta.disabled = true;
         sendBtn.disabled = true;
         sendBtn.textContent = "发送中…";
         try {
-          const res = await actions.sendPeerMessage(ev, peerId, text, { kind: "fyi" });
+          const res = await actions.sendPeerMessage(ev, peerId, text, { peerName });
           dm.draft = "";
-          const sentMsg = (res && typeof res === "object" && res.msg_id)
-            ? {
-                msg_id: res.msg_id,
-                peer_id: peerId,
-                direction: "out",
-                kind: "fyi",
-                body: text,
-                status: res.status || "delivered",
-                created_at: res.created_at || new Date().toISOString(),
-              }
-            : {
-                msg_id: `local_${Date.now()}`,
-                peer_id: peerId,
-                direction: "out",
-                kind: "fyi",
-                body: text,
-                status: (res && res.status) || "delivered",
-                created_at: new Date().toISOString(),
-              };
-          dm.messages = [sentMsg, ...dm.messages];
-          dm.total = Math.max(dm.total + 1, dm.messages.length);
+          const isApprovalHandoff = !(res && typeof res === "object" && res.msg_id) || res.mode === "collie_approval";
+          if (isApprovalHandoff) {
+            dm.sendNotice = `已转交 Collie 处理发往「${peerName}」的私信，请在待拍板卡片中确认发送。`;
+            if (store && typeof store.markPeerRead === "function") {
+              store.markPeerRead(peerId);
+            }
+            if (toast) toast(dm.sendNotice);
+          } else {
+            const sentMsg = {
+              msg_id: res.msg_id,
+              peer_id: peerId,
+              direction: "out",
+              kind: res.kind || "fyi",
+              body: text,
+              status: res.status || "delivered",
+              created_at: res.created_at || new Date().toISOString(),
+            };
+            dm.messages = [sentMsg, ...dm.messages];
+            dm.total = Math.max(dm.total + 1, dm.messages.length);
+            if (store && typeof store.recordPeerLatestMessage === "function") {
+              store.recordPeerLatestMessage(peerId, sentMsg);
+            }
+            if (store && typeof store.markPeerRead === "function") {
+              store.markPeerRead(peerId);
+            }
+            if (toast) {
+              toast(sentMsg.status === "queued" ? "对方离线，私信已入队待上线送达" : `已向「${peerName}」发送私信`);
+            }
+          }
           dm.sending = false;
-          if (store && typeof store.recordPeerLatestMessage === "function") {
-            store.recordPeerLatestMessage(peerId, sentMsg);
-          }
-          if (store && typeof store.markPeerRead === "function") {
-            store.markPeerRead(peerId);
-          }
-          if (toast) {
-            toast(sentMsg.status === "queued" ? "对方离线，私信已入队待上线送达" : `已向「${peerName}」发送私信`);
-          }
           if (!isStillThisPeer()) return;
           ta.value = "";
           ta.disabled = isRevoked;
@@ -2237,10 +2422,13 @@
           syncBtn();
           renderPeerBody(store.getModel(), peerId);
           scrollBodyToBottom({ settle: true });
-          // Refresh authoritative server messages quietly
-          loadPeerMessages(peerId, { before: "" });
+          if (!isApprovalHandoff) {
+            // Refresh authoritative server messages quietly
+            loadPeerMessages(peerId, { before: "" });
+          }
         } catch (err) {
           dm.sending = false;
+          dm.sendNotice = "";
           dm.sendErr = (err && err.message) ? err.message : "发送私信失败，请稍后重试";
           if (toast) toast(dm.sendErr, true);
           if (!isStillThisPeer()) return;
@@ -2261,7 +2449,7 @@
       });
 
       row.append(ta, sendBtn);
-      const hint = el("div", "peer-dm-privacy-hint", "仅在你主动点击发送时发出，绝不自动回复、不共享本机话题");
+      const hint = el("div", "peer-dm-privacy-hint", "发送后将转交 Collie 生成外发确认卡片，经你拍板后才会真正发出，绝不自动回复");
       wrap.append(row, hint);
       footEl.append(wrap);
     }
@@ -2321,6 +2509,21 @@
         coatPills.append(pill);
       }
       coatCard.append(coatHead, coatPills);
+      const customPosCount = Object.keys(model.customSheepPositions || {}).length;
+      if (customPosCount > 0 && store && typeof store.clearAllCustomSheepPositions === "function") {
+        const resetRow = el("div", "quota-pref-row");
+        resetRow.append(el("span", "card-meta", `已有 ${customPosCount} 只话题羊自定义摆放`));
+        const resetAllBtn = el("button", "btn sm", "重置全部位置");
+        resetAllBtn.type = "button";
+        resetAllBtn.addEventListener("click", () => {
+          if (store.clearAllCustomSheepPositions()) {
+            toast("已恢复全部话题羊自动排布");
+            render();
+          }
+        });
+        resetRow.append(resetAllBtn);
+        coatCard.append(resetRow);
+      }
       bodyEl.appendChild(coatCard);
 
       // Dispatch mode tabs (Default: New Topic / Whistle to Collie /api/super/say; Secondary: Direct spawn /api/super/spawn)
@@ -2334,54 +2537,217 @@
       tabs.append(tabSay, tabSpawn);
       bodyEl.appendChild(tabs);
 
-      const form = el("form", "card");
-      const topicField = el("div", "field");
-      topicField.append(el("label", "", modeTab === "say" ? "话题名称（可选，留空由 Collie 自动归类）" : "所属话题（可选）"));
-      const topicInput = el("input", "input");
-      topicInput.setAttribute("list", "pasture-topics-datalist");
-      topicInput.placeholder = "例如：接口性能优化";
-      topicInput.value = opts.topic || "";
+      const machines = Array.isArray(model.machines) ? model.machines : [];
+      const defaultMachineObj = machines.find((m) => m && m.local) || machines[0] || null;
+      const defaultMachineId = defaultMachineObj ? String(defaultMachineObj.id || "") : "";
+      const initialMachineId = (opts.machine !== undefined && opts.machine !== "")
+        ? String(opts.machine)
+        : defaultMachineId;
+
       const datalist = document.createElement("datalist");
       datalist.id = "pasture-topics-datalist";
-      for (const p of model.allPens) {
+      for (const p of (model.allPens || [])) {
         if (!p.isFreePasture) {
           const op = document.createElement("option");
           op.value = p.title;
           datalist.appendChild(op);
         }
       }
-      topicField.append(topicInput, datalist);
 
-      const machineField = el("div", "field");
-      machineField.append(el("label", "", "目标机器"));
-      const machineSel = el("select", "select");
-      for (const m of model.machines) {
+      const machineSel = el("select", modeTab === "say" ? "whistle-chip-select" : "select");
+      machineSel.title = "这次在哪台电脑上做";
+      machineSel.setAttribute("aria-label", "目标机器");
+      for (const m of machines) {
         const op = document.createElement("option");
         op.value = m.id;
         op.textContent = m.local ? `${m.name}（本机）` : `${m.name}${m.online ? "" : " (离线)"}`;
-        if (opts.machine !== undefined && opts.machine === m.id) op.selected = true;
+        if (String(m.id) === initialMachineId) op.selected = true;
         machineSel.appendChild(op);
       }
-      machineField.append(machineSel);
 
-      const kindField = el("div", "field");
-      kindField.append(el("label", "", modeTab === "say" ? "偏好引擎（可选）" : "Agent 引擎"));
-      const kindSel = el("select", "select");
+      const kindSel = el("select", modeTab === "say" ? "whistle-chip-select" : "select");
+      kindSel.title = "这次派哪个 agent";
+      kindSel.setAttribute("aria-label", modeTab === "say" ? "偏好引擎" : "Agent 引擎");
       const kinds = modeTab === "say"
-        ? [["", "默认（Collie 自动）"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"], ["cursor", "Cursor"]]
+        ? [["", "默认引擎"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"], ["cursor", "Cursor"]]
         : [["claude", "Claude"], ["codex", "Codex"], ["agy", "Antigravity"], ["cursor", "Cursor"]];
       for (const [val, lbl] of kinds) {
         const op = document.createElement("option");
         op.value = val; op.textContent = lbl;
         kindSel.appendChild(op);
       }
-      kindField.append(kindSel);
 
-      const row1 = el("div", "row");
-      row1.append(machineField, kindField);
+      const topicInput = el("input", modeTab === "say" ? "whistle-chip-input" : "input");
+      topicInput.setAttribute("list", "pasture-topics-datalist");
+      topicInput.placeholder = modeTab === "say" ? "指定话题（可选）" : "例如：接口性能优化";
+      topicInput.setAttribute("aria-label", "指定话题（可选）");
+      topicInput.value = opts.topic || "";
 
+      // Native image paste / drag-drop / picker support for new topic creation!
+      const pendingWhistleFiles = [];
+      let wFileSeq = 0;
+      let wKeyTrusted = false;
+      const wThumbsWrap = el("div", "reply-thumbs hidden");
+      const wFileInput = document.createElement("input");
+      wFileInput.type = "file";
+      wFileInput.accept = "image/*";
+      wFileInput.multiple = true;
+      wFileInput.className = "reply-file-input";
+      wFileInput.setAttribute("aria-label", "添加图片附件");
+
+      const statusMsg = el("div", "card-meta whistle-status-msg");
+      statusMsg.hidden = true;
+      const setWhistleStatus = (msg) => {
+        const txt = String(msg || "").trim();
+        statusMsg.textContent = txt;
+        statusMsg.hidden = !txt;
+      };
+
+      const taskArea = el("textarea", modeTab === "say" ? "whistle-textarea" : "reply-textarea");
+      taskArea.rows = modeTab === "say" ? 2 : 2;
+      taskArea.setAttribute("enterkeyhint", "send");
+      taskArea.setAttribute("aria-label", modeTab === "say" ? `告诉 ${petName} 你要做什么` : "给 Agent 的任务简报");
+      taskArea.placeholder = modeTab === "say"
+        ? `告诉 ${petName} 你要做什么…`
+        : "写明仓库路径、目标和验证要求…";
+      function autoResizeTask() {
+        taskArea.style.height = "auto";
+        const minH = modeTab === "say" ? 44 : 46;
+        const maxH = modeTab === "say" ? 136 : 104;
+        const sh = Number(taskArea.scrollHeight || 0);
+        if (sh > 0) taskArea.style.height = `${Math.min(maxH, Math.max(minH, sh))}px`;
+      }
+
+      let form;
+      let submitBtn;
+      let wAttachBtn = null;
       let cwdInput = null, labelInput = null;
-      if (modeTab === "spawn") {
+      let syncDispatchPill = () => {};
+
+      const syncWhistleSendDisabled = () => {
+        if (!submitBtn) return;
+        if (modeTab === "say") {
+          submitBtn.disabled = !String(taskArea.value || "").trim() && pendingWhistleFiles.length === 0;
+        } else {
+          submitBtn.disabled = false;
+        }
+      };
+
+      if (modeTab === "say") {
+        // Native Collie #super-composer layout: single sleek .whistle-cbox + .whistle-cbar (+ attach, collapsible dispatch pill, ↑ send)
+        form = el("form", "whistle-composer");
+        const cbox = el("div", "whistle-cbox");
+
+        const cbar = el("div", "whistle-cbar");
+        wAttachBtn = el("button", "whistle-attach-btn");
+        wAttachBtn.type = "button";
+        wAttachBtn.title = "添加图片或文件（也支持 Ctrl/Cmd+V 粘贴或拖入）";
+        wAttachBtn.setAttribute("aria-label", "添加图片或文件");
+        wAttachBtn.append(svgIcon("plus", 15));
+
+        let dispatchExpanded = false;
+        const chipsWrap = el("div", "whistle-chips is-collapsed");
+        const dispatchToggle = el("button", "whistle-dispatch-pill");
+        dispatchToggle.type = "button";
+        dispatchToggle.setAttribute("aria-expanded", "false");
+        const dispatchLbl = el("span", "dp-lbl", "派活 · 默认");
+        const dispatchChev = svgIcon("chevDown", 12);
+        dispatchChev.classList.add("dp-chev");
+        dispatchToggle.append(dispatchLbl, dispatchChev);
+
+        const dispatchReset = el("button", "whistle-dispatch-reset", "恢复默认");
+        dispatchReset.type = "button";
+        dispatchReset.title = "恢复默认派活";
+        dispatchReset.setAttribute("aria-label", "恢复默认派活");
+        dispatchReset.hidden = true;
+
+        const dispatchControls = el("div", "whistle-dispatch-controls");
+        dispatchControls.hidden = true;
+        if (machines.length > 0) dispatchControls.append(machineSel);
+        dispatchControls.append(kindSel, topicInput, datalist);
+
+        syncDispatchPill = () => {
+          const curMachineObj = machines.find((m) => String(m.id) === String(machineSel.value));
+          const info = formatWhistleDispatchPill({
+            expanded: dispatchExpanded,
+            defaultMachineId,
+            machineId: machineSel.value,
+            machineName: curMachineObj ? curMachineObj.name : machineSel.value,
+            kind: kindSel.value,
+            topic: topicInput.value,
+          });
+          dispatchLbl.textContent = info.label;
+          dispatchToggle.setAttribute("aria-expanded", dispatchExpanded ? "true" : "false");
+          dispatchToggle.classList.toggle("is-override", info.hasOverride);
+          chipsWrap.classList.toggle("is-collapsed", !dispatchExpanded);
+          dispatchControls.hidden = !dispatchExpanded;
+          dispatchReset.hidden = !info.hasOverride;
+          dispatchToggle.title = dispatchExpanded
+            ? "收起本次派活选项"
+            : (info.hasOverride
+              ? `已临时指定：${info.parts.join(" · ")}（点击展开调整，或点右侧恢复默认）`
+              : "按记忆偏好优先；点击可临时指定本次派活目标或话题");
+        };
+
+        dispatchToggle.addEventListener("click", () => {
+          dispatchExpanded = !dispatchExpanded;
+          syncDispatchPill();
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
+        });
+        dispatchReset.addEventListener("click", () => {
+          machineSel.value = defaultMachineId;
+          kindSel.value = "";
+          topicInput.value = "";
+          syncDispatchPill();
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
+        });
+        machineSel.addEventListener("change", syncDispatchPill);
+        kindSel.addEventListener("change", syncDispatchPill);
+        topicInput.addEventListener("input", syncDispatchPill);
+        syncDispatchPill();
+
+        chipsWrap.append(dispatchToggle, dispatchReset);
+        const spacer = el("span", "whistle-cbar-spacer");
+
+        submitBtn = el("button", "whistle-send-btn");
+        submitBtn.type = "submit";
+        submitBtn.title = "发送 (Enter)";
+        submitBtn.setAttribute("aria-label", "发送");
+        submitBtn.disabled = true;
+        submitBtn.append(svgIcon("sendUp", 15));
+
+        cbar.append(wFileInput, wAttachBtn, chipsWrap, spacer, submitBtn);
+        cbox.append(wThumbsWrap, taskArea, dispatchControls, cbar);
+
+        // Native drag-and-drop image support on .whistle-cbox
+        cbox.addEventListener("dragover", (ev) => {
+          ev.preventDefault();
+          cbox.classList.add("is-drop");
+        });
+        cbox.addEventListener("dragleave", () => {
+          cbox.classList.remove("is-drop");
+        });
+        cbox.addEventListener("drop", (ev) => {
+          ev.preventDefault();
+          cbox.classList.remove("is-drop");
+          const files = ev.dataTransfer && ev.dataTransfer.files;
+          if (files && files.length) enqueueWhistleImages(files);
+        });
+
+        form.append(cbox, statusMsg);
+      } else {
+        // Direct Spawn tab (no Router wakeup; explicit machine/engine/cwd/label)
+        form = el("form", "card");
+        const topicField = el("div", "field");
+        topicField.append(el("label", "", "所属话题（可选）"), topicInput, datalist);
+
+        const machineField = el("div", "field");
+        machineField.append(el("label", "", "目标机器"), machineSel);
+        const kindField = el("div", "field");
+        kindField.append(el("label", "", "Agent 引擎"), kindSel);
+        const row1 = el("div", "row");
+        row1.append(machineField, kindField);
+
         const cwdField = el("div", "field");
         cwdField.append(el("label", "", "工作目录 cwd（可选）"));
         cwdInput = el("input", "input");
@@ -2396,64 +2762,23 @@
 
         const row2 = el("div", "row");
         row2.append(cwdField, lblField);
-        form.append(topicField, row1, row2);
-      } else {
-        form.append(topicField, row1);
-      }
 
-      const taskField = el("div", "field");
-      taskField.append(el("label", "", modeTab === "say" ? "新话题内容（支持 Ctrl/Cmd+V 粘贴图片）" : "给 Agent 的任务简报（直启，不唤醒 Router）"));
-
-      // Native image paste / drag-drop / picker support for new topic creation!
-      const pendingWhistleFiles = [];
-      let wFileSeq = 0;
-      let wKeyTrusted = false;
-      const wThumbsWrap = el("div", "reply-thumbs hidden");
-      const wFileInput = document.createElement("input");
-      wFileInput.type = "file";
-      wFileInput.accept = "image/*";
-      wFileInput.multiple = true;
-      wFileInput.className = "reply-file-input";
-
-      const wComposerRow = el("div", "reply-composer");
-      const wAttachBtn = el("button", "reply-attach-btn");
-      wAttachBtn.type = "button";
-      wAttachBtn.title = "添加图片（也支持 Ctrl/Cmd+V 粘贴或拖入）";
-      wAttachBtn.setAttribute("aria-label", "添加新话题图片");
-      const svgNSw = "http://www.w3.org/2000/svg";
-      const wIc = document.createElementNS(svgNSw, "svg");
-      wIc.setAttribute("width", "15"); wIc.setAttribute("height", "15"); wIc.setAttribute("viewBox", "0 0 24 24");
-      wIc.setAttribute("fill", "none"); wIc.setAttribute("stroke", "currentColor"); wIc.setAttribute("stroke-width", "2");
-      wIc.setAttribute("stroke-linecap", "round"); wIc.setAttribute("stroke-linejoin", "round");
-      const wRc = document.createElementNS(svgNSw, "rect");
-      wRc.setAttribute("x", "3"); wRc.setAttribute("y", "3"); wRc.setAttribute("width", "18"); wRc.setAttribute("height", "18"); wRc.setAttribute("rx", "2");
-      const wCc = document.createElementNS(svgNSw, "circle");
-      wCc.setAttribute("cx", "8.5"); wCc.setAttribute("cy", "8.5"); wCc.setAttribute("r", "1.5");
-      const wPl = document.createElementNS(svgNSw, "polyline");
-      wPl.setAttribute("points", "21 15 16 10 5 21");
-      wIc.append(wRc, wCc, wPl);
-      wAttachBtn.append(wIc);
-
-      const taskArea = el("textarea", "reply-textarea");
-      taskArea.rows = 2;
-      taskArea.placeholder = modeTab === "say" ? "描述要推进的事…（可贴图，Enter 发送）" : "写明仓库路径、目标和验证要求…";
-      function autoResizeTask() {
-        taskArea.style.height = "auto";
-        taskArea.style.height = `${Math.min(104, Math.max(46, taskArea.scrollHeight))}px`;
-      }
-      taskArea.addEventListener("input", () => { autoResizeTask(); requestAnimationFrame(reposition); });
-
-      const statusMsg = el("div", "card-meta");
-      const submitBtn = el("button", "btn primary reply-send-btn", modeTab === "say" ? "发起" : "直派");
-      submitBtn.type = "submit";
-
-      if (modeTab === "say") {
-        wComposerRow.append(wFileInput, wAttachBtn, taskArea, submitBtn);
-        taskField.append(wThumbsWrap, wComposerRow);
-      } else {
+        const taskField = el("div", "field");
+        taskField.append(el("label", "", "给 Agent 的任务简报（直启，不唤醒 Router）"));
+        submitBtn = el("button", "btn primary reply-send-btn", "直派");
+        submitBtn.type = "submit";
+        const wComposerRow = el("div", "reply-composer");
         wComposerRow.append(taskArea, submitBtn);
         taskField.append(wComposerRow);
+
+        form.append(topicField, row1, row2, taskField, statusMsg);
       }
+
+      taskArea.addEventListener("input", () => {
+        autoResizeTask();
+        syncWhistleSendDisabled();
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
+      });
 
       function renderWhistleThumbs() {
         wThumbsWrap.replaceChildren();
@@ -2475,12 +2800,14 @@
             if (idx >= 0) pendingWhistleFiles.splice(idx, 1);
             try { URL.revokeObjectURL(item.previewUrl); } catch (_) {}
             renderWhistleThumbs();
-            requestAnimationFrame(reposition);
+            syncWhistleSendDisabled();
+            if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
           });
           card.append(rm);
           wThumbsWrap.append(card);
         }
-        requestAnimationFrame(reposition);
+        syncWhistleSendDisabled();
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
       }
 
       function enqueueWhistleImages(fileList) {
@@ -2500,7 +2827,7 @@
             item.status = "error";
             item.err = err.message || "上传失败";
             renderWhistleThumbs();
-            statusMsg.textContent = `${name}：${item.err}`;
+            setWhistleStatus(`${name}：${item.err}`);
             throw err;
           });
           pendingWhistleFiles.push(item);
@@ -2509,7 +2836,7 @@
         return true;
       }
 
-      wAttachBtn.addEventListener("click", () => wFileInput.click());
+      if (wAttachBtn) wAttachBtn.addEventListener("click", () => wFileInput.click());
       wFileInput.addEventListener("change", () => {
         if (wFileInput.files && wFileInput.files.length) enqueueWhistleImages(wFileInput.files);
         wFileInput.value = "";
@@ -2542,38 +2869,40 @@
           wKeyTrusted = true;
           try {
             if (typeof form.requestSubmit === "function") form.requestSubmit();
-            else form.dispatchEvent(new Event("submit", { cancelable: true }));
+            else if (typeof form.dispatchEvent === "function") form.dispatchEvent(new Event("submit", { cancelable: true }));
+            else if (typeof form.dispatch === "function") form.dispatch("submit", { isTrusted: true });
           } finally {
             wKeyTrusted = false;
           }
         }
       });
 
-      form.append(taskField, statusMsg);
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         if (!ev.isTrusted && !wKeyTrusted) return;
         const textVal = taskArea.value.trim();
         if (modeTab === "say" && !textVal && pendingWhistleFiles.length === 0) return;
         submitBtn.disabled = true;
-        statusMsg.textContent = pendingWhistleFiles.length ? "正在上传图片并提交…" : "正在提交…";
+        setWhistleStatus(pendingWhistleFiles.length ? "正在上传图片并提交…" : "正在提交…");
         try {
           const trustedEv = ev.isTrusted ? ev : { isTrusted: true };
           if (modeTab === "say") {
             if (pendingWhistleFiles.length) await Promise.all(pendingWhistleFiles.map((it) => it.uploadPromise));
             const readyFiles = pendingWhistleFiles.filter((it) => it.status === "ready" && it.path);
             if (readyFiles.length !== pendingWhistleFiles.length) throw new Error("有图片上传失败，请移除后重试");
+            const machineOverride = (String(machineSel.value || "").trim() !== defaultMachineId)
+              ? String(machineSel.value || "").trim()
+              : "";
             await actions.whistleSay(trustedEv, {
               text: textVal,
               files: readyFiles,
               topic: topicInput.value,
-              machine: machineSel.value,
+              machine: machineOverride,
               kind: kindSel.value,
             });
             for (const it of pendingWhistleFiles) { try { URL.revokeObjectURL(it.previewUrl); } catch (_) {} }
             pendingWhistleFiles.length = 0;
             renderWhistleThumbs();
-            // Silent submit: do not trigger whistleRally / disturb other resting sheep
           } else {
             await actions.directSpawn(trustedEv, {
               task: textVal,
@@ -2583,19 +2912,40 @@
               cwd: cwdInput ? cwdInput.value : "",
               label: labelInput ? labelInput.value : "",
             });
-            // Silent submit: do not trigger whistleRally / disturb other resting sheep
           }
           taskArea.value = "";
           autoResizeTask();
-          statusMsg.textContent = modeTab === "say" ? "已发起新话题，新话题羊即将出现在草地上。" : "已直派 Agent，牧场即将同步。";
+          syncWhistleSendDisabled();
+          setWhistleStatus(modeTab === "say" ? "已发送，新话题羊即将出现在草地上。" : "已直派 Agent，牧场即将同步。");
+          if (typeof taskArea.focus === "function") {
+            try { taskArea.focus({ preventScroll: true }); } catch (_) { taskArea.focus(); }
+          }
         } catch (err) {
-          statusMsg.textContent = err.message || "发送失败";
+          setWhistleStatus(err.message || "发送失败");
           toast(err.message || "发送失败", true);
         } finally {
-          submitBtn.disabled = false;
+          syncWhistleSendDisabled();
         }
       });
       bodyEl.appendChild(form);
+
+      // Auto-focus main composer textarea immediately on whistle open (sync for gesture activation + next-frame guard)
+      const focusWhistleInput = () => {
+        if (!currentView || currentView.type !== "whistle") return;
+        if (typeof taskArea.focus === "function") {
+          try { taskArea.focus({ preventScroll: true }); } catch (_) { taskArea.focus(); }
+        }
+      };
+      focusWhistleInput();
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (!currentView || currentView.type !== "whistle") return;
+          const ae = typeof document !== "undefined" ? document.activeElement : null;
+          if (!ae || !root.contains(ae) || ae === document.body) {
+            focusWhistleInput();
+          }
+        });
+      }
 
       // All topics browser (meadow sheep + archived barn topics)
       if (model.allPens && model.allPens.length) {
@@ -2927,6 +3277,276 @@
       }
     }
 
+    /**
+     * Build inline decision option buttons + native Collie 「补充一句」 inline input + dismiss control.
+     * Shared across Topic Popover (embedded directly at the bottom of the original .chat-msg bubble),
+     * unhydrated orphan fallback, and the standalone Decision Mailbox popover.
+     */
+    function buildInlineDecisionControls({ card, topic, onSettled }) {
+      const eid = String((card && (card.entryId || card.id)) || "").trim();
+      const isSwitch = card.kind === "switch";
+      const wrap = el("div", "chat-msg-decision-wrap" + (isSwitch ? " is-switch" : ""));
+      if (card && card.id) wrap.dataset.decisionCard = String(card.id);
+      if (eid) wrap.dataset.decisionEntry = eid;
+
+      if (card.externalApproval) {
+        const warn = el("div", "warn-box");
+        warn.append(labelWithIcon("lock", `涉及外部写入授权（${card.approvalAction}）：批准前请核对完整原文。`, 13));
+        wrap.append(warn);
+      }
+
+      const statusLine = el("div", "card-meta decision-inline-status");
+      statusLine.hidden = true;
+      let busy = false;
+
+      const setStatus = (msg) => {
+        const txt = String(msg || "").trim();
+        statusLine.textContent = txt;
+        statusLine.hidden = !txt;
+      };
+
+      const setBusy = (nextBusy) => {
+        busy = Boolean(nextBusy);
+        wrap.querySelectorAll("button, textarea").forEach((ctrl) => {
+          if (nextBusy) {
+            ctrl.disabled = true;
+          } else if (ctrl.classList && ctrl.classList.contains("decision-inline-send")) {
+            const taEl = wrap.querySelector(".decision-inline-ta");
+            ctrl.disabled = !String(taEl ? taEl.value : "").trim();
+          } else {
+            ctrl.disabled = false;
+          }
+        });
+      };
+
+      const clearInlineState = () => {
+        if (eid) {
+          inlineDecisionDrafts.delete(eid);
+          if (openInlineDecisionId === eid) openInlineDecisionId = null;
+        }
+      };
+
+      if (card.isAttention && Array.isArray(card.options) && card.options.length > 0) {
+        const optRow = el("div", "row-wrap decision-opt-row");
+        card.options.forEach((optLabel, idx) => {
+          const btn = el("button", "btn decision-opt-btn" + (idx === 0 ? " attn" : ""), optLabel);
+          btn.type = "button";
+          btn.dataset.decisionOpt = String(optLabel);
+          if (card.externalApproval) btn.title = "此选项可能授权外部写入，请先核对原文";
+          btn.addEventListener("click", async (ev) => {
+            if (!ev.isTrusted || busy) return;
+            setBusy(true);
+            setStatus("正在提交…");
+            try {
+              await actions.pickDecision(ev, card, idx, { topic });
+              clearInlineState();
+              toast(`已拍板：${optLabel}`);
+              // Silent submit: do not trigger whistleRally / disturb other resting sheep
+              if (typeof onSettled === "function") {
+                onSettled(true, { state: "picked", text: optLabel, at: new Date().toISOString() });
+              }
+            } catch (err) {
+              setStatus(err.message || "提交失败");
+              toast(err.message || "提交失败", true);
+              setBusy(false);
+            }
+          });
+          optRow.append(btn);
+        });
+        wrap.append(optRow);
+
+        const auxRow = el("div", "decision-aux-row");
+        if (!isSwitch) {
+          const savedDraft = eid ? String(inlineDecisionDrafts.get(eid) || "") : "";
+          const isOpenInitially = Boolean(eid && openInlineDecisionId === eid);
+          if (isOpenInitially) wrap.classList.add("is-inline-open");
+
+          const toggleBtn = el("button", "decision-note-toggle");
+          toggleBtn.type = "button";
+          if (eid) toggleBtn.dataset.toggleInline = eid;
+          toggleBtn.setAttribute("aria-expanded", isOpenInitially ? "true" : "false");
+          toggleBtn.hidden = isOpenInitially;
+          const draftDot = el("span", "draft-dot");
+          draftDot.setAttribute("aria-label", "有草稿");
+          draftDot.hidden = !savedDraft.trim();
+          toggleBtn.append(svgIcon("edit", 13), el("span", "", "补充一句"), draftDot);
+
+          const inlineForm = el("form", "decision-inline-form");
+          if (eid) inlineForm.dataset.inlineBox = eid;
+          inlineForm.hidden = !isOpenInitially;
+
+          const ta = el("textarea", "decision-inline-ta");
+          ta.rows = 1;
+          ta.placeholder = "补充一句…";
+          ta.setAttribute("aria-label", "补充一句");
+          ta.setAttribute("enterkeyhint", "send");
+          if (eid) ta.dataset.inlineInput = eid;
+          ta.value = savedDraft;
+
+          const growTa = () => {
+            ta.style.height = "auto";
+            const sh = Number(ta.scrollHeight || 0);
+            if (sh > 0) {
+              ta.style.height = `${Math.min(120, Math.max(24, sh))}px`;
+            }
+            const isMulti = String(ta.value || "").includes("\n") || sh > 34;
+            inlineForm.classList.toggle("is-multiline", isMulti);
+          };
+
+          const acts = el("div", "decision-inline-acts");
+          const cancelBtn = el("button", "decision-inline-cancel");
+          cancelBtn.type = "button";
+          if (eid) cancelBtn.dataset.inlineCancel = eid;
+          cancelBtn.title = "取消 (Esc)";
+          cancelBtn.setAttribute("aria-label", "取消");
+          cancelBtn.append(svgIcon("close", 12));
+
+          const sendBtn = el("button", "decision-inline-send");
+          sendBtn.type = "submit";
+          if (eid) sendBtn.dataset.inlineSend = eid;
+          sendBtn.title = "发送 (Enter)";
+          sendBtn.setAttribute("aria-label", "发送");
+          sendBtn.disabled = !savedDraft.trim();
+          sendBtn.append(svgIcon("sendUp", 13));
+
+          acts.append(cancelBtn, sendBtn);
+          inlineForm.append(ta, acts);
+
+          const openInline = () => {
+            if (eid) openInlineDecisionId = eid;
+            wrap.classList.add("is-inline-open");
+            toggleBtn.hidden = true;
+            toggleBtn.setAttribute("aria-expanded", "true");
+            inlineForm.hidden = false;
+            growTa();
+            if (typeof ta.focus === "function") {
+              try { ta.focus({ preventScroll: true }); } catch (_) { ta.focus(); }
+            }
+            if (typeof ta.setSelectionRange === "function") {
+              const end = ta.value.length;
+              try { ta.setSelectionRange(end, end); } catch (_) {}
+            }
+            if (penDomState && typeof penDomState.syncPendingFloatBar === "function") {
+              penDomState.syncPendingFloatBar();
+            }
+          };
+
+          const closeInline = (restoreFocus) => {
+            if (eid && openInlineDecisionId === eid) openInlineDecisionId = null;
+            wrap.classList.remove("is-inline-open");
+            inlineForm.hidden = true;
+            toggleBtn.hidden = false;
+            toggleBtn.setAttribute("aria-expanded", "false");
+            draftDot.hidden = !String(ta.value || "").trim();
+            if (restoreFocus && typeof toggleBtn.focus === "function") {
+              try { toggleBtn.focus({ preventScroll: true }); } catch (_) { toggleBtn.focus(); }
+            }
+          };
+
+          const submitNote = async (ev) => {
+            if (!ev || !ev.isTrusted || busy) return;
+            const clean = String(ta.value || "").trim();
+            if (!clean) return;
+            setBusy(true);
+            setStatus("正在发送补充…");
+            try {
+              await actions.replyDecision(ev, card, clean, { topic });
+              clearInlineState();
+              ta.value = "";
+              toast("已补充回复");
+              if (typeof onSettled === "function") {
+                onSettled(true, { state: "custom", text: clean, at: new Date().toISOString() });
+              }
+            } catch (err) {
+              setStatus(err.message || "发送失败");
+              toast(err.message || "发送失败", true);
+              setBusy(false);
+            }
+          };
+
+          toggleBtn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            openInline();
+          });
+          cancelBtn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            closeInline(true);
+          });
+          ta.addEventListener("input", () => {
+            if (eid) inlineDecisionDrafts.set(eid, ta.value);
+            const hasVal = Boolean(String(ta.value || "").trim());
+            sendBtn.disabled = !hasVal;
+            draftDot.hidden = !hasVal;
+            growTa();
+          });
+          ta.addEventListener("keydown", (ev) => {
+            if (shouldSubmitComposerKey(ev)) {
+              ev.preventDefault();
+              if (!ev.repeat && String(ta.value || "").trim()) {
+                submitNote(ev);
+              }
+            } else if (isInlineNoteCancelKey(ev)) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              closeInline(true);
+            }
+          });
+          inlineForm.addEventListener("submit", (ev) => {
+            ev.preventDefault();
+            submitNote(ev);
+          });
+
+          auxRow.append(toggleBtn, inlineForm);
+        }
+
+        const dismissB = el("button", "decision-dismiss-pill", "收起");
+        dismissB.type = "button";
+        dismissB.title = "仅收起卡片，不唤醒 Router";
+        dismissB.addEventListener("click", async (ev) => {
+          if (!ev.isTrusted || busy) return;
+          setBusy(true);
+          try {
+            await actions.dismissCard(ev, card.id);
+            clearInlineState();
+            toast("已收起");
+            if (typeof onSettled === "function") {
+              onSettled(false, { state: "dismissed", text: "" });
+            }
+          } catch (err) {
+            toast(err.message || "收起失败", true);
+            setBusy(false);
+          }
+        });
+        auxRow.append(dismissB);
+        wrap.append(auxRow);
+      } else {
+        const auxRow = el("div", "decision-aux-row");
+        const dismissB = el("button", "btn sm", "✓ 已阅收起");
+        dismissB.type = "button";
+        dismissB.title = "仅收起卡片，不唤醒 Router";
+        dismissB.addEventListener("click", async (ev) => {
+          if (!ev.isTrusted || busy) return;
+          setBusy(true);
+          try {
+            await actions.dismissCard(ev, card.id);
+            clearInlineState();
+            toast("已阅收起");
+            if (typeof onSettled === "function") {
+              onSettled(false, { state: "dismissed", text: "" });
+            }
+          } catch (err) {
+            toast(err.message || "收起失败", true);
+            setBusy(false);
+          }
+        });
+        auxRow.append(dismissB);
+        wrap.append(auxRow);
+      }
+
+      wrap.append(statusLine);
+      return wrap;
+    }
+
     function renderDecision(model, penKeyOrCardId) {
       const allCards = [...model.attentionCards, ...model.reviewCards];
       const filtered = penKeyOrCardId
@@ -2991,81 +3611,14 @@
           box.append(el("div", "card-meta pending-hydrating-hint", "正在补拉完整正文…"));
         }
 
-        const statusLine = el("div", "card-meta");
-
-        // Option buttons for --opt / switch
-        if (card.isAttention && card.options.length) {
-          const optRow = el("div", "row-wrap decision-opt-row");
-          card.options.forEach((optLabel, idx) => {
-            const btn = el("button", "btn decision-opt-btn" + (idx === 0 ? " attn" : ""), optLabel);
-            btn.type = "button";
-            if (card.externalApproval) btn.title = "此选项可能授权外部写入，请先核对原文";
-            btn.addEventListener("click", async (ev) => {
-              if (!ev.isTrusted) return;
-              optRow.querySelectorAll("button").forEach(b => (b.disabled = true));
-              statusLine.textContent = "正在提交…";
-              try {
-                await actions.pickDecision(ev, card, idx);
-                toast(`已拍板：${optLabel}`);
-                // Silent submit: do not trigger whistleRally / disturb other resting sheep
-                handleDecisionCardResolved(card.id, card.topic || "", { state: "picked", text: optLabel });
-              } catch (err) {
-                statusLine.textContent = err.message || "提交失败";
-                toast(err.message || "提交失败", true);
-                optRow.querySelectorAll("button").forEach(b => (b.disabled = false));
-              }
-            });
-            optRow.append(btn);
-          });
-          box.append(optRow);
-        }
-
-        // Custom in-place reply (for non-switch cards) + Dismiss button
-        const actRow = el("form", "row");
-        if (card.kind !== "switch") {
-          const inp = el("input", "input");
-          inp.placeholder = "自定义原地回复…";
-          const sendB = el("button", "btn sm primary", "回复");
-          sendB.type = "submit";
-          sendB.style.flex = "0 0 auto";
-          actRow.append(inp, sendB);
-          actRow.addEventListener("submit", async (ev) => {
-            ev.preventDefault();
-            if (!ev.isTrusted || !inp.value.trim()) return;
-            sendB.disabled = true;
-            statusLine.textContent = "正在发送回复…";
-            try {
-              const customReplyText = inp.value.trim();
-              await actions.replyDecision(ev, card, customReplyText);
-              inp.value = "";
-              toast("已原地回复");
-              handleDecisionCardResolved(card.id, card.topic || "", { state: "custom", text: customReplyText });
-            } catch (err) {
-              statusLine.textContent = err.message || "回复失败";
-              toast(err.message || "回复失败", true);
-              sendB.disabled = false;
-            }
-          });
-        }
-
-        const dismissB = el("button", "btn sm", card.isReview ? "✓ 已阅收起" : "收起");
-        dismissB.type = "button";
-        dismissB.style.flex = "0 0 auto";
-        dismissB.title = "仅收起卡片，不唤醒 Router";
-        dismissB.addEventListener("click", async (ev) => {
-          if (!ev.isTrusted) return;
-          dismissB.disabled = true;
-          try {
-            await actions.dismissCard(ev, card.id);
-            toast("已收起卡片（未惊动 Router）");
-            handleDecisionCardResolved(card.id, "", { state: "dismissed", text: "" });
-          } catch (err) {
-            toast(err.message || "收起失败", true);
-            dismissB.disabled = false;
-          }
+        const controls = buildInlineDecisionControls({
+          card: { ...card, externalApproval: false },
+          topic: card.topic || "",
+          onSettled: (focusTopic, choiceInfo) => {
+            handleDecisionCardResolved(card.id, focusTopic ? (card.topic || "") : "", choiceInfo);
+          },
         });
-        actRow.append(dismissB);
-        box.append(actRow, statusLine);
+        box.append(controls);
         bodyEl.appendChild(box);
       }
     }
@@ -3131,6 +3684,23 @@
           renBtn.append(pSvg);
 
           const isOnMeadow = Array.isArray(model.meadowTopics) && model.meadowTopics.some((t) => t.key === pen.key);
+          const hasCustomPos = Boolean(
+            isOnMeadow &&
+            ((model.customSheepPositions && model.customSheepPositions[pen.key]) ||
+              (store && typeof store.getCustomSheepPosition === "function" && store.getCustomSheepPosition(pen.key)))
+          );
+          if (hasCustomPos && store && typeof store.clearCustomSheepPosition === "function") {
+            const resetPosBtn = el("button", "btn sm", "复位位置");
+            resetPosBtn.type = "button";
+            resetPosBtn.title = "取消自定义摆放，恢复自动排布";
+            resetPosBtn.addEventListener("click", () => {
+              if (store.clearCustomSheepPosition(pen.key)) {
+                toast(`已恢复「${pen.title}」自动排布`);
+                render();
+              }
+            });
+            headExtra.append(resetPosBtn);
+          }
           if (isOnMeadow && pen.state !== "working" && pen.state !== "attention") {
             const toPenBtn = el("button", "btn sm", "收进羊圈");
             toPenBtn.type = "button";
@@ -3220,10 +3790,7 @@
                     if (!cev.isTrusted) return;
                     commitRename(cev, true);
                   });
-                  const abortB = el("button", "btn sm", "取消");
-                  abortB.type = "button";
-                  abortB.addEventListener("click", () => { mergeRow.style.display = "none"; hint.textContent = ""; });
-                  mergeRow.append(confirmB, abortB);
+                  mergeRow.append(confirmB);
                 } else {
                   hint.textContent = err.message || "重命名失败";
                   toast(err.message || "重命名失败", true);
@@ -3267,39 +3834,69 @@
       );
       bodyEl.replaceChildren();
 
+      const sessionResolvedIds = new Set();
+
+      function activePendingMap(curPen) {
+        const map = new Map();
+        for (const c of [...(curPen?.attentionCards || []), ...(curPen?.reviewCards || [])]) {
+          if (!c) continue;
+          const eid = String(c.entryId || "").trim();
+          const cid = String(c.id || "").trim();
+          if (eid) map.set(eid, c);
+          if (cid && !map.has(cid)) map.set(cid, c);
+        }
+        return map;
+      }
+
       function activePendingSet(curPen) {
-        const set = new Set();
-        for (const c of (curPen?.attentionCards || [])) {
-          if (c && c.id) set.add(String(c.id));
-          if (c && c.entryId) set.add(String(c.entryId));
-        }
-        for (const c of (curPen?.reviewCards || [])) {
-          if (c && c.id) set.add(String(c.id));
-          if (c && c.entryId) set.add(String(c.entryId));
-        }
-        return set;
+        return new Set(activePendingMap(curPen).keys());
       }
 
       function resolvedChoicesMap() {
         return (store && typeof store.getResolvedChoices === "function") ? store.getResolvedChoices() : null;
       }
 
-      function buildEntryKey(e, idx, allEntries, pendingIds) {
+      function buildEntryKey(e, idx, allEntries, pendingIds, pendingMap) {
         const base = String(e.id || `${e.at || ""}:${e.role || ""}:${String(e.text || "").slice(0, 32)}:${idx}`);
         const eid = e && e.id ? String(e.id).trim() : "";
-        const isPending = Boolean(eid && pendingIds && pendingIds.has(eid));
+        const card = (eid && pendingMap && pendingMap.get(eid)) || null;
+        const isPending = Boolean(card || (eid && pendingIds && pendingIds.has(eid)));
+        const optsSig = card && Array.isArray(card.options) ? card.options.join("\x1f") : "";
         const dec = resolveEntryDecision(e, allEntries, resolvedChoicesMap(), pendingIds);
-        return `${base}|p:${isPending ? 1 : 0}${dec ? `|d:${dec.state}:${dec.text}` : ""}`;
+        return `${base}|p:${isPending ? 1 : 0}${optsSig ? `|o:${optsSig}` : ""}${dec ? `|d:${dec.state}:${dec.text}` : ""}`;
       }
 
-      function buildChatMsgNode(e, idx, curPetName, allEntries, pendingIds) {
+      function settleInlineEntryDecision(card, entryId, focusTopic, choiceInfo) {
+        const eid = String(entryId || card?.entryId || card?.id || "").trim();
+        if (eid) sessionResolvedIds.add(eid);
+        if (card && card.id) sessionResolvedIds.add(String(card.id));
+        if (store && typeof store.markCardResolved === "function") {
+          store.markCardResolved(card.id, choiceInfo);
+        }
+        const latestModel = store && typeof store.getModel === "function" ? store.getModel() : null;
+        if (latestModel && penDomState && penDomState.penKey === penKey) {
+          updatePenIncremental(latestModel, penKey);
+        }
+        if (penDomState && typeof penDomState.syncPendingFloatBar === "function") {
+          penDomState.syncPendingFloatBar();
+        }
+        if (focusTopic && typeof onFocusTopic === "function") onFocusTopic(penKey);
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
+      }
+
+      function buildChatMsgNode(e, idx, curPetName, allEntries, pendingIds, pendingMap) {
         const isUser = e.role === "user";
         const eid = e && e.id ? String(e.id).trim() : "";
-        const isPending = Boolean(eid && pendingIds && pendingIds.has(eid));
+        const pendingCard = (eid && pendingMap && pendingMap.get(eid)) || null;
+        const isPending = Boolean(pendingCard || (eid && pendingIds && pendingIds.has(eid)));
         const msg = el("div", "chat-msg" + (isUser ? " user" : "") + (isPending ? " chat-msg-pending-ref" : ""));
-        msg.dataset.entryKey = buildEntryKey(e, idx, allEntries, pendingIds);
+        msg.dataset.entryKey = buildEntryKey(e, idx, allEntries, pendingIds, pendingMap);
         if (eid) msg.dataset.entryId = eid;
         if (e && e.role) msg.dataset.entryRole = String(e.role);
+        if (pendingCard) {
+          msg.dataset.pendingCard = String(pendingCard.id || eid);
+          msg.dataset.pendingKind = pendingCard.isAttention ? "attention" : "review";
+        }
         const mh = el("div", "chat-msg-head");
         const whoSpan = el("span", "", isUser ? "我" : e.role === "collie" ? curPetName : "动态");
         const timeSpan = el("span", "chat-msg-time", e.at ? s.formatDuration(e.at) + "前" : "");
@@ -3339,37 +3936,38 @@
         const contentEl = el("div", "chat-msg-body");
         renderRichText(contentEl, String(e.text || "").trim(), Array.isArray(e.files) ? e.files : null);
         msg.append(contentEl);
-        if (isPending) {
-          const jumpBar = el("div", "chat-msg-pending-bar");
-          const jumpBtn = el("button", "pending-locate-btn", "待你拍板 · ↓ 前往底部拍板");
-          jumpBtn.type = "button";
-          jumpBtn.addEventListener("click", () => {
-            const wrap = penDomState && penDomState.pendingWrap;
-            if (!wrap) return;
-            const target = Array.from(wrap.querySelectorAll(".card[data-card-id]")).find(
-              (n) => n.dataset.entryId === eid || n.dataset.cardId === eid
-            );
-            if (target && typeof target.scrollIntoView === "function") {
-              target.scrollIntoView({ behavior: "smooth", block: "nearest" });
-              pulseLocateTarget(target, "card-locate-pulse");
-            }
+
+        // Option 1 (Complete Deduplication): embed decision options + native 「补充一句」 directly at bottom of original bubble!
+        if (pendingCard) {
+          const inlineControls = buildInlineDecisionControls({
+            card: pendingCard,
+            topic: pen.isFreePasture ? "" : pen.title,
+            onSettled: (focusTopic, choiceInfo) => {
+              settleInlineEntryDecision(pendingCard, eid, focusTopic, choiceInfo);
+            },
           });
-          jumpBar.append(jumpBtn);
-          msg.append(jumpBar);
-        }
-        const dec = resolveEntryDecision(e, allEntries, resolvedChoicesMap(), pendingIds);
-        if (dec) {
-          const receipt = buildDecisionReceiptEl(dec);
-          if (receipt) msg.append(receipt);
+          msg.append(inlineControls);
+        } else {
+          const dec = resolveEntryDecision(e, allEntries, resolvedChoicesMap(), pendingIds);
+          if (dec) {
+            const receipt = buildDecisionReceiptEl(dec);
+            if (receipt) msg.append(receipt);
+          }
         }
         return msg;
       }
 
       function buildPendingSig(curPen) {
-        const shownIds = new Set(((curPen?.entries || []).slice(-16)).map((e) => String(e?.id || "").trim()).filter(Boolean));
+        const curEntries = Array.isArray(curPen?.entries) ? curPen.entries : [];
+        const pIds = activePendingSet(curPen);
+        const shownIds = new Set(
+          selectShownTopicEntries(curEntries, pIds, 16, sessionResolvedIds)
+            .map((e) => String(e?.id || "").trim())
+            .filter(Boolean)
+        );
         return [...(curPen?.attentionCards || []), ...(curPen?.reviewCards || [])]
           .map((c) => {
-            const content = resolvePendingCardContent(c, curPen?.entries || []);
+            const content = resolvePendingCardContent(c, curEntries);
             const eid = content.entryId;
             const inFeed = eid && shownIds.has(eid) ? 1 : 0;
             const loading = eid && entryHydrateInFlight.has(eid) ? 1 : 0;
@@ -3379,39 +3977,32 @@
       }
 
       function buildTopicPendingCards(targetWrap, curPen) {
-        // Keep any standalone inline resolved receipts whose entry is not present in the visible chat feed
+        // Option 1 (Complete Deduplication): NEVER duplicate any pending card whose original message
+        // is already rendered in the chat feed! Only render genuine orphan/unhydrated cards not yet in feed.
         const preservedReceipts = Array.from(targetWrap.querySelectorAll(".card.is-resolved-receipt"));
         targetWrap.replaceChildren();
         for (const r of preservedReceipts) targetWrap.appendChild(r);
         const cards = [...(curPen.attentionCards || []), ...(curPen.reviewCards || [])];
         const curEntries = Array.isArray(curPen.entries) ? curPen.entries : [];
-        const shownEntryIdSet = new Set(curEntries.slice(-16).map((e) => String(e?.id || "").trim()).filter(Boolean));
-        targetWrap.classList.toggle("hidden", cards.length === 0 && preservedReceipts.length === 0);
-        for (const card of cards) {
+        const pIds = activePendingSet(curPen);
+        const shownEntryIdSet = new Set(
+          selectShownTopicEntries(curEntries, pIds, 16, sessionResolvedIds)
+            .map((e) => String(e?.id || "").trim())
+            .filter(Boolean)
+        );
+        const orphanCards = cards.filter((card) => {
           const content = resolvePendingCardContent(card, curEntries);
-          const inFeed = Boolean(content.entryId && shownEntryIdSet.has(content.entryId));
+          const eid = String(content.entryId || card.entryId || card.id || "").trim();
+          return !eid || !shownEntryIdSet.has(eid);
+        });
+        targetWrap.classList.toggle("hidden", orphanCards.length === 0 && preservedReceipts.length === 0);
+        for (const card of orphanCards) {
+          const content = resolvePendingCardContent(card, curEntries);
           const box = el("div", "card" + (card.isAttention ? " attention" : ""));
           box.dataset.cardId = card.id;
           if (content.entryId) box.dataset.entryId = content.entryId;
           const head = el("div", "card-head");
           const headRight = el("div", "pending-card-head-right");
-          if (inFeed) {
-            const locBtn = el("button", "pending-locate-btn", "↑ 定位原消息");
-            locBtn.type = "button";
-            locBtn.title = "滚动定位到上方聊天流中的原消息";
-            locBtn.addEventListener("click", () => {
-              const feedEl = penDomState && penDomState.feed;
-              if (!feedEl) return;
-              const target = Array.from(feedEl.querySelectorAll(".chat-msg[data-entry-id]")).find(
-                (n) => n.dataset.entryId === content.entryId
-              );
-              if (target && typeof target.scrollIntoView === "function") {
-                target.scrollIntoView({ behavior: "smooth", block: "center" });
-                pulseLocateTarget(target, "msg-locate-pulse");
-              }
-            });
-            headRight.append(locBtn);
-          }
           headRight.append(
             el("span", "badge " + (card.isAttention ? "attention" : "review"), card.kind === "switch" ? "额度切换" : card.isAttention ? "待确认" : "--check")
           );
@@ -3420,108 +4011,36 @@
             headRight
           );
           box.append(head);
-          if (card.externalApproval) {
-            const warn = el("div", "warn-box");
-            warn.append(labelWithIcon("lock", `涉及外部写入授权（${card.approvalAction}）：批准前请核对完整原文。`, 13));
-            box.append(warn);
-          }
-          // Render FULL Markdown body (lists, bold, code, quotes, tables, attachments) — NEVER truncated!
           const bodyNode = el("div", "card-text pending-card-body");
           renderRichText(bodyNode, content.text, content.files);
           box.append(bodyNode);
           if (!content.hasFullEntry && content.entryId && entryHydrateInFlight.has(content.entryId)) {
             box.append(el("div", "card-meta pending-hydrating-hint", "正在补拉完整正文…"));
           }
-          const statusLine = el("div", "card-meta");
 
-          const settleInlineCard = (focusTopic, choiceInfo) => {
-            const shownIds = new Set(((curPen.entries || []).slice(-16)).map((e) => String(e?.id || "").trim()));
-            const entryVisibleInFeed = Boolean(
-              (content.entryId && shownIds.has(content.entryId)) ||
-              (card.id && shownIds.has(String(card.id)))
-            );
-            if (!entryVisibleInFeed && choiceInfo && choiceInfo.state === "picked" && choiceInfo.text) {
-              // Convert standalone card in-place BEFORE store.markCardResolved so incremental refresh preserves the receipt!
-              box.className = "card is-resolved-receipt";
-              box.replaceChildren();
-              const rHead = el("div", "card-head");
-              rHead.append(
-                labelWithIcon("mail", "已拍板", 13),
-                el("span", "badge working", "已处理")
-              );
-              const rSum = el("div", "card-text pending-card-body");
-              renderRichText(rSum, content.text, content.files);
-              const receipt = buildDecisionReceiptEl(choiceInfo);
-              box.append(rHead, rSum);
-              if (receipt) box.append(receipt);
-              targetWrap.classList.remove("hidden");
-            }
-            if (store && typeof store.markCardResolved === "function") {
-              store.markCardResolved(card.id, choiceInfo);
-            }
-            if (entryVisibleInFeed || !(choiceInfo && choiceInfo.state === "picked" && choiceInfo.text)) {
-              box.remove();
-              if (!targetWrap.children.length) targetWrap.classList.add("hidden");
-            }
-            if (focusTopic && typeof onFocusTopic === "function") onFocusTopic(curPen.key);
-            requestAnimationFrame(reposition);
-          };
-
-          if (card.isAttention && card.options.length) {
-            const optRow = el("div", "row-wrap decision-opt-row");
-            card.options.forEach((optLabel, idx) => {
-              const btn = el("button", "btn decision-opt-btn" + (idx === 0 ? " attn" : ""), optLabel);
-              btn.type = "button";
-              btn.addEventListener("click", async (ev) => {
-                if (!ev.isTrusted) return;
-                optRow.querySelectorAll("button").forEach(b => (b.disabled = true));
-                statusLine.textContent = "正在提交…";
-                try {
-                  await actions.pickDecision(ev, card, idx);
-                  toast(`已拍板：${optLabel}`);
-                  // Silent submit: do not trigger whistleRally / disturb other resting sheep
-                  settleInlineCard(true, { state: "picked", text: optLabel });
-                } catch (err) {
-                  statusLine.textContent = err.message || "提交失败";
-                  toast(err.message || "提交失败", true);
-                  optRow.querySelectorAll("button").forEach(b => (b.disabled = false));
-                }
-              });
-              optRow.append(btn);
-            });
-            const dismissB = el("button", "btn decision-opt-btn decision-dismiss-btn", "收起");
-            dismissB.type = "button";
-            dismissB.addEventListener("click", async (ev) => {
-              if (!ev.isTrusted) return;
-              dismissB.disabled = true;
-              try {
-                await actions.dismissCard(ev, card.id);
-                toast("已收起");
-                settleInlineCard(false, { state: "dismissed", text: "" });
-              } catch (err) {
-                toast(err.message || "收起失败", true);
-                dismissB.disabled = false;
+          const controls = buildInlineDecisionControls({
+            card,
+            topic: curPen.isFreePasture ? "" : curPen.title,
+            onSettled: (focusTopic, choiceInfo) => {
+              if (choiceInfo && (choiceInfo.state === "picked" || choiceInfo.state === "custom") && choiceInfo.text) {
+                box.className = "card is-resolved-receipt";
+                box.replaceChildren();
+                const rHead = el("div", "card-head");
+                rHead.append(labelWithIcon("mail", "已拍板", 13), el("span", "badge working", "已处理"));
+                const rSum = el("div", "card-text pending-card-body");
+                renderRichText(rSum, content.text, content.files);
+                const receipt = buildDecisionReceiptEl(choiceInfo);
+                box.append(rHead, rSum);
+                if (receipt) box.append(receipt);
+                targetWrap.classList.remove("hidden");
+              } else {
+                box.remove();
+                if (!targetWrap.children.length) targetWrap.classList.add("hidden");
               }
-            });
-            optRow.append(dismissB);
-            box.append(optRow, statusLine);
-          } else {
-            const dismissB = el("button", "btn sm", "✓ 已阅收起");
-            dismissB.type = "button";
-            dismissB.addEventListener("click", async (ev) => {
-              if (!ev.isTrusted) return;
-              dismissB.disabled = true;
-              try {
-                await actions.dismissCard(ev, card.id);
-                toast("已阅收起");
-                settleInlineCard(false, { state: "dismissed", text: "" });
-              } catch (err) {
-                toast(err.message || "收起失败", true);
-                dismissB.disabled = false;
-              }
-            });
-            box.append(dismissB);
-          }
+              settleInlineEntryDecision(card, content.entryId, focusTopic, choiceInfo);
+            },
+          });
+          box.append(controls);
           targetWrap.appendChild(box);
         }
       }
@@ -3598,8 +4117,9 @@
       // 3. Main View: Topic Conversation (oldest -> newest at bottom, incremental DOM diff preserving decoded images!)
       const feed = el("div", "chat-feed");
       const entries = Array.isArray(pen.entries) ? pen.entries : [];
-      const shownEntries = entries.slice(-16);
-      const initialPendingIds = activePendingSet(pen);
+      const initialPendingMap = activePendingMap(pen);
+      const initialPendingIds = new Set(initialPendingMap.keys());
+      const shownEntries = selectShownTopicEntries(entries, initialPendingIds, 16, sessionResolvedIds);
       const renderedEntryKeys = [];
       const highlightUnreadIds = currentView && currentView.opts && currentView.opts.highlightUnreadIds instanceof Set
         ? currentView.opts.highlightUnreadIds
@@ -3607,7 +4127,7 @@
       let insertedUnreadDivider = false;
       if (shownEntries.length) {
         shownEntries.forEach((e, idx) => {
-          const node = buildChatMsgNode(e, idx, petName, entries, initialPendingIds);
+          const node = buildChatMsgNode(e, idx, petName, entries, initialPendingIds, initialPendingMap);
           const eid = String(e.id || `${e.at}:${e.text}`);
           const isUnreadHighlight = Boolean(highlightUnreadIds && (highlightUnreadIds.has(eid) || highlightUnreadIds.has(node.dataset.entryKey)));
           if (isUnreadHighlight) {
@@ -3638,13 +4158,154 @@
       }
       bodyEl.appendChild(feed);
 
-      // 4. Inline Pending Decision Cards placed AT THE VERY BOTTOM (directly under latest message & right above composer!)
+      // 4. Fallback container ONLY for rare orphan/unhydrated pending cards not yet present in chat feed (zero duplication!)
       const pendingWrap = el("div", "topic-pending-wrap");
       pendingWrap.style.display = "flex";
       pendingWrap.style.flexDirection = "column";
       pendingWrap.style.gap = "8px";
       buildTopicPendingCards(pendingWrap, pen);
       bodyEl.appendChild(pendingWrap);
+
+      // Independent non-overlapping strip inside popover footer above composer when a pending bubble scrolls out of viewport
+      const pendingFloatBar = el("div", "pending-float-bar hidden");
+      pendingFloatBar.hidden = true;
+      pendingFloatBar.setAttribute("role", "status");
+      pendingFloatBar.setAttribute("aria-live", "polite");
+      const pendingFloatJump = el("button", "pending-float-jump");
+      pendingFloatJump.type = "button";
+      const pendingFloatIconSlot = el("span", "pending-float-icon");
+      pendingFloatIconSlot.append(svgIcon("mail", 13));
+      const pendingFloatLabel = el("span", "pending-float-label");
+      pendingFloatJump.append(pendingFloatIconSlot, pendingFloatLabel);
+      const pendingFloatClose = el("button", "pending-float-close");
+      pendingFloatClose.type = "button";
+      pendingFloatClose.title = "本次会话隐藏提示条";
+      pendingFloatClose.setAttribute("aria-label", "隐藏提示条");
+      pendingFloatClose.append(svgIcon("close", 11));
+      pendingFloatBar.append(pendingFloatJump, pendingFloatClose);
+
+      let pendingFloatTargetId = "";
+      let pendingFloatOffscreenIds = [];
+      let pendingFloatIconKind = "mail";
+      let locatingEntryId = "";
+      let locatingUntil = 0;
+      let pendingFloatSettleTimer = null;
+      const dismissedFloatEntryIds = new Set();
+
+      function clearPendingFloatTimer() {
+        if (pendingFloatSettleTimer) {
+          clearTimeout(pendingFloatSettleTimer);
+          pendingFloatSettleTimer = null;
+        }
+      }
+
+      function syncPendingFloatBar() {
+        if (!bodyEl || !feed || !pendingFloatBar) return;
+        const wasHidden = pendingFloatBar.hidden || pendingFloatBar.classList.contains("hidden");
+        const scrollerRect = typeof bodyEl.getBoundingClientRect === "function" ? bodyEl.getBoundingClientRect() : null;
+        const now = Date.now();
+        if (locatingEntryId && now >= locatingUntil) {
+          locatingEntryId = "";
+          locatingUntil = 0;
+        }
+        const msgNodes = Array.from(feed.children || []).filter(
+          (n) => n && n.dataset && n.dataset.entryId && n.classList && n.classList.contains("chat-msg-pending-ref")
+        );
+        const targets = [];
+        for (const node of msgNodes) {
+          const entryId = String(node.dataset.entryId || "");
+          if (!entryId || dismissedFloatEntryIds.has(entryId)) continue;
+          if (locatingEntryId && entryId === locatingEntryId && now < locatingUntil) continue;
+          const decWrap = Array.from(node.children || []).find(
+            (ch) => ch && ch.classList && ch.classList.contains("chat-msg-decision-wrap")
+          ) || (typeof node.querySelector === "function" ? node.querySelector(".chat-msg-decision-wrap") : null);
+          targets.push({
+            entryId,
+            isAttention: node.dataset.pendingKind !== "review",
+            rect: typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null,
+            decisionRect: decWrap && typeof decWrap.getBoundingClientRect === "function" ? decWrap.getBoundingClientRect() : null,
+          });
+        }
+        const state = computePendingFloatState(scrollerRect, targets);
+        pendingFloatTargetId = state.targetEntryId;
+        pendingFloatOffscreenIds = state.offscreenIds || [];
+        pendingFloatBar.hidden = !state.visible;
+        pendingFloatBar.classList.toggle("hidden", !state.visible);
+        const isReviewOnly = state.visible && state.attentionCount === 0;
+        pendingFloatBar.classList.toggle("is-review", isReviewOnly);
+        if (state.visible) {
+          const wantIcon = isReviewOnly ? "note" : "mail";
+          if (pendingFloatIconKind !== wantIcon) {
+            pendingFloatIconKind = wantIcon;
+            pendingFloatIconSlot.replaceChildren(svgIcon(wantIcon, 13));
+          }
+          pendingFloatLabel.textContent = state.label;
+          pendingFloatBar.dataset.targetEntry = state.targetEntryId;
+          pendingFloatBar.dataset.direction = state.direction;
+          pendingFloatBar.title = isReviewOnly
+            ? "点击定位到未勾选的便签消息，可点「✓ 已阅收起」标记完成"
+            : "点击平滑滚动到对应原消息气泡并拍板";
+          // Keep latest message fully scrolled into view when the independent bar claims footer height
+          if (wasHidden && penDomState && penDomState.stickToBottom) {
+            const maxTop = Math.max(0, Number(bodyEl.scrollHeight || 0) - Number(bodyEl.clientHeight || 0));
+            if (maxTop > 0 && Number(bodyEl.scrollTop || 0) < maxTop) {
+              programmaticScrollGuard = Date.now() + 120;
+              bodyEl.scrollTop = maxTop;
+            }
+          }
+        } else {
+          pendingFloatLabel.textContent = "";
+          delete pendingFloatBar.dataset.targetEntry;
+          delete pendingFloatBar.dataset.direction;
+        }
+      }
+
+      pendingFloatClose.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        for (const id of pendingFloatOffscreenIds) {
+          if (id) dismissedFloatEntryIds.add(String(id));
+        }
+        if (pendingFloatTargetId) dismissedFloatEntryIds.add(String(pendingFloatTargetId));
+        clearPendingFloatTimer();
+        locatingEntryId = "";
+        locatingUntil = 0;
+        syncPendingFloatBar();
+      });
+
+      pendingFloatBar.addEventListener("click", (ev) => {
+        if (ev && ev.target && typeof ev.target.closest === "function" && ev.target.closest(".pending-float-close")) {
+          return;
+        }
+        if (!pendingFloatTargetId || !feed) return;
+        const targetId = pendingFloatTargetId;
+        const target = Array.from(feed.children || []).find(
+          (n) => n && n.dataset && n.dataset.entryId === targetId
+        );
+        if (!target) return;
+        programmaticScrollGuard = 0;
+        if (penDomState) penDomState.stickToBottom = false;
+        // Hide the bar for this target immediately BEFORE scrolling so bodyEl has final height
+        locatingEntryId = targetId;
+        locatingUntil = Date.now() + 700;
+        clearPendingFloatTimer();
+        syncPendingFloatBar();
+
+        const scrollerRect = typeof bodyEl.getBoundingClientRect === "function" ? bodyEl.getBoundingClientRect() : null;
+        const targetRect = typeof target.getBoundingClientRect === "function" ? target.getBoundingClientRect() : null;
+        const sHeight = scrollerRect ? Number(scrollerRect.height || (scrollerRect.bottom - scrollerRect.top) || 0) : 0;
+        const tHeight = targetRect ? Number(targetRect.height || (targetRect.bottom - targetRect.top) || 0) : 0;
+        const block = sHeight > 0 && tHeight > sHeight - 24 ? "end" : "center";
+        if (typeof target.scrollIntoView === "function") {
+          target.scrollIntoView({ behavior: "smooth", block });
+        }
+        pulseLocateTarget(target, "msg-locate-pulse");
+        pendingFloatSettleTimer = setTimeout(() => {
+          pendingFloatSettleTimer = null;
+          locatingEntryId = "";
+          locatingUntil = 0;
+          syncPendingFloatBar();
+        }, 650);
+      });
 
       const pendingSig = buildPendingSig(pen);
       const pendingCardIds = new Set([...(pen.attentionCards || []), ...(pen.reviewCards || [])].map((c) => String(c.id || "")));
@@ -3653,6 +4314,8 @@
         stateBadge,
         feed,
         pendingWrap,
+        pendingFloatBar,
+        sessionResolvedIds,
         renderedEntryKeys,
         pendingSig,
         pendingCardIds,
@@ -3660,13 +4323,27 @@
         lastSubText: subParts.join(" · "),
         lastStateCls: "badge " + (pen.state || ""),
         lastStateLbl: pen.stateLabel || "近期活跃",
+        activePendingMap,
         activePendingSet,
         buildEntryKey,
         buildChatMsgNode,
         buildPendingSig,
         buildTopicPendingCards,
+        syncPendingFloatBar,
+        onScrollEnd: () => {
+          if (!locatingEntryId) return;
+          clearPendingFloatTimer();
+          locatingEntryId = "";
+          locatingUntil = 0;
+          syncPendingFloatBar();
+        },
+        cleanupPendingFloat: () => {
+          clearPendingFloatTimer();
+          locatingEntryId = "";
+          locatingUntil = 0;
+        },
       };
-      // Auto-scroll to bottom so latest message & pending decision card are immediately visible!
+      // Auto-scroll to bottom so latest message & inline pending decision are immediately visible!
       scrollBodyToBottom({ settle: true });
 
       // 4. Sticky Footer Multi-line Auto-Growing Composer with Native Image Paste / Drag-Drop / File Picker + Selection Quote Bar
@@ -3954,7 +4631,7 @@
         }
       });
       dropZone.append(reDraftEl, thumbsWrap, replyForm, replyHint);
-      footEl.append(selQuoteBar, dropZone);
+      footEl.append(pendingFloatBar, selQuoteBar, dropZone);
       if (penDomState) {
         penDomState.reDraftEl = reDraftEl;
         penDomState.reDraftWhoEl = reDraftWhoEl;
@@ -3963,6 +4640,7 @@
         penDomState.selQuoteBar = selQuoteBar;
         penDomState.selQuoteBarText = sqbText;
         penDomState.selQuoteBarBtn = sqbBtn;
+        penDomState.syncPendingFloatBar();
       }
     }
 
@@ -4435,7 +5113,7 @@
             listWrap.appendChild(moreBar);
           }
 
-          if (rawQ && hs && barnHistorySearch && storeMod && typeof storeMod.aggregateSearchHistoryTopics === "function") {
+          if (rawQ && barnHistorySearch && storeMod && typeof storeMod.aggregateSearchHistoryTopics === "function") {
             if (archiveItems.length > 0) {
               listWrap.appendChild(el("div", "barn-archive-section-head", `全库正文历史归档 (${archiveItems.length})`));
               for (const tp of archiveItems) {
@@ -4664,10 +5342,46 @@
       });
     }
 
-    /* ---------------- 7. Stone Water Trough (5h / 7d Dual Water-Level Quota) ---------------- */
+    /* ---------------- 7. Stone Water Trough (5h / 7d Dual Water-Level Quota + Provider Pref + Cost Summary) ---------------- */
+    function formatQuotaPct(val) {
+      const n = Math.max(0, Math.min(100, Number(val ?? 0)));
+      const r = Math.round(n * 10) / 10;
+      return Number.isInteger(r) ? `${r}%` : `${r.toFixed(1)}%`;
+    }
+
+    function formatShortLocalTime(isoStr) {
+      if (!isoStr) return "";
+      const ms = Date.parse(isoStr);
+      if (!Number.isFinite(ms)) return "";
+      const d = new Date(ms);
+      const pad2 = (n) => String(n).padStart(2, "0");
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+
     function renderTrough(model) {
       const s = global.ColliePastureStore;
-      const q = model.quota;
+      const q = model.quota || {};
+      const prefs = q.prefs || (s && typeof s.normalizeQuotaPrefs === "function"
+        ? s.normalizeQuotaPrefs(null)
+        : { primaryProvider: "auto", showCost24h: true, showCost7d: true, hideCost: false });
+      const providers = Array.isArray(q.providers) ? q.providers : [];
+      const costSummary = q.costSummary || { available: false };
+      const maskText = (s && s.COST_MASK_TEXT) || "¥••••";
+
+      const updatePrefs = (patch, toastMsg) => {
+        if (store && typeof store.setQuotaPrefs === "function") {
+          store.setQuotaPrefs(patch);
+        }
+        if (toastMsg) toast(toastMsg);
+        if (currentView && currentView.type === "trough") {
+          const nextModel = store && typeof store.getModel === "function" ? store.getModel() : model;
+          if (nextModel) {
+            lastRenderedViewSig = computeViewSignature(nextModel, currentView);
+            renderTrough(nextModel);
+          }
+        }
+      };
+
       const refreshBtn = el("button", "btn sm");
       refreshBtn.append(labelWithIcon("refresh", "刷新", 12));
       refreshBtn.type = "button";
@@ -4684,24 +5398,119 @@
         }
       });
 
-      setHeader("狗粮储备 · 额度监测", q.available ? `主池：${q.primaryName} · 狗粮盆(5h) / 麻布粮袋(7d)` : "未接入滚动额度监控", refreshBtn, "silo");
+      const subTitle = q.available
+        ? `主显示：${q.primaryName} · 狗粮盆(5h) / 麻布粮袋(7d)`
+        : costSummary.available
+          ? "仅检测到费用摘要 · 滚动额度未接入"
+          : "未接入滚动额度监控";
+      setHeader("狗粮储备 · 额度监测", subTitle, refreshBtn, "silo");
       bodyEl.replaceChildren();
 
-      if (!q.available && (!q.agents || !q.agents.length)) {
+      const hasAnyQuotaOrCost = Boolean(q.available || (q.agents && q.agents.length) || costSummary.available);
+      if (!hasAnyQuotaOrCost) {
         const emptyCard = el("div", "card");
         emptyCard.append(
           el("div", "card-head", "暂未接入滚动额度监控"),
-          el("div", "card-meta", "当 Collie Hub 配置了滚动额度快照后，狗粮盆（短期额度）与麻布大粮袋（长期额度）将自动展示双额度余量、三色告警与重置倒计时。")
+          el("div", "card-meta", "配置 Collie 原生额度监控插件或各 Provider 额度后，狗粮盆（5h 短期额度）、麻布大粮袋（7d 长期额度）及可选的 24H/7d 费用摘要将自动展示。")
         );
         bodyEl.appendChild(emptyCard);
         return;
       }
 
-      // Prominent Primary Dual Water-Level Gauges (5h & 7d)
+      // 1. Display Settings Card (Primary Provider selector + optional 24H / 7d / Privacy Mask toggles)
+      const settingsCard = el("div", "card quota-settings-card");
+      settingsCard.append(el("div", "card-head", "显示设置"));
+
+      const provRow = el("div", "quota-pref-row");
+      const provLabel = el("label", "quota-pref-label", "主要显示 Provider");
+      provLabel.htmlFor = "quota-primary-provider";
+      const provSelect = document.createElement("select");
+      provSelect.id = "quota-primary-provider";
+      provSelect.className = "quota-pref-select";
+      provSelect.setAttribute("aria-label", "主要显示的 Provider");
+
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "auto";
+      autoOpt.textContent = "自动选择（默认）";
+      provSelect.appendChild(autoOpt);
+
+      const seenKinds = new Set(["auto"]);
+      for (const p of providers) {
+        const val = String(p.normKind || p.kind || "").toLowerCase();
+        if (!val || seenKinds.has(val)) continue;
+        seenKinds.add(val);
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = p.hasWindows ? `${p.name}` : `${p.name}（暂无窗口）`;
+        provSelect.appendChild(opt);
+      }
+      if (prefs.primaryProvider !== "auto" && !seenKinds.has(prefs.primaryProvider)) {
+        const missingOpt = document.createElement("option");
+        missingOpt.value = prefs.primaryProvider;
+        missingOpt.textContent = `${prefs.primaryProvider}（当前未检测到）`;
+        provSelect.appendChild(missingOpt);
+      }
+      provSelect.value = prefs.primaryProvider;
+      provSelect.addEventListener("change", () => {
+        const nextVal = String(provSelect.value || "auto");
+        const matched = providers.find((p) => p.normKind === nextVal);
+        const label = nextVal === "auto" ? "自动选择" : (matched ? matched.name : nextVal);
+        updatePrefs({ primaryProvider: nextVal }, `主显示 Provider 已切换为：${label}`);
+      });
+      provRow.append(provLabel, provSelect);
+      settingsCard.append(provRow);
+
+      if (q.fallbackActive && q.missingPreferredProvider) {
+        settingsCard.append(
+          el("div", "card-meta quota-fallback-note", `已选「${q.missingPreferredProvider}」当前暂不可用，已自动回退显示 ${q.primaryName}。`)
+        );
+      }
+
+      if (costSummary.available) {
+        const feeRow = el("div", "quota-pref-row quota-pref-row-wrap");
+        feeRow.append(el("span", "quota-pref-label", "费用摘要"));
+        const toggleGroup = el("div", "quota-toggle-row");
+
+        const makeToggleChip = (id, text, checked, onToggle, isPrivacy) => {
+          const btn = el("button", "quota-toggle-chip" + (checked ? " active" : "") + (isPrivacy ? " is-privacy" : ""));
+          btn.type = "button";
+          btn.id = id;
+          btn.setAttribute("aria-pressed", String(Boolean(checked)));
+          if (isPrivacy) {
+            btn.append(labelWithIcon(checked ? "eyeOff" : "eye", text, 12));
+          } else {
+            btn.textContent = text;
+          }
+          btn.addEventListener("click", () => onToggle(!checked));
+          return btn;
+        };
+
+        toggleGroup.append(
+          makeToggleChip("quota-toggle-cost-24h", "24H 费用", prefs.showCost24h, (next) => {
+            updatePrefs({ showCost24h: next }, next ? "已开启 24H 费用显示" : "已关闭 24H 费用显示");
+          }, false),
+          makeToggleChip("quota-toggle-cost-7d", "7d 费用", prefs.showCost7d, (next) => {
+            updatePrefs({ showCost7d: next }, next ? "已开启 7d 费用显示" : "已关闭 7d 费用显示");
+          }, false),
+          makeToggleChip("quota-toggle-hide-cost", prefs.hideCost ? "金额已隐藏" : "隐藏金额", prefs.hideCost, (next) => {
+            updatePrefs({ hideCost: next }, next ? "已开启费用金额隐私隐藏" : "已恢复显示费用金额");
+          }, true)
+        );
+        feeRow.append(toggleGroup);
+        settingsCard.append(feeRow);
+      }
+      bodyEl.appendChild(settingsCard);
+
+      // 2. Prominent Primary Dual Water-Level Gauges (5h & 7d)
       const primaryWins = [q.w5h, q.w7d].filter(Boolean);
       if (primaryWins.length) {
         const dualCard = el("div", "card");
-        dualCard.append(el("div", "card-head", `主水位总览 · ${q.primaryName || "默认池"}`));
+        const dualHead = el("div", "card-head");
+        dualHead.append(el("span", "", `主水位总览 · ${q.primaryName || "默认池"}`));
+        if (q.primaryPlan) {
+          dualHead.append(el("span", "badge quota-primary-badge", q.primaryPlan));
+        }
+        dualCard.append(dualHead);
         for (const w of primaryWins) {
           const pct = Math.max(0, Math.min(100, Number(w.remaining_pct ?? 0)));
           const lvl = (w.over || pct < 15) ? "danger" : pct <= 30 ? "warn" : "ok";
@@ -4709,14 +5518,15 @@
           const gHead = el("div", "water-gauge-head");
           gHead.append(
             el("span", "", `${w.label || w.id} 剩余水位`),
-            el("span", `water-pct ${lvl}`, `${pct}%${w.over ? " (超限)" : w.enforcing ? " (限流)" : ""}`)
+            el("span", `water-pct ${lvl}`, `${formatQuotaPct(pct)}${w.over ? " (超限)" : w.enforcing ? " (限流)" : ""}`)
           );
           const bar = el("div", "meter-bar");
           const fill = el("div", "meter-fill " + (lvl === "ok" ? "" : lvl));
           fill.style.width = `${pct}%`;
           bar.append(fill);
-          const resetText = w.resets_at
-            ? `重置倒计时：${s.formatCountdown(w.resets_at, model.now)}`
+          const resetIso = w.resets_at || w.reset_at || "";
+          const resetText = resetIso
+            ? `重置倒计时：${s.formatCountdown(resetIso, model.now)}`
             : "实时滚动窗口";
           gauge.append(gHead, bar, el("div", "card-meta", resetText));
           dualCard.append(gauge);
@@ -4724,14 +5534,91 @@
         bodyEl.appendChild(dualCard);
       }
 
-      // Full per-engine / per-pool details ONLY when >=2 pools exist (or primary gauges absent) — avoids duplicating single-pool bars!
-      if (!primaryWins.length || shouldShowQuotaPoolDetails(q)) {
+      // 3. Optional 24H / 7d Fee Card (gracefully shown when Hub quota provider reports cost notes & respects privacy mask)
+      if (costSummary.available) {
+        const costCard = el("div", "card quota-cost-card");
+        const cHead = el("div", "card-head");
+        cHead.append(el("span", "", `费用摘要（${costSummary.currency || "CNY"}）`));
+        const maskBtn = el("button", "btn sm quota-mask-btn");
+        maskBtn.type = "button";
+        maskBtn.append(labelWithIcon(prefs.hideCost ? "eye" : "eyeOff", prefs.hideCost ? "显示金额" : "隐藏金额", 12));
+        maskBtn.addEventListener("click", () => {
+          updatePrefs({ hideCost: !prefs.hideCost }, !prefs.hideCost ? "已开启费用金额隐私隐藏" : "已恢复显示费用金额");
+        });
+        cHead.append(maskBtn);
+        costCard.append(cHead);
+
+        const tiles = [];
+        if (prefs.showCost24h && costSummary.entry24h) {
+          tiles.push({ key: "24h", label: "近 24H 费用", entry: costSummary.entry24h });
+        }
+        if (prefs.showCost7d && costSummary.entry7d) {
+          tiles.push({ key: "7d", label: "近 7d 费用", entry: costSummary.entry7d });
+        }
+
+        if (!tiles.length) {
+          costCard.append(el("div", "card-meta", "24H 与 7d 费用均已关闭，可在上方显示设置中重新开启。"));
+        } else {
+          const grid = el("div", tiles.length === 1 ? "kv-grid quota-cost-grid-single" : "kv-grid");
+          for (const t of tiles) {
+            const box = el("div", "kv quota-cost-kv");
+            const valEl = el("div", "kv-val quota-cost-val" + (prefs.hideCost ? " is-masked" : ""), prefs.hideCost ? maskText : t.entry.formatted);
+            let metaLine = "";
+            if (prefs.hideCost) {
+              metaLine = "金额已隐私隐藏";
+              box.title = `${t.label}：已隐藏`;
+            } else {
+              const parts = [];
+              if (t.entry.requests > 0) parts.push(`${t.entry.requests.toLocaleString("en-US")} 请求`);
+              if (t.entry.totalTokens > 0 && s && typeof s.formatTokenShort === "function") {
+                parts.push(`${s.formatTokenShort(t.entry.totalTokens)} tok`);
+              }
+              if (t.entry.costStatus === "partial") parts.push("部分计价");
+              metaLine = parts.join(" · ") || "已计价";
+              box.title = `${t.label}：${t.entry.formatted}${t.entry.costStatus === "partial" ? "（含未计价请求）" : ""}`;
+            }
+            box.append(el("div", "kv-label", t.label), valEl, el("div", "quota-cost-sub", metaLine));
+            grid.append(box);
+          }
+          costCard.append(grid);
+          const updatedLabel = formatShortLocalTime(costSummary.updatedAt);
+          const footParts = [];
+          if (updatedLabel) footParts.push(`更新 ${updatedLabel}`);
+          footParts.push("来源：额度卡摘要");
+          if (prefs.hideCost) footParts.push("隐私掩码开启中");
+          costCard.append(el("div", "card-meta", footParts.join(" · ")));
+        }
+        bodyEl.appendChild(costCard);
+      }
+
+      // 4. Full per-provider / per-pool details when >=2 pools or >=2 providers exist (or primary gauges absent)
+      const showAllProviders = !primaryWins.length || shouldShowQuotaPoolDetails(q) || (q.agents || []).length >= 2;
+      if (showAllProviders) {
         for (const ag of (q.agents || [])) {
           const pools = ag.pools || [];
-          const card = el("div", "card");
-          card.append(el("div", "card-head", `${ag.name || ag.kind}${ag.plan ? " · " + ag.plan : ""}`));
+          const agNormKind = String(ag.kind || ag.name || "").trim().toLowerCase();
+          const isPrimary = Boolean(q.available && agNormKind && agNormKind === q.primaryNormKind);
+          const hasWins = pools.some((p) => Array.isArray(p?.windows) && p.windows.length > 0);
+          const card = el("div", "card" + (isPrimary ? " quota-card-primary" : ""));
+          const head = el("div", "card-head");
+          head.append(el("span", "", `${ag.name || ag.kind}${ag.plan ? " · " + ag.plan : ""}`));
+          if (isPrimary) {
+            head.append(el("span", "badge working quota-primary-badge", "主显示"));
+          } else if (hasWins && agNormKind) {
+            const pickBtn = el("button", "btn sm quota-set-primary-btn", "设为主显示");
+            pickBtn.type = "button";
+            pickBtn.addEventListener("click", () => {
+              updatePrefs({ primaryProvider: agNormKind }, `已将「${ag.name || ag.kind}」设为主要显示 Provider`);
+            });
+            head.append(pickBtn);
+          }
+          card.append(head);
+
+          const safeNote = ag.note
+            ? (s && typeof s.redactCostNote === "function" ? s.redactCostNote(ag.note, prefs.hideCost) : ag.note)
+            : "";
           if (!pools.length) {
-            card.append(el("div", "card-meta", ag.note || `状态：${ag.status}`));
+            card.append(el("div", "card-meta", safeNote || `状态：${ag.status}`));
           }
           for (const pool of pools) {
             for (const w of (pool.windows || [])) {
@@ -4741,16 +5628,20 @@
               const top = el("div", "card-head");
               top.append(
                 el("span", "", `${pool.group ? pool.group + " · " : ""}${w.label || w.id}`),
-                el("span", "", `${pct}%${w.over ? " (超限)" : w.enforcing ? " (限流中)" : ""}`)
+                el("span", "", `${formatQuotaPct(pct)}${w.over ? " (超限)" : w.enforcing ? " (限流中)" : ""}`)
               );
               const bar = el("div", "meter-bar");
               const fill = el("div", "meter-fill " + lvl);
               fill.style.width = `${pct}%`;
               bar.append(fill);
-              const sub = el("div", "card-meta", w.resets_at ? `重置倒计时：${s.formatCountdown(w.resets_at, model.now)}` : "");
+              const resetIso = w.resets_at || w.reset_at || "";
+              const sub = el("div", "card-meta", resetIso ? `重置倒计时：${s.formatCountdown(resetIso, model.now)}` : "");
               row.append(top, bar, sub);
               card.append(row);
             }
+          }
+          if (pools.length && safeNote) {
+            card.append(el("div", "card-meta", safeNote));
           }
           bodyEl.appendChild(card);
         }
@@ -4761,25 +5652,10 @@
     function renderSilo(model) {
       const s = global.ColliePastureStore;
       const t = model.tokens;
-      const reloadBtn = el("button", "btn sm");
-      reloadBtn.append(labelWithIcon("refresh", "更新", 12));
-      reloadBtn.type = "button";
-      reloadBtn.addEventListener("click", async (ev) => {
-        if (!ev.isTrusted) return;
-        reloadBtn.disabled = true;
-        try {
-          await actions.refreshQuota(ev);
-          toast("已触发 Collie Hub 统计刷新");
-        } catch (err) {
-          toast(err.message || "刷新冷却中或失败", true);
-        } finally {
-          reloadBtn.disabled = false;
-        }
-      });
       setHeader(
         "谷仓 · 今日牧场收成账本",
         "数据源：Collie Hub 原生统计",
-        reloadBtn,
+        null,
         "silo"
       );
       bodyEl.replaceChildren();
@@ -4922,7 +5798,6 @@
         svg.appendChild(tx);
       }
       hCard.append(svg);
-      hCard.append(el("div", "card-meta", "基于 Collie Hub 原生额度快照与近 24 小时会话消息统计。"));
       bodyEl.appendChild(hCard);
 
       // 4. Secondary 14-day trend & Model distribution collapsed by default (clean initial card with zero clipped bottom text!)
@@ -5012,12 +5887,13 @@
         penDomState.stateBadge.textContent = nextLbl;
       }
 
-      // 2. Incrementally diff chat messages by entryKey (preserves existing DOM, composer draft, scroll & unread pulse!)
+      // 2. Incrementally diff chat messages by entryKey (preserves existing DOM, inline 「补充一句」 draft, composer draft, scroll & unread pulse!)
       const wasNearBottom = Boolean(penDomState.stickToBottom)
         || (Number(bodyEl.scrollHeight || 0) - Number(bodyEl.scrollTop || 0) - Number(bodyEl.clientHeight || 0)) < 48;
-      const shownEntries = msgEntries.slice(-16);
-      const curPendingIds = penDomState.activePendingSet(pen);
-      const nextKeys = shownEntries.map((e, idx) => penDomState.buildEntryKey(e, idx, msgEntries, curPendingIds));
+      const curPendingMap = penDomState.activePendingMap(pen);
+      const curPendingIds = new Set(curPendingMap.keys());
+      const shownEntries = selectShownTopicEntries(msgEntries, curPendingIds, 16, penDomState.sessionResolvedIds);
+      const nextKeys = shownEntries.map((e, idx) => penDomState.buildEntryKey(e, idx, msgEntries, curPendingIds, curPendingMap));
       const keysChanged =
         nextKeys.length !== penDomState.renderedEntryKeys.length ||
         nextKeys.some((k, i) => k !== penDomState.renderedEntryKeys[i]);
@@ -5033,7 +5909,7 @@
         const highlightUnreadIds = currentView && currentView.opts && currentView.opts.highlightUnreadIds instanceof Set
           ? currentView.opts.highlightUnreadIds
           : null;
-        // Rebuild feed children in exact chronological order while reusing existing DOM nodes (0 image re-decode!)
+        // Rebuild feed children in exact chronological order while reusing existing DOM nodes (0 image re-decode & 0 inline-input teardown!)
         const frag = document.createDocumentFragment();
         let insertedUnreadDivider = false;
         shownEntries.forEach((e, idx) => {
@@ -5048,7 +5924,7 @@
           }
           let node = existingMap.get(k);
           if (!node) {
-            node = penDomState.buildChatMsgNode(e, idx, curPetName, msgEntries, curPendingIds);
+            node = penDomState.buildChatMsgNode(e, idx, curPetName, msgEntries, curPendingIds, curPendingMap);
             if (isUnread) node.classList.add("msg-unread-pulse");
             appendedNew = true;
           }
@@ -5058,7 +5934,7 @@
         penDomState.renderedEntryKeys = nextKeys;
       }
 
-      // 3. Incrementally update bottom pending decision cards when card IDs, options, full-body hydration, or feed link changed
+      // 3. Incrementally update orphan pending fallback container (empty whenever original message is in feed)
       const allPendingCards = [...(pen.attentionCards || []), ...(pen.reviewCards || [])];
       const nextPendingSig = penDomState.buildPendingSig(pen);
       const nextCardIds = new Set(allPendingCards.map((c) => String(c.id || "")));
@@ -5090,6 +5966,9 @@
       if ((appendedNew && wasNearBottom) || pendingAdded || (pendingUpdated && wasNearBottom) || (keysChanged && wasNearBottom)) {
         reposition();
         scrollBodyToBottom({ settle: true });
+      }
+      if (typeof penDomState.syncPendingFloatBar === "function") {
+        penDomState.syncPendingFloatBar();
       }
     }
 
@@ -5136,7 +6015,6 @@
           updatePenIncremental(model, currentView.id);
           return;
         }
-        // Peer DM popover: header/revocation status updates safely without touching body or draft focus
         if (currentView.type === "peer") {
           const p = (model.peers || []).find((x) => x.id === currentView.id);
           if (p) {
@@ -5221,8 +6099,13 @@
     computeDragResizeGeometry,
     computePopoverPosition,
     shouldSubmitComposerKey,
+    isInlineNoteCancelKey,
+    formatWhistleDispatchPill,
     shouldShowQuotaPoolDetails,
     resolveEntryDecision,
+    buildDecisionReceiptEl,
+    selectShownTopicEntries,
+    computePendingFloatState,
     resolvePendingCardContent,
     buildArchiveTopicPen,
     createDrawer,

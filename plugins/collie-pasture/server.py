@@ -5,6 +5,8 @@ Responsibilities:
   2. Answer /health?challenge=... HMAC probes for fail-closed status.py.
   3. Serve proxy_guard-verified plugin endpoints:
      - GET /api/config (plugin view preferences)
+     - GET /api/skins (hot-discovered built-in + external DIY skin pack catalog)
+     - GET /skins/<skin-id>/<asset> (strictly confined, sandbox-CSP external skin image assets)
      - GET /api/environment (and /api/weather alias): pinned > browser > IP weather/solar data.
      - GET /api/city-search: city search via Open-Meteo Geocoding + built-in fallback table.
      - GET/POST/DELETE /api/location: plugin-local pinned city persistence (location.json).
@@ -33,6 +35,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import proxy_guard
 import service
+import skins_loader
 import weather_env
 
 STATIC = Path(__file__).resolve().with_name("static")
@@ -60,6 +63,7 @@ ASSETS: dict[str, tuple[str, str]] = {
     "/sprites.js": ("sprites.js", "text/javascript"),
     "/creatures.js": ("creatures.js", "text/javascript"),
     "/layout.js": ("layout.js", "text/javascript"),
+    "/game.js": ("game.js", "text/javascript"),
     "/renderer.js": ("renderer.js", "text/javascript"),
     "/actions.js": ("actions.js", "text/javascript"),
     "/sound.js": ("sound.js", "text/javascript"),
@@ -69,6 +73,8 @@ ASSETS: dict[str, tuple[str, str]] = {
     "/icon.svg": ("icon.svg", "image/svg+xml"),
     "/assets/backdrop-day.webp": ("assets/backdrop-day.webp", "image/webp"),
     "/assets/backdrop-night.webp": ("assets/backdrop-night.webp", "image/webp"),
+    "/assets/backdrop-fg-mask-day.webp": ("assets/backdrop-fg-mask-day.webp", "image/webp"),
+    "/assets/backdrop-fg-mask-night.webp": ("assets/backdrop-fg-mask-night.webp", "image/webp"),
     "/assets/sprites/sheep-sheet.webp": ("assets/sprites/sheep-sheet.webp", "image/webp"),
     "/assets/sprites/collie-sheet.webp": ("assets/sprites/collie-sheet.webp", "image/webp"),
     "/assets/sprites/husky-sheet.webp": ("assets/sprites/husky-sheet.webp", "image/webp"),
@@ -83,6 +89,27 @@ ASSETS: dict[str, tuple[str, str]] = {
     "/audio/dog-bark.mp3": ("audio/dog-bark.mp3", "audio/mpeg"),
     "/audio/whistle.mp3": ("audio/whistle.mp3", "audio/mpeg"),
 }
+
+SKIN_ASSET_FILES: tuple[str, ...] = (
+    "backdrop-day.webp",
+    "backdrop-night.webp",
+    "backdrop-fg-mask-day.webp",
+    "backdrop-fg-mask-night.webp",
+    "sprites/sheep-sheet.webp",
+    "sprites/collie-sheet.webp",
+    "sprites/husky-sheet.webp",
+    "sprites/sheep-graze.webp",
+    "sprites/sheep-lie.webp",
+    "sprites/sheep-rest.webp",
+    "sprites/collie-sleep.webp",
+    "sprites/mailbox-down.webp",
+    "sprites/mailbox-up.webp",
+    "sprites/windmill-blades.webp",
+)
+REGISTERED_SKINS: tuple[str, ...] = ("shanshui",)
+for _skin_id in REGISTERED_SKINS:
+    for _rel in SKIN_ASSET_FILES:
+        ASSETS[f"/assets/skins/{_skin_id}/{_rel}"] = (f"assets/skins/{_skin_id}/{_rel}", "image/webp")
 
 COMPRESSIBLE_PREFIXES = ("text/", "image/svg+xml", "application/json")
 LOCATION_BODY_MAX_BYTES = 16 * 1024
@@ -221,6 +248,32 @@ class _StaticAssetCache:
         return raw, gz, etag
 
 
+class _ExternalAssetCache:
+    """Mtime/size-validated bounded cache for external skin image assets."""
+
+    def __init__(self, max_entries: int = 128):
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[int, int, bytes, str]] = {}
+
+    def get(self, path: Path) -> tuple[bytes, str]:
+        key = str(path)
+        st = os.stat(path)
+        sig_mtime = st.st_mtime_ns
+        sig_size = st.st_size
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None and cached[0] == sig_mtime and cached[1] == sig_size:
+                return cached[2], cached[3]
+        raw = path.read_bytes()
+        etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+        with self._lock:
+            if len(self._entries) >= self._max_entries:
+                self._entries.clear()
+            self._entries[key] = (sig_mtime, sig_size, raw, etag)
+        return raw, etag
+
+
 class RequestError(Exception):
     def __init__(self, status: int, message: str, code: str | None = None):
         self.status = status
@@ -235,10 +288,12 @@ class Application:
         config: dict,
         instance_id: str,
         env_service: weather_env.EnvironmentService | None = None,
+        skins_dir: Path | None = None,
     ):
         self.root = root
         self.config = config
         self.instance_id = instance_id
+        self._explicit_skins_dir = Path(skins_dir).expanduser() if skins_dir is not None else None
         if env_service is not None:
             self.env_service = env_service
         else:
@@ -246,9 +301,27 @@ class Application:
                 location_file=service.data_root(root) / "location.json",
             )
         self.static_cache = _StaticAssetCache(STATIC)
+        self.external_skin_cache = _ExternalAssetCache()
         cfg_obj = self.public_config()
         self._config_json: bytes = json.dumps(cfg_obj, separators=(",", ":")).encode("ascii")
         self._config_etag: str = f'"{hashlib.sha256(self._config_json).hexdigest()[:16]}"'
+
+    def skins_dir(self) -> Path:
+        return skins_loader.resolve_skins_dir(self.root, self._explicit_skins_dir)
+
+    def get_skins_catalog_encoded(self) -> tuple[dict, bytes, str]:
+        catalog = skins_loader.build_skins_catalog(self.skins_dir())
+        encoded = json.dumps(catalog, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = f'"{hashlib.sha256(encoded).hexdigest()[:16]}"'
+        return catalog, encoded, etag
+
+    def get_external_skin_asset(self, skin_id: str, rel_asset: str) -> tuple[bytes, str, str] | None:
+        resolved = skins_loader.resolve_external_skin_asset(self.skins_dir(), skin_id, rel_asset)
+        if resolved is None:
+            return None
+        target, mime = resolved
+        raw, etag = self.external_skin_cache.get(target)
+        return raw, mime, etag
 
     def public_config(self) -> dict:
         return {
@@ -351,7 +424,16 @@ class PastureHandler(BaseHTTPRequestHandler):
             if not ref_ok:
                 raise RequestError(403, "来源页面与牧场不一致")
 
-    def _headers(self, status: int, kind: str, size: int | None, extra: dict | None = None, *, cache_control: str = "no-store") -> None:
+    def _headers(
+        self,
+        status: int,
+        kind: str,
+        size: int | None,
+        extra: dict | None = None,
+        *,
+        cache_control: str = "no-store",
+        csp_override: str | None = None,
+    ) -> None:
         scripts = "'self'"
         if kind.startswith("text/html") and self.headers.get_all("X-Forwarded-Prefix") == [PREFIX]:
             opt_hash = _optional_hub_script_hash()
@@ -363,12 +445,12 @@ class PastureHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header(
-            "Content-Security-Policy",
+        csp = csp_override or (
             f"default-src 'none'; script-src {scripts}; style-src 'self'; "
             "connect-src 'self'; img-src 'self' data: blob:; media-src 'self'; base-uri 'none'; "
-            "form-action 'none'; frame-ancestors 'self'; object-src 'none'",
+            "form-action 'none'; frame-ancestors 'self'; object-src 'none'"
         )
+        self.send_header("Content-Security-Policy", csp)
         if size is not None:
             self.send_header("Content-Length", str(size))
         for name, value in (extra or {}).items():
@@ -377,8 +459,17 @@ class PastureHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.end_headers()
 
-    def send_data(self, status: int, kind: str, payload: bytes, extra: dict | None = None, *, cache_control: str = "no-store") -> None:
-        self._headers(status, kind, len(payload), extra, cache_control=cache_control)
+    def send_data(
+        self,
+        status: int,
+        kind: str,
+        payload: bytes,
+        extra: dict | None = None,
+        *,
+        cache_control: str = "no-store",
+        csp_override: str | None = None,
+    ) -> None:
+        self._headers(status, kind, len(payload), extra, cache_control=cache_control, csp_override=csp_override)
         if self.command != "HEAD":
             self.wfile.write(payload)
 
@@ -458,6 +549,33 @@ class PastureHandler(BaseHTTPRequestHandler):
                     ctype = kind if kind.startswith(("image/", "audio/")) else kind + "; charset=utf-8"
                     self.send_data(200, ctype, payload, extra, cache_control=cache_ctl)
                     return
+                if path.startswith("/skins/"):
+                    rest = path[len("/skins/"):]
+                    if "/" not in rest:
+                        raise RequestError(404, "未找到此皮肤资源")
+                    skin_id, rel_asset = rest.split("/", 1)
+                    if not skins_loader.SKIN_ID_RE.fullmatch(skin_id) or skin_id in skins_loader.BUILTIN_SKIN_IDS:
+                        raise RequestError(404, "未找到此皮肤资源")
+                    ext = Path(rel_asset).suffix.lower()
+                    if ext not in skins_loader.ALLOWED_ASSET_MIME:
+                        raise RequestError(403, "不允许访问该类型的外部皮肤文件")
+                    asset_res = app.get_external_skin_asset(skin_id, rel_asset)
+                    if asset_res is None:
+                        raise RequestError(404, "未找到此皮肤资源")
+                    raw_asset, mime, etag = asset_res
+                    extra = {"ETag": etag}
+                    if _etag_matches(self.headers.get("If-None-Match"), etag):
+                        self.send_not_modified(etag, cache_control="no-cache", extra=extra)
+                        return
+                    self.send_data(
+                        200,
+                        mime,
+                        raw_asset,
+                        extra,
+                        cache_control="no-cache",
+                        csp_override="default-src 'none'; script-src 'none'; style-src 'none'; img-src 'self'; sandbox",
+                    )
+                    return
                 if path == "/health":
                     challenge = query.get("challenge", "")
                     if not re.fullmatch(r"[0-9a-f]{32}", challenge):
@@ -472,6 +590,11 @@ class PastureHandler(BaseHTTPRequestHandler):
                 if path == "/api/config":
                     self._require_hub_proxy()
                     body, etag = app.get_config_encoded()
+                    self.send_encoded_json(body, etag)
+                    return
+                if path == "/api/skins":
+                    self._require_hub_proxy()
+                    _, body, etag = app.get_skins_catalog_encoded()
                     self.send_encoded_json(body, etag)
                     return
                 if path in ("/api/environment", "/api/weather"):

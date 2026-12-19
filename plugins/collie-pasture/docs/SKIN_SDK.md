@@ -1,0 +1,171 @@
+# 青青草原外部皮肤包开发指南（Skin SDK v1）
+
+青青草原（`collie-pasture`）支持**零侵入、热发现的外部皮肤包机制**：只需将皮肤文件夹放入本机皮肤目录，无需重启插件、无需改主仓代码，即可在右上角「画风皮肤」菜单中立即切换使用。
+
+## 1. 目录结构与热发现
+
+- **默认扫描路径**：`~/.collie/collie-pasture/skins/<skin-id>/skin.json`
+- **自定义目录（测试 / 开发）**：设置环境变量 `COLLIE_PASTURE_SKINS_DIR=/path/to/skins`
+- **`<skin-id>` 命名规则**：仅限小写字母、数字、`-`、`_`，长度 1–48 位（正则 `^[a-z0-9][a-z0-9_-]{0,47}$`），不可占用内置皮肤 ID（`pasture`、`shanshui`）。
+- **只读静态路由**：
+  - `GET /api/skins`：返回内置皮肤摘要 + 全部合法外部皮肤清单（每次请求实时热扫描）。
+  - `GET /skins/<skin-id>/<asset>`：提供外部皮肤包内图片资源（仅限白名单图片扩展名 `.webp/.png/.jpg/.jpeg/.gif/.svg`，严格执行 `realpath` 目录边界校验，拒绝路径穿越、符号链接越界及非图片文件）。
+
+## 2. 最小可运行 `skin.json` 模板（仅 1 张背景图即可生效）
+
+```json
+{
+  "schema_version": 1,
+  "id": "starry-camp",
+  "name": "星空营地",
+  "shortName": "星空",
+  "icon": "✦",
+  "author": "your-name",
+  "version": "1.0.0",
+  "description": "极简 DIY 夜间露营草原皮肤",
+  "swatch": ["#2b4570", "#4d7ea8", "#f6bd60"],
+  "backdrops": {
+    "day": "backdrop.webp"
+  }
+}
+```
+
+目录结构：
+
+```text
+~/.collie/collie-pasture/skins/starry-camp/
+├── skin.json
+└── backdrop.webp
+```
+
+> 缺省说明：
+> - 省略 `backdrops.night` 时自动复用 `backdrops.day` 并配合日夜光影叠加；
+> - 省略 `backdrops.fgMaskDay` / `fgMaskNight` 时不启用远山前景遮罩（云朵正常渲染，绝不裂图）；
+> - 省略 `sprites` 时所有角色与设施精灵自动回退至内置水彩草原素材；
+> - 省略 `games` 字段时默认视为**暂不支持游戏模式**（顶栏游戏菜单将友好提示「当前皮肤暂不支持游戏」，正常草原办公功能 100% 可用）。
+
+## 3. 完整 `skin.json` 字段说明
+
+### 3.1 基础元数据
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `id` | `string` | 推荐 | 必须与文件夹名一致，匹配 `^[a-z0-9][a-z0-9_-]{0,47}$` |
+| `name` | `string` | 推荐 | 皮肤全称（显示在皮肤列表） |
+| `shortName` | `string` | 可选 | 顶栏按钮短名称（默认取 `name` 前 4 字） |
+| `icon` | `string` | 可选 | 短文本徽章（如 `✦`）或包内相对图片路径（如 `icon.png`） |
+| `author` | `string` | 可选 | 作者署名 |
+| `version` | `string` | 可选 | 版本号（如 `1.0.0`） |
+| `description` | `string` | 可选 | 皮肤简介 |
+| `swatch` | `string[]` | 可选 | 2–4 个颜色值，用于皮肤预览芯片渐变 |
+
+### 3.2 视觉与精灵配置
+
+- **`backdrops`**：
+  - `day`：日景背景图（推荐 `1920×1080` WebP/PNG）；
+  - `night`：夜景背景图（可选，默认复用 `day`）；
+  - `fgMaskDay` / `fgMaskNight`：可选远山/建筑前景遮罩（用于云层从山后飘过的遮挡效果）。
+- **`sprites`**：按需覆盖核心精灵（相对路径），支持：
+  - `collie-sheet`、`husky-sheet`、`collie-sleep`（主角色）；
+  - `sheep-sheet`、`sheep-graze`、`sheep-lie`、`sheep-rest`（话题羊）；
+  - `mailbox-down`、`mailbox-up`、`windmill-blades`（设施）。
+- **`pet`**（主角色渲染提示）：
+  - `sheetLayout`：`"sheet-2x4"`（默认 1024×512 四向步态表）或 `"single"`（单图模式，配合 `pet.sprite` 使用，零门槛 DIY）；
+  - 尺寸与锚点：`baseHeight`、`sleepHeight`、`anchorY`、`hitWidthRatio`、`hitHeightRatio`、`shadowRx`、`shadowRy`、`runBob`；
+  - `coatFilters`：按毛色 ID（`border-collie` / `shiba` / `husky` / `russian-blue` / `ragdoll` / `black-cat`）定制 CSS filter。
+- **`sheep`**（话题羊渲染与多角色池）：
+  - `sheetLayout`：
+    - `"quadruped"`（默认四足：`sheep-sheet` + `sheep-graze/lie/rest`）；
+    - `"bipedal-2x4"`（直立拟人 2×4：Row 0 Col 0–3 正面步态，Row 1 Col 0–1 背面步态，Row 1 Col 2 坐息/吃草，Row 1 Col 3 闭眼打盹）；
+    - `"single"`（单图模式，配合 `sheep.sprite` 或 `characters[].sprite` 使用）；
+  - `characters`：多角色列表，每个元素 `{ id, name, sprite, sheetKey?, role?: "normal"|"agile"|"nap" }`，系统按话题 Key 做确定性哈希稳定分配角色。
+- **`theme`**：`light` / `dark` 两组安全白名单 CSS 变量（`--bg`、`--bg-2`、`--bg-3`、`--line`、`--line-2`、`--glass-bg`、`--glass-border`、`--glass-shadow`、`--fg`、`--fg-2`、`--fg-3`、`--accent`、`--on-accent`、`--attn`、`--attn-soft`、`--attn-line`、`--ok`、`--ok-muted`、`--ok-soft`、`--sched`、`--sched-soft`、`--danger`），动态写入 `:root`，严格符合 CSP `style-src 'self'`。
+- **`palettes`**：`light` / `dark` 两组 Canvas 标牌/徽章配色（部分填写即可，缺失项自动继承默认配色）。
+- **`scene`**：
+  - 坐标与风格：`windmillHub`、`moon`、`lanterns`、`foliageStyle`（`"meadow" | "shanshui" | "cartoon" | "none"`）、`cloudStyle`（`"watercolor" | "ink" | "cartoon"`）、`leafStyle`（`"meadow" | "bamboo"`）、`gameBadgeAccent`（`"ok" | "attn"`）；
+  - `labels`：设施文案自定义（`siloCard`、`siloTooltip`、`troughCard`、`troughTooltip`、`troughDesc`、`barn`、`barnTooltip`、`barnDropHover`、`barnDropHint`、`mailbox`、`mailboxTooltip`、`pending`、`postcardBrand`）。
+
+### 3.3 游戏兼容声明（`games`）
+
+默认情况下，外部皮肤若未提供 `games` 或某游戏未显式声明 `"supported": true`，均视为**不兼容该游戏**：
+- 顶栏游戏按钮呈柔和不可用状态，展开菜单清晰提示「当前皮肤暂不支持游戏」并将对应游戏卡片标明「暂不支持」；
+- 若玩家正在游戏中切至不兼容游戏的皮肤，将自动安全退出游戏回草原并弹出轻提示。
+
+若需适配内置三款游戏（`herding` 牧羊赶圈 / `leapfrog` 跳山羊 / `counting` 草原数羊眼力王），按游戏 ID 声明即可：
+
+```json
+{
+  "games": {
+    "herding": {
+      "supported": true,
+      "title": "星夜赶羊",
+      "shortTitle": "星夜赶羊",
+      "subtitle": "在星空营地将迷路小羊赶回右侧营门",
+      "playerLabel": "营地犬",
+      "goalLabel": "营地入口",
+      "goalCountPrefix": "已归营",
+      "caughtStatLabel": "归营羊数",
+      "actionLabel": "星光驱赶",
+      "actionCallout": "集合！",
+      "scoreVerb": "归营",
+      "wakeCallout": "醒啦！",
+      "waveBannerTemplate": "第 {wave} 波小羊出现！",
+      "showCharacterTags": false,
+      "prefixCharacterName": false,
+      "catchCallouts": ["安全归营~", "好耶！"],
+      "verdicts": [
+        { "minScore": 200, "title": "星空牧羊大师！", "subtitle": "全部小羊都乖乖回营地啦！" },
+        { "minScore": 0,   "title": "再接再厉！", "subtitle": "按 Space 释放驱赶波更快入圈！" }
+      ]
+    },
+    "leapfrog": {
+      "supported": true,
+      "title": "星空跳羊",
+      "shortTitle": "星空跳羊",
+      "subtitle": "在当前草原助跑起跳越过真实话题羊",
+      "playerLabel": "营地犬",
+      "actionLabel": "踏星起跳",
+      "scoreVerb": "跳羊",
+      "jumpCallouts": ["漂亮一跃！", "飞起来啦！"],
+      "tumbleCallouts": ["哎呀绊倒了！", "眼冒金星~"]
+    },
+    "counting": {
+      "supported": true,
+      "title": "星夜数羊眼力王",
+      "shortTitle": "星夜数羊",
+      "subtitle": "5 轮眼力抢答！数清奔跑真羊数量，识破混入队伍的干扰角色",
+      "decoyLabel": "捣蛋星犬",
+      "decoySprite": "pet",
+      "decoyAccessory": "sunglasses",
+      "decoyHint": "混入队伍的捣蛋星犬不计入真羊！",
+      "answerPrompt": "刚才跑过去几只真羊？（不算捣蛋星犬哦！）",
+      "revealTemplate": "真羊 {trueCount} 只，另混入 {decoyCount} 只{decoyLabel}！",
+      "roundBannerTemplate": "第 {round} / {total} 轮 · 准备数羊！",
+      "caughtStatLabel": "精准命中",
+      "actionLabel": "确认提交",
+      "accentColor": "#4d7ea8",
+      "decoyAccent": "#f6bd60",
+      "perfectCallout": "PERFECT! 火眼金睛！",
+      "closeCallout": "只差 1 只！好接近！",
+      "missCallout": "被捣蛋星犬带偏啦！",
+      "verdicts": [
+        { "minScore": 550, "title": "星空火眼金睛王！", "subtitle": "五轮全中，眼力无人能敌！" },
+        { "minScore": 340, "title": "星空鹰眼达人", "subtitle": "群羊疾驰也能稳稳数清！" },
+        { "minScore": 160, "title": "眼力小能手", "subtitle": "高轮次盯紧干扰角色，冲刺满分！" },
+        { "minScore": 0,   "title": "数着数着看星星去了…", "subtitle": "再试一局练出火眼金睛！" }
+      ]
+    }
+  }
+}
+```
+
+> `games.counting` 干扰角色渲染字段说明：
+> - `decoySprite`：`"pet"`（复用当前皮肤主角色精灵）、`"husky"`（使用哈士奇精灵）或配合 `sprites.decoy` 提供自定义相对图片路径；
+> - `decoyAccessory`：`"sunglasses"`（墨镜）、`"disguise"`（头顶伪装羊毛团）或 `"none"`（无附加饰品）。
+
+## 4. 安全与校验约束
+
+- `skin.json` 单文件上限 `256 KB`，单张图片上限 `10 MB`，最多同时加载 `64` 个外部皮肤包。
+- 所有资源路径必须是包内相对路径，严禁 `..`、绝对路径、URL（`http:`/`data:`）及指向包外的符号链接。
+- CSS 变量与滤镜字段均经过严格白名单与注入特征过滤（拒绝 `url(...)`、`expression(...)`、`@import`、`;`、`{`、`}` 等）。
+- 外部图片响应自带 `Content-Security-Policy: default-src 'none'; script-src 'none'; ...` 与 `X-Content-Type-Options: nosniff`。

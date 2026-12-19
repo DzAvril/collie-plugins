@@ -25,13 +25,135 @@
     { id: "clear",        label: "晴",   fullLabel: "白天晴", icon: "☀", period: "day",   condition: "clear",        windKmh: 9 },
     { id: "cloudy",       label: "多云", fullLabel: "多云",   icon: "☁", period: "day",   condition: "cloudy",       windKmh: 14 },
     { id: "rain",         label: "雨",   fullLabel: "细雨",   icon: "☂", period: "day",   condition: "rain",         windKmh: 22 },
-    { id: "thunderstorm", label: "雷雨", fullLabel: "雷阵雨", icon: "⚡", period: "day",   condition: "thunderstorm", windKmh: 32 },
+    { id: "thunderstorm", label: "雷雨", fullLabel: "雷阵雨", icon: "⚡", period: "day",   condition: "thunderstorm", windKmh: 36 },
     { id: "snow",         label: "雪",   fullLabel: "飘雪",   icon: "❄", period: "day",   condition: "snow",         windKmh: 13 },
-    { id: "fog",          label: "雾",   fullLabel: "薄雾",   icon: "≡", period: "day",   condition: "fog",          windKmh: 5 },
+    { id: "fog",          label: "雾",   fullLabel: "薄雾",   icon: "≡", period: "day",   condition: "fog",          windKmh: 3 },
     { id: "dawn",         label: "清晨", fullLabel: "清晨",   icon: "☼", period: "dawn",  condition: "clear",        windKmh: 7 },
     { id: "dusk",         label: "黄昏", fullLabel: "黄昏",   icon: "◐", period: "dusk",  condition: "clear",        windKmh: 10 },
     { id: "night",        label: "夜晚", fullLabel: "夜晚",   icon: "☾", period: "night", condition: "clear",        windKmh: 6 },
   ]);
+
+  const WIND_PREVIEW_OPTIONS = Object.freeze([
+    { id: "calm",   label: "静风", kmh: 2,  hint: "0–3 km/h" },
+    { id: "breeze", label: "微风", kmh: 9,  hint: "4–12 km/h" },
+    { id: "fresh",  label: "清风", kmh: 18, hint: "13–24 km/h" },
+    { id: "strong", label: "强风", kmh: 36, hint: "25+ km/h" },
+  ]);
+
+  function classifyWindTier(windSpeedKmh) {
+    const v = clamp(Number.isFinite(Number(windSpeedKmh)) ? Number(windSpeedKmh) : 8, 0, 80);
+    if (v <= 3) return { id: "calm", label: "静风" };
+    if (v <= 12) return { id: "breeze", label: "微风" };
+    if (v <= 24) return { id: "fresh", label: "清风" };
+    if (v <= 38) return { id: "strong", label: "强风" };
+    return { id: "gale", label: "大风" };
+  }
+
+  /**
+   * Unified continuous Wind Coupling model (km/h -> windmill, grass/flowers, trees, clouds, sparse leaves).
+   * Strictly monotonic, smooth, and capped for 2.5D visual grace and 60fps predictability.
+   */
+  function computeWindCoupling(windSpeedKmh) {
+    const v = clamp(Number.isFinite(Number(windSpeedKmh)) ? Number(windSpeedKmh) : 8, 0, 80);
+    const tier = classifyWindTier(v);
+    const windSpeed = Number(clamp(0.28 + Math.pow(v / 14, 0.92) * 0.85, 0.28, 3.0).toFixed(2));
+    const windmillSpeedMul = v < 0.8
+      ? 0
+      : Number(clamp(0.05 + Math.pow((v - 0.8) / 13.5, 1.05) * 1.05, 0.05, 3.15).toFixed(2));
+    const grassAmp = Number(clamp(0.03 + Math.pow(v / 26, 0.95) * 0.88, 0.03, 1.35).toFixed(3));
+    const grassLean = Number(clamp(Math.pow(v / 36, 1.25) * 0.78, 0, 1.0).toFixed(3));
+    const grassFreq = Number(clamp(0.50 + Math.pow(v / 20, 0.85) * 1.12, 0.50, 2.75).toFixed(3));
+    const treeAmp = v <= 1.5
+      ? 0
+      : Number(clamp(0.08 + Math.pow((v - 1.5) / 26, 1.05) * 0.96, 0.08, 1.25).toFixed(3));
+    const treeLean = v <= 2
+      ? 0
+      : Number(clamp(0.04 + Math.pow((v - 2) / 30, 1.15) * 0.62, 0, 0.72).toFixed(3));
+    const treeFreq = Number(clamp(0.55 + Math.pow(v / 20, 0.82) * 0.95, 0.55, 2.20).toFixed(3));
+    const cloudDriftMul = Number(clamp(0.32 + (v / 12.5), 0.32, 3.20).toFixed(2));
+    const leafRate = v < 20
+      ? 0
+      : Number(clamp((v - 20) / 22, 0, 1).toFixed(3));
+    return {
+      windKmh: Number(v.toFixed(1)),
+      windTier: tier.id,
+      windTierLabel: tier.label,
+      windNorm: Number(clamp(v / 40, 0, 1).toFixed(3)),
+      windSpeed,
+      windmillSpeedMul,
+      grassAmp,
+      grassLean,
+      grassFreq,
+      treeAmp,
+      treeLean,
+      treeFreq,
+      cloudDriftMul,
+      leafRate,
+    };
+  }
+
+  /**
+   * Compute GPU-composited CSS custom properties from a wind state (updated ONLY on state change, never per-frame).
+   */
+  function computeWindCssVars(windState, paused) {
+    const ws = windState || computeWindCoupling(8);
+    const kmh = Number.isFinite(Number(ws.windKmh)) ? Number(ws.windKmh) : 8;
+    const tier = ws.windTier || classifyWindTier(kmh).id;
+    if (paused) {
+      return {
+        tier,
+        paused: true,
+        vars: {
+          "--wind-kmh": String(Math.round(kmh)),
+          "--wind-duration": "0s",
+          "--wind-amp": "0deg",
+          "--wind-lean": "0deg",
+          "--wind-tree-duration": "0s",
+          "--wind-tree-amp": "0deg",
+          "--wind-tree-lean": "0deg",
+          "--wind-windmill-duration": "0s",
+          "--wind-play-state": "paused",
+        },
+      };
+    }
+    const gFreq = Math.max(0.4, Number(ws.grassFreq || 0.9));
+    const tFreq = Math.max(0.3, Number(ws.treeFreq || 0.7));
+    const wmMul = Number(ws.windmillSpeedMul || 0);
+    return {
+      tier,
+      paused: false,
+      vars: {
+        "--wind-kmh": String(Math.round(kmh)),
+        "--wind-duration": `${(6.283 / (gFreq * 1.45)).toFixed(2)}s`,
+        "--wind-amp": `${(Number(ws.grassAmp || 0) * 8.5).toFixed(2)}deg`,
+        "--wind-lean": `${(Number(ws.grassLean || 0) * 9.0).toFixed(2)}deg`,
+        "--wind-tree-duration": `${(6.283 / (tFreq * 1.1)).toFixed(2)}s`,
+        "--wind-tree-amp": `${(Number(ws.treeAmp || 0) * 5.5).toFixed(2)}deg`,
+        "--wind-tree-lean": `${(Number(ws.treeLean || 0) * 5.0).toFixed(2)}deg`,
+        "--wind-windmill-duration": wmMul > 0.02 ? `${(15.0 / wmMul).toFixed(2)}s` : "0s",
+        "--wind-play-state": "running",
+      },
+    };
+  }
+
+  function applyWindCoupling(target, windSpeedKmh) {
+    const wc = computeWindCoupling(windSpeedKmh);
+    target.windKmh = wc.windKmh;
+    target.windTier = wc.windTier;
+    target.windTierLabel = wc.windTierLabel;
+    target.windNorm = wc.windNorm;
+    target.windSpeed = wc.windSpeed;
+    target.windmillSpeedMul = wc.windmillSpeedMul;
+    target.grassAmp = wc.grassAmp;
+    target.grassLean = wc.grassLean;
+    target.grassFreq = wc.grassFreq;
+    target.treeAmp = wc.treeAmp;
+    target.treeLean = wc.treeLean;
+    target.treeFreq = wc.treeFreq;
+    target.cloudDriftMul = wc.cloudDriftMul;
+    target.leafRate = wc.leafRate;
+    return target;
+  }
 
   const PRESETS = {
     clear: {
@@ -507,23 +629,23 @@
       out.ambientAnimated = true;
     }
 
-    // Wind speed coupling (km/h -> subtle, realistic windmill & cloud & particle drift scaling)
-    const kmh = Number(windSpeedKmh);
-    if (Number.isFinite(kmh) && kmh >= 0) {
-      const windMul = clamp(0.62 + kmh / 20.0, 0.62, 2.45);
-      out.windSpeed = Number((out.windSpeed * 0.45 + windMul * 0.55).toFixed(2));
-      out.windmillSpeedMul = Number(clamp(0.55 + kmh / 18.0, 0.55, 2.40).toFixed(2));
-      out.cloudDriftMul = Number(clamp(0.50 + kmh / 16.0, 0.50, 2.50).toFixed(2));
-    } else {
-      out.windSpeed = wx.windSpeed;
-      out.windmillSpeedMul = wx.windmillSpeedMul;
-      out.cloudDriftMul = wx.cloudDriftMul;
-    }
+    // Unified wind speed coupling (km/h -> windmill, grass/flowers, trees, clouds & sparse leaves)
+    const fallbackKmh = Number.isFinite(Number(wx.windKmh))
+      ? Number(wx.windKmh)
+      : Number(wx.windSpeed || 1) * 10;
+    const kmh = (windSpeedKmh !== null && windSpeedKmh !== undefined && Number.isFinite(Number(windSpeedKmh)) && Number(windSpeedKmh) >= 0)
+      ? Number(windSpeedKmh)
+      : fallbackKmh;
+    applyWindCoupling(out, kmh);
 
     return out;
   }
 
   function clonePreset(p) {
+    const fallbackKmh = Number.isFinite(Number(p.windKmh))
+      ? Number(p.windKmh)
+      : clamp(Number(p.windSpeed || 1) * 10, 0, 60);
+    const wc = computeWindCoupling(fallbackKmh);
     return {
       id: p.id,
       period: p.period || (p.useNightBackdrop ? "night" : "day"),
@@ -547,9 +669,20 @@
       moonAlpha: Number(p.moonAlpha ?? 0),
       lanternAlpha: Number(p.lanternAlpha ?? (p.useNightBackdrop ? 1 : 0)),
       lightningEnabled: Boolean(p.lightningEnabled),
-      windSpeed: p.windSpeed,
-      windmillSpeedMul: p.windmillSpeedMul,
-      cloudDriftMul: Number(p.cloudDriftMul ?? p.windSpeed ?? 1.0),
+      windKmh: Number(p.windKmh ?? wc.windKmh),
+      windTier: p.windTier || wc.windTier,
+      windTierLabel: p.windTierLabel || wc.windTierLabel,
+      windNorm: Number(p.windNorm ?? wc.windNorm),
+      windSpeed: Number(p.windSpeed ?? wc.windSpeed),
+      windmillSpeedMul: Number(p.windmillSpeedMul ?? wc.windmillSpeedMul),
+      grassAmp: Number(p.grassAmp ?? wc.grassAmp),
+      grassLean: Number(p.grassLean ?? wc.grassLean),
+      grassFreq: Number(p.grassFreq ?? wc.grassFreq),
+      treeAmp: Number(p.treeAmp ?? wc.treeAmp),
+      treeLean: Number(p.treeLean ?? wc.treeLean),
+      treeFreq: Number(p.treeFreq ?? wc.treeFreq),
+      cloudDriftMul: Number(p.cloudDriftMul ?? wc.cloudDriftMul),
+      leafRate: Number(p.leafRate ?? wc.leafRate),
       particleMode: p.particleMode,
       particleRate: p.particleRate,
       ambientAnimated: Boolean(p.ambientAnimated),
@@ -583,6 +716,7 @@
     let envData = null;
     let autoEnvironment = true;
     let previewId = null; // null | one of PREVIEW_OPTIONS[].id
+    let windOverrideKmh = null; // null | number (km/h preview override)
 
     let cur = clonePreset(PRESETS.clear);
     let resolvedKey = "clear|day|clear";
@@ -591,14 +725,16 @@
     let cachedState = null;
 
     function syncCachedState() {
-      const modeTag = previewId
+      const modeTag = (previewId || windOverrideKmh !== null)
         ? "preview"
         : (selected === "auto" && autoEnvironment && envData ? "auto-env" : (selected === "auto" ? "auto" : "manual"));
+      const tier = classifyWindTier(cur.windKmh);
       cachedState = {
         selected,
         mode: modeTag,
         autoEnvironment,
         previewId,
+        windOverrideKmh,
         resolved: cur.id,
         period: cur.period,
         condition: cur.condition,
@@ -621,9 +757,20 @@
         moonAlpha: cur.moonAlpha,
         lanternAlpha: cur.lanternAlpha,
         lightningEnabled: cur.lightningEnabled,
+        windKmh: Number(Number(cur.windKmh ?? 8).toFixed(1)),
+        windTier: tier.id,
+        windTierLabel: tier.label,
+        windNorm: Number(clamp((cur.windKmh ?? 8) / 40, 0, 1).toFixed(3)),
         windSpeed: cur.windSpeed,
         windmillSpeedMul: cur.windmillSpeedMul,
+        grassAmp: cur.grassAmp,
+        grassLean: cur.grassLean,
+        grassFreq: cur.grassFreq,
+        treeAmp: cur.treeAmp,
+        treeLean: cur.treeLean,
+        treeFreq: cur.treeFreq,
         cloudDriftMul: cur.cloudDriftMul,
+        leafRate: cur.leafRate,
         particleMode: cur.particleMode,
         particleRate: cur.particleRate,
         ambientAnimated: cur.ambientAnimated,
@@ -689,25 +836,40 @@
       return previewId;
     }
 
+    function setWindOverride(kmh) {
+      if (kmh === null || kmh === undefined || kmh === "") {
+        windOverrideKmh = null;
+      } else {
+        const n = Number(kmh);
+        if (!Number.isFinite(n) || n < 0) return windOverrideKmh;
+        windOverrideKmh = clamp(n, 0, 80);
+      }
+      transitionProgress = 0;
+      stateDirty = true;
+      return windOverrideKmh;
+    }
+
     function resolve(ctx) {
       let target;
       if (previewId) {
         const pv = PREVIEW_OPTIONS.find((p) => p.id === previewId);
+        const effWind = windOverrideKmh !== null ? windOverrideKmh : pv?.windKmh;
         target = pv
-          ? composeAtmosphere(pv.period, pv.condition, pv.windKmh, 0.8)
-          : PRESETS.clear;
+          ? composeAtmosphere(pv.period, pv.condition, effWind, 0.8)
+          : clonePreset(PRESETS.clear);
       } else if (selected === "auto" && autoEnvironment && envData && !weatherSource) {
         const period = envData.time?.period || "day";
         const condition = envData.weather?.condition || "clear";
-        const windKmh = envData.weather?.wind_speed_kmh;
+        const windKmh = windOverrideKmh !== null ? windOverrideKmh : envData.weather?.wind_speed_kmh;
         const intensity = envData.weather?.intensity ?? 0.65;
         target = composeAtmosphere(period, condition, windKmh, intensity);
       } else {
         const nextId = resolvePresetId(selected, ctx, weatherSource);
-        target = PRESETS[nextId] || PRESETS.clear;
+        target = clonePreset(PRESETS[nextId] || PRESETS.clear);
+        if (windOverrideKmh !== null) applyWindCoupling(target, windOverrideKmh);
       }
 
-      const nextKey = `${target.id}|${target.period}|${target.condition}|${Number(target.windmillSpeedMul || 1).toFixed(2)}`;
+      const nextKey = `${target.id}|${target.period}|${target.condition}|${Number(target.windKmh ?? 8).toFixed(1)}|${Number(target.windmillSpeedMul || 0).toFixed(2)}`;
       if (nextKey !== resolvedKey) {
         resolvedKey = nextKey;
         transitionProgress = 0;
@@ -754,9 +916,17 @@
       cur.moonAlpha = lerp(cur.moonAlpha, target.moonAlpha ?? 0, k);
       cur.lanternAlpha = lerp(cur.lanternAlpha, target.lanternAlpha ?? 0, k);
       cur.lightningEnabled = Boolean(target.lightningEnabled);
+      cur.windKmh = lerp(cur.windKmh ?? 8, target.windKmh ?? 8, k);
       cur.windSpeed = lerp(cur.windSpeed, target.windSpeed, k);
       cur.windmillSpeedMul = lerp(cur.windmillSpeedMul, target.windmillSpeedMul, k);
+      cur.grassAmp = lerp(cur.grassAmp ?? 0.25, target.grassAmp ?? 0.25, k);
+      cur.grassLean = lerp(cur.grassLean ?? 0.1, target.grassLean ?? 0.1, k);
+      cur.grassFreq = lerp(cur.grassFreq ?? 0.9, target.grassFreq ?? 0.9, k);
+      cur.treeAmp = lerp(cur.treeAmp ?? 0.1, target.treeAmp ?? 0.1, k);
+      cur.treeLean = lerp(cur.treeLean ?? 0.05, target.treeLean ?? 0.05, k);
+      cur.treeFreq = lerp(cur.treeFreq ?? 0.7, target.treeFreq ?? 0.7, k);
       cur.cloudDriftMul = lerp(cur.cloudDriftMul, target.cloudDriftMul ?? target.windSpeed, k);
+      cur.leafRate = lerp(cur.leafRate ?? 0, target.leafRate ?? 0, k);
       cur.particleMode = target.particleMode;
       cur.particleRate = lerp(cur.particleRate, target.particleRate, k);
       cur.ambientAnimated = target.ambientAnimated;
@@ -766,7 +936,9 @@
         Math.abs(cur.tintAlpha - target.tintAlpha) < 0.003 &&
         Math.abs(cur.fogAlpha - (target.fogAlpha ?? 0)) < 0.004 &&
         Math.abs(cur.cloudCover - (target.cloudCover ?? 0.28)) < 0.008 &&
-        Math.abs(cur.windSpeed - target.windSpeed) < 0.01;
+        Math.abs(cur.windSpeed - target.windSpeed) < 0.01 &&
+        Math.abs((cur.windKmh ?? 8) - (target.windKmh ?? 8)) < 0.08 &&
+        Math.abs((cur.windmillSpeedMul ?? 0) - (target.windmillSpeedMul ?? 0)) < 0.01;
       if (settled) {
         cur = clonePreset(target);
         transitionProgress = 1;
@@ -791,6 +963,8 @@
       isAutoEnvironment: () => autoEnvironment,
       setPreview,
       getPreview: () => previewId,
+      setWindOverride,
+      getWindOverride: () => windOverrideKmh,
       resolve,
       snap,
       step,
@@ -804,6 +978,10 @@
     PERIOD_META,
     CONDITION_META,
     PREVIEW_OPTIONS,
+    WIND_PREVIEW_OPTIONS,
+    classifyWindTier,
+    computeWindCoupling,
+    computeWindCssVars,
     composeAtmosphere,
     computeLocalFallbackEnvironment,
     advanceEnvironmentClock,

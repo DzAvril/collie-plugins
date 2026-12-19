@@ -38,9 +38,18 @@
     const Actions = global.ColliePastureActions;
     const Drawer = global.ColliePastureDrawer;
     const Appearance = global.ColliePastureAppearance;
+    const SpritesMod = global.ColliePastureSprites;
     const SoundMod = global.ColliePastureSound;
+    const GameMod = global.ColliePastureGame;
+
+    let activeGameSession = null;
+    let activeGameId = GameMod ? GameMod.DEFAULT_GAME_ID : "herding";
+    let savedCameraBeforeGame = null;
+    let lastGameSummary = null;
+    let gamePopoverOpen = false;
 
     let viewMode = "topic";
+    let skinPopoverOpen = false;
     let activeFilter = null; // null | "working" | "scheduled" | "attention" | "idle"
     let expandedTopicKey = null;
     let searchFilterTimer = 0;
@@ -55,6 +64,14 @@
     const ENV_AUTO_STORAGE_KEY = "collie.pasture.envAuto";
     const PINNED_LOC_STORAGE_KEY = "collie.pasture.pinnedLocation";
     let effectsEnabled = true;
+    let reducedMotion = false;
+    let lastWindCssSig = "";
+    try {
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+        reducedMotion = Boolean(mq && mq.matches);
+      }
+    } catch (_) {}
     let labelsHidden = false;
     let autoEnvEnabled = true;
     let manualThemeOverride = false;
@@ -114,6 +131,27 @@
       store.releaseTopicToMeadow(topicKey);
       renderer.flyToTopic(topicKey, "#2a8c57");
       showToast(`已将「${label}」放回草原吃草`);
+    }
+
+    function handleMoveTopicSheep(topicKey, placed, topicTitle) {
+      const model = store.getModel();
+      const tp = model?.allPens?.find((p) => p.key === topicKey);
+      const label = topicTitle || tp?.title || topicKey;
+      if (!placed || !Number.isFinite(Number(placed.x)) || !Number.isFinite(Number(placed.y))) return;
+      store.setCustomSheepPosition(topicKey, placed);
+      showToast(`已移动「${label}」到新位置`, {
+        actionLabel: "恢复自动排布",
+        onAction: () => handleResetTopicSheepPosition(topicKey, label),
+      });
+    }
+
+    function handleResetTopicSheepPosition(topicKey, topicTitle) {
+      const model = store.getModel();
+      const tp = model?.allPens?.find((p) => p.key === topicKey);
+      const label = topicTitle || tp?.title || topicKey;
+      if (store.clearCustomSheepPosition(topicKey)) {
+        showToast(`已恢复「${label}」自动排布`);
+      }
     }
 
     const drawer = Drawer.createDrawer({
@@ -176,6 +214,27 @@
         Appearance.setAutoTheme(want);
       } else {
         Appearance.setAutoTheme(null);
+      }
+    }
+
+    function syncWindCssVars(wState) {
+      const wm = global.ColliePastureWeather;
+      if (typeof document === "undefined" || !wm || typeof wm.computeWindCssVars !== "function") return;
+      const ws = wState || (renderer && typeof renderer.getWeatherState === "function" ? renderer.getWeatherState() : null);
+      const effectiveWind = (ws && ws.windOverrideKmh !== null && ws.windOverrideKmh !== undefined && typeof wm.computeWindCoupling === "function")
+        ? wm.computeWindCoupling(ws.windOverrideKmh)
+        : ws;
+      const paused = !effectsEnabled || reducedMotion;
+      const spec = wm.computeWindCssVars(effectiveWind, paused);
+      const sig = `${spec.tier}|${paused ? 1 : 0}|${spec.vars["--wind-kmh"]}|${spec.vars["--wind-duration"]}|${spec.vars["--wind-amp"]}|${spec.vars["--wind-windmill-duration"]}`;
+      if (sig === lastWindCssSig) return;
+      lastWindCssSig = sig;
+      const rootEl = document.documentElement;
+      if (!rootEl) return;
+      rootEl.dataset.windTier = spec.tier;
+      rootEl.dataset.ecoMode = paused ? "1" : "0";
+      for (const [k, v] of Object.entries(spec.vars)) {
+        rootEl.style.setProperty(k, v);
       }
     }
 
@@ -250,10 +309,20 @@
         wpTime.textContent = pLbl ? `${hhmm} · ${pLbl}` : hhmm;
       }
       if (wpWind) {
-        const wKmh = env?.weather?.wind_speed_kmh;
+        const hasWindOverride = ws?.windOverrideKmh !== null && ws?.windOverrideKmh !== undefined;
+        const hasWindPreview = hasWindOverride || Boolean(ws?.previewId);
+        const rawKmh = hasWindOverride
+          ? ws.windOverrideKmh
+          : (ws?.previewId && pvObj ? pvObj.windKmh : (env?.weather?.wind_speed_kmh ?? ws?.windKmh));
         const hum = env?.weather?.humidity_pct;
-        const wStr = Number.isFinite(Number(wKmh)) ? `${Math.round(Number(wKmh))} km/h` : "--";
-        const hStr = Number.isFinite(Number(hum)) ? `${Math.round(Number(hum))}%` : "--";
+        const hasKmh = rawKmh !== null && rawKmh !== undefined && Number.isFinite(Number(rawKmh));
+        const tierLbl = hasKmh && WeatherMod && typeof WeatherMod.classifyWindTier === "function"
+          ? WeatherMod.classifyWindTier(Number(rawKmh)).label
+          : (ws?.windTierLabel || "");
+        const wStr = hasKmh ? `${Math.round(Number(rawKmh))} km/h${tierLbl ? " " + tierLbl : ""}` : "--";
+        const hStr = hasWindPreview
+          ? "预览"
+          : (Number.isFinite(Number(hum)) ? `${Math.round(Number(hum))}%` : "--");
         wpWind.textContent = `${wStr} · ${hStr}`;
       }
       if (wpSun) {
@@ -268,11 +337,21 @@
         wpAuto.classList.toggle("active", on);
         wpAuto.setAttribute("aria-checked", String(on));
       }
-      if (wpClear) wpClear.classList.toggle("hidden", !ws?.previewId);
+      if (wpClear) wpClear.classList.toggle("hidden", !ws?.previewId && (ws?.windOverrideKmh === null || ws?.windOverrideKmh === undefined));
 
       if (wpGrid) {
         for (const btn of wpGrid.querySelectorAll(".wp-chip")) {
           btn.classList.toggle("active", btn.dataset.previewId === (ws?.previewId || ""));
+        }
+      }
+      const wpClearWind = $("wp-clear-wind");
+      const hasWindOverride = ws?.windOverrideKmh !== null && ws?.windOverrideKmh !== undefined;
+      if (wpClearWind) wpClearWind.classList.toggle("hidden", !hasWindOverride);
+      const wpWindGrid = $("wp-wind-grid");
+      if (wpWindGrid) {
+        const activeKmh = hasWindOverride ? Math.round(Number(ws.windOverrideKmh)) : null;
+        for (const btn of wpWindGrid.querySelectorAll(".wp-chip")) {
+          btn.classList.toggle("active", activeKmh !== null && Number(btn.dataset.windKmh) === activeKmh);
         }
       }
 
@@ -343,10 +422,11 @@
         }
       }
       if (btn) {
-        btn.classList.toggle("is-preview", Boolean(wState.previewId));
+        btn.classList.toggle("is-preview", Boolean(wState.previewId || (wState.windOverrideKmh !== null && wState.windOverrideKmh !== undefined)));
         btn.classList.toggle("is-open", weatherPopoverOpen);
       }
       syncEnvironmentTheme(wState);
+      syncWindCssVars(wState);
       if (weatherPopoverOpen) renderWeatherPopover(wState);
     }
 
@@ -370,7 +450,10 @@
         const parts = [];
         if (tp.latestSummary) parts.push(tp.latestSummary.slice(0, 100));
         if (tp.usage && tp.usage.total_tokens) parts.push(`累计 Token：${Store.formatTokenShort(tp.usage.total_tokens)}`);
-        parts.push("点击就近弹出话题进展与快捷回复");
+        const hasCustomPos = Boolean(model?.customSheepPositions && model.customSheepPositions[tp.key]);
+        parts.push(hasCustomPos
+          ? "已自定义位置 · 拖动可移位或收进羊圈，右键恢复自动排布"
+          : "点击查看话题进展与回复 · 拖动可自由换位或收进羊圈");
         body = parts.join("\n");
       } else if (hit.kind === "collie") {
         const r = model?.router;
@@ -382,21 +465,35 @@
           + `点击打开 ${petName} 统筹台、发起新话题或切换毛色`;
       } else if (hit.kind === "mailbox") {
         const mb = hit.data;
-        title = mb.attentionCount > 0 ? `待你拍板 (${mb.attentionCount})` : mb.reviewCount > 0 ? `待阅便签 (${mb.reviewCount})` : "路边木信箱";
+        const mbFallback = getActiveSkinLabels().mailboxTooltip || "路边木信箱";
+        title = mb.attentionCount > 0 ? `待你拍板 (${mb.attentionCount})` : mb.reviewCount > 0 ? `待阅便签 (${mb.reviewCount})` : mbFallback;
         meta = mb.cards[0]?.topic || "主线";
         body = mb.cards.length
           ? (mb.cards[0]?.summary || "").slice(0, 110) + "\n点击原地拍板或已阅收起"
           : "当前无待拍板卡片，风和日丽";
       } else if (hit.kind === "silo") {
         const t = model?.tokens;
-        title = "木谷仓 · 今日牧场收成";
+        title = getActiveSkinLabels().siloTooltip || "木谷仓 · 今日牧场收成";
         meta = `今日 ${Store.formatTokenShort(t?.todayTokens)} · 近7日 ${Store.formatTokenShort(t?.weekTokens)}`;
         body = `今日精确：${Store.formatTokenExact(t?.todayTokens)} tokens\n近7日精确：${Store.formatTokenExact(t?.weekTokens)} tokens\n点击查看 24h 活跃柱状图与 Top 3 话题`;
       } else if (hit.kind === "trough") {
         const q = model?.quota;
-        title = "狗粮储备 · 额度监测";
-        meta = q?.available ? `${q.primaryName} · 5h ${q.w5h ? q.w5h.remaining_pct + "%" : "--"} · 7d ${q.w7d ? q.w7d.remaining_pct + "%" : "--"}` : "未接滚动额度监控";
-        body = "狗粮盆 = 5h 短期额度 · 麻布大粮袋 = 7d 长期额度\n点击查看双额度进度条与重置倒计时";
+        const fmtPct = (w) => {
+          if (!w || w.remaining_pct === undefined || w.remaining_pct === null) return "--";
+          const r = Math.round(Number(w.remaining_pct) * 10) / 10;
+          return `${Number.isInteger(r) ? r : r.toFixed(1)}%`;
+        };
+        const skLbls = getActiveSkinLabels();
+        title = skLbls.troughTooltip || "狗粮储备 · 额度监测";
+        meta = q?.available
+          ? `${q.primaryName} · 5h ${fmtPct(q.w5h)} · 7d ${fmtPct(q.w7d)}`
+          : "未接滚动额度监控";
+        const bodyLines = [skLbls.troughDesc || "狗粮盆 = 5h 短期额度 · 麻布大粮袋 = 7d 长期额度"];
+        if (q?.costDisplay?.visible) {
+          bodyLines.push(`费用摘要：${q.costDisplay.hidden ? "已隐藏" : q.costDisplay.text}`);
+        }
+        bodyLines.push("点击切换主显示 Provider、配置费用显示与重置倒计时");
+        body = bodyLines.join("\n");
       } else if (hit.kind === "overlay-pin") {
         const pinned = Boolean(hit.data && hit.data.pinned);
         const label = hit.id === "silo" ? "谷仓 Token 卡片" : "狗粮额度卡片";
@@ -404,7 +501,7 @@
         meta = pinned ? "当前已常驻显示" : "当前仅悬浮弹出";
         body = pinned ? "点击图钉取消固定，移开鼠标后自动收起" : "点击图钉将该卡片常驻固定在草原上方";
       } else if (hit.kind === "barn") {
-        title = "羊圈 · 历史话题";
+        title = getActiveSkinLabels().barnTooltip || "羊圈 · 历史话题";
         meta = `羊圈历史话题 ${model?.counts?.barn || 0} 个（次级页可查 ${model?.counts?.barnAgents || 0} 个归档 Agent）`;
         body = "点击查阅羊圈历史话题或按需查看归档 Agent";
       } else if (hit.kind === "island") {
@@ -450,6 +547,8 @@
         else sound.playChime("complete");
       },
       onDropTopicToBarn: handleSendTopicToPen,
+      onMoveTopicSheep: handleMoveTopicSheep,
+      onResetTopicSheepPosition: handleResetTopicSheepPosition,
       onClick: (hit, worldPt, screenInfo) => {
         tooltip.classList.remove("visible");
         if (!hit) {
@@ -528,13 +627,325 @@
       },
     });
 
+    function getActiveSkinConfig() {
+      const activeId = (Appearance && typeof Appearance.getSkin === "function")
+        ? Appearance.getSkin()
+        : (renderer && typeof renderer.getSkin === "function" ? renderer.getSkin() : "pasture");
+      return (SpritesMod && typeof SpritesMod.getSkinConfig === "function")
+        ? SpritesMod.getSkinConfig(activeId)
+        : { id: "pasture", label: "水彩草原", shortLabel: "草原", scene: { labels: {} } };
+    }
+
+    function getActiveSkinLabels() {
+      const cfg = getActiveSkinConfig();
+      return (cfg && cfg.scene && cfg.scene.labels) || {};
+    }
+
+    function syncGameButtonSupportUI(skinCfg) {
+      const gBtn = $("btn-game");
+      if (!gBtn) return;
+      const sid = (skinCfg && skinCfg.id) || "pasture";
+      const supported = GameMod && typeof GameMod.hasAnySupportedGame === "function"
+        ? GameMod.hasAnySupportedGame(sid, skinCfg)
+        : true;
+      gBtn.classList.toggle("is-unsupported", !supported);
+      gBtn.dataset.gameSupported = supported ? "1" : "0";
+      if (!supported) {
+        gBtn.title = `当前皮肤「${skinCfg?.label || sid}」暂不支持游戏（点击查看说明）`;
+      } else {
+        gBtn.title = "游乐模式（牧羊赶圈 / 跳山羊 · 纯前端零侵入）";
+      }
+    }
+
+    function syncSkinUI(activeSkinId, opts) {
+      const cfg = (activeSkinId && SpritesMod && typeof SpritesMod.getSkinConfig === "function")
+        ? SpritesMod.getSkinConfig(activeSkinId)
+        : getActiveSkinConfig();
+      const skinLbl = $("skin-label");
+      const skinBtn = $("btn-skin");
+      if (skinLbl) skinLbl.textContent = cfg.shortLabel || cfg.label || "草原";
+      if (skinBtn) {
+        skinBtn.title = `画风皮肤：${cfg.label || cfg.id}（点击一键切换）`;
+        skinBtn.classList.toggle("is-open", skinPopoverOpen);
+      }
+      const gameSkinLbl = $("game-skin-label");
+      if (gameSkinLbl) gameSkinLbl.textContent = cfg.shortLabel || cfg.label || "草原";
+      syncGameButtonSupportUI(cfg);
+      if (gamePopoverOpen && typeof renderGamePopover === "function") {
+        renderGamePopover();
+      }
+      let exitedUnsupportedGame = false;
+      if (activeGameSession) {
+        const supported = GameMod && typeof GameMod.isGameSupportedForSkin === "function"
+          ? GameMod.isGameSupportedForSkin(activeGameId, cfg.id, cfg)
+          : true;
+        if (!supported) {
+          exitedUnsupportedGame = exitGameMode();
+          if (!(opts && opts.suppressUnsupportedToast)) {
+            showToast(`已切换画风：${cfg.label || cfg.id}（当前皮肤暂不支持游戏，已安全返回草原）`);
+          }
+        } else if (typeof activeGameSession.setSkin === "function") {
+          activeGameSession.setSkin(cfg.id);
+          if (typeof populateGameSelector === "function") populateGameSelector();
+          if (lastGameSummary && activeGameSession.getPhase && activeGameSession.getPhase() === "finished") {
+            const nextTheme = GameMod ? GameMod.getGameTheme(activeGameId, cfg.id, cfg) : null;
+            if (nextTheme) {
+              const v = typeof nextTheme.verdict === "function" ? nextTheme.verdict(lastGameSummary) : null;
+              showGameResult({
+                ...lastGameSummary,
+                skinId: cfg.id,
+                title: nextTheme.title,
+                scoreVerb: nextTheme.scoreVerb,
+                caughtStatLabel: nextTheme.caughtStatLabel || lastGameSummary.caughtStatLabel,
+                verdictTitle: v ? v.title : lastGameSummary.verdictTitle,
+                verdictSubtitle: v ? v.subtitle : lastGameSummary.verdictSubtitle,
+              });
+            }
+          }
+        }
+      }
+      const listEl = $("skin-list");
+      if (listEl) {
+        for (const item of listEl.querySelectorAll(".sp-item")) {
+          const isAct = item.dataset.skinId === cfg.id;
+          item.classList.toggle("active", isAct);
+          item.setAttribute("aria-checked", String(isAct));
+        }
+      }
+      return { exitedUnsupportedGame };
+    }
+
+    function closeSkinPopover() {
+      if (!skinPopoverOpen) return;
+      skinPopoverOpen = false;
+      const pop = $("skin-popover");
+      const btn = $("btn-skin");
+      if (pop) pop.classList.add("hidden");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        btn.classList.remove("is-open");
+      }
+    }
+
+    let lastSkinsFetchAt = 0;
+    async function fetchExternalSkins(opts) {
+      const force = Boolean(opts && opts.force);
+      const now = Date.now();
+      if (!force && now - lastSkinsFetchAt < 1500) {
+        return SpritesMod ? SpritesMod.listSkins() : [];
+      }
+      lastSkinsFetchAt = now;
+      if (typeof fetch !== "function" || !SpritesMod || typeof SpritesMod.registerExternalSkins !== "function") {
+        return SpritesMod ? SpritesMod.listSkins() : [];
+      }
+      try {
+        const res = await fetch("./api/skins", {
+          headers: { Accept: "application/json", "X-Collie-Pasture": "1" },
+          cache: "no-store",
+        });
+        if (!res.ok) return SpritesMod.listSkins();
+        const data = await res.json();
+        const list = Array.isArray(data?.skins) ? data.skins : [];
+        const registered = SpritesMod.registerExternalSkins(list);
+        const themeMap = Object.create(null);
+        const badgeAccentMap = Object.create(null);
+        for (const sk of registered) {
+          if (sk.theme) themeMap[sk.id] = sk.theme;
+          if (sk.scene && sk.scene.gameBadgeAccent) badgeAccentMap[sk.id] = sk.scene.gameBadgeAccent;
+        }
+        const allIds = SpritesMod.getSkinOrder ? SpritesMod.getSkinOrder() : SpritesMod.listSkins().map((s) => s.id);
+        let activeSkin = "pasture";
+        if (Appearance && typeof Appearance.setAvailableSkins === "function") {
+          const nextState = Appearance.setAvailableSkins(allIds, themeMap, badgeAccentMap);
+          activeSkin = nextState && nextState.skin ? nextState.skin : "pasture";
+        } else {
+          activeSkin = renderer.getSkin ? renderer.getSkin() : "pasture";
+        }
+        buildSkinPopoverList();
+        if (typeof renderer.setSkin === "function") {
+          renderer.setSkin(activeSkin, { force: true });
+        }
+        syncSkinUI(activeSkin);
+        return SpritesMod.listSkins();
+      } catch (_) {
+        return SpritesMod ? SpritesMod.listSkins() : [];
+      }
+    }
+
+    function openSkinPopover() {
+      if (weatherPopoverOpen) closeWeatherPopover();
+      if (gamePopoverOpen) closeGamePopover();
+      skinPopoverOpen = true;
+      syncSkinUI();
+      const pop = $("skin-popover");
+      const btn = $("btn-skin");
+      if (pop) pop.classList.remove("hidden");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "true");
+        btn.classList.add("is-open");
+      }
+      // Hot-discover newly dropped external skin packs when opening the picker
+      fetchExternalSkins();
+    }
+
+    function applySkin(nextSkinId, opts) {
+      const resolved = (SpritesMod && typeof SpritesMod.resolveSkinId === "function")
+        ? SpritesMod.resolveSkinId(nextSkinId)
+        : (nextSkinId || "pasture");
+      const wasInGame = Boolean(activeGameSession);
+      if (Appearance && typeof Appearance.setSkin === "function") {
+        Appearance.setSkin(resolved);
+      }
+      if (typeof renderer.setSkin === "function") {
+        renderer.setSkin(resolved);
+      }
+      const syncRes = syncSkinUI(resolved, { suppressUnsupportedToast: false });
+      const exitedFromGame = Boolean((syncRes && syncRes.exitedUnsupportedGame) || (wasInGame && !activeGameSession));
+      if (opts && opts.toast && !exitedFromGame) {
+        const cfg = (SpritesMod && typeof SpritesMod.getSkinConfig === "function")
+          ? SpritesMod.getSkinConfig(resolved)
+          : { label: resolved };
+        showToast(`已切换画风：${cfg.label || resolved}`);
+      }
+      return resolved;
+    }
+
+    function buildSkinPopoverList() {
+      const listEl = $("skin-list");
+      if (!listEl || !SpritesMod || typeof SpritesMod.listSkins !== "function") return;
+      listEl.replaceChildren();
+      const skins = SpritesMod.listSkins();
+      for (const sk of skins) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sp-item";
+        btn.dataset.skinId = sk.id;
+        btn.dataset.skinSource = sk.source || "builtin";
+        btn.setAttribute("role", "radio");
+        btn.setAttribute("aria-checked", "false");
+        const metaParts = [];
+        if (sk.author) metaParts.push(`作者：${sk.author}`);
+        if (sk.version) metaParts.push(`v${sk.version}`);
+        if (metaParts.length) btn.title = `${sk.label}（${metaParts.join(" · ")}）`;
+
+        const left = document.createElement("span");
+        left.className = "sp-item-left";
+        const preview = document.createElement("span");
+        preview.className = "sp-preview";
+        preview.dataset.skinId = sk.id;
+        preview.setAttribute("aria-hidden", "true");
+        if (sk.source === "external") {
+          if (sk.iconType === "image" && sk.icon) {
+            const img = document.createElement("img");
+            img.className = "sp-preview-img";
+            img.src = sk.icon;
+            img.alt = "";
+            preview.appendChild(img);
+          } else {
+            if (Array.isArray(sk.swatch) && sk.swatch.length >= 2) {
+              const stops = sk.swatch.map((c, idx) => {
+                const pct = Math.round((idx / (sk.swatch.length - 1)) * 100);
+                return `${c} ${pct}%`;
+              }).join(", ");
+              preview.style.setProperty("background", `linear-gradient(155deg, ${stops})`);
+            }
+            if (sk.icon) {
+              const ic = document.createElement("span");
+              ic.className = "sp-preview-icon";
+              ic.textContent = sk.icon;
+              preview.appendChild(ic);
+            }
+          }
+        }
+
+        const meta = document.createElement("span");
+        meta.className = "sp-item-meta";
+        const nameRow = document.createElement("span");
+        nameRow.className = "sp-item-name-row";
+        const nm = document.createElement("span");
+        nm.className = "sp-item-name";
+        nm.textContent = sk.label;
+        nameRow.appendChild(nm);
+        if (sk.source === "external") {
+          const extBadge = document.createElement("span");
+          extBadge.className = "sp-badge sp-badge-ext";
+          extBadge.textContent = "扩展";
+          nameRow.appendChild(extBadge);
+        }
+        const supportsAnyGame = GameMod && typeof GameMod.hasAnySupportedGame === "function"
+          ? GameMod.hasAnySupportedGame(sk.id, sk)
+          : true;
+        if (!supportsAnyGame) {
+          const noGameBadge = document.createElement("span");
+          noGameBadge.className = "sp-badge sp-badge-nogame";
+          noGameBadge.textContent = "不含游戏";
+          noGameBadge.title = "当前皮肤暂不支持游戏模式";
+          nameRow.appendChild(noGameBadge);
+        }
+        const desc = document.createElement("span");
+        desc.className = "sp-item-desc";
+        desc.textContent = sk.subtitle || (sk.author ? `DIY 皮肤 · ${sk.author}` : "第三方扩展皮肤");
+        meta.append(nameRow, desc);
+        left.append(preview, meta);
+
+        const chk = document.createElement("span");
+        chk.className = "sp-check";
+        chk.textContent = "✓";
+
+        btn.append(left, chk);
+        btn.addEventListener("click", () => {
+          const prev = renderer.getSkin ? renderer.getSkin() : "pasture";
+          applySkin(sk.id, { toast: prev !== sk.id });
+          closeSkinPopover();
+        });
+        listEl.appendChild(btn);
+      }
+      syncSkinUI();
+    }
+
     function syncAppearanceToCanvas() {
       const look = Appearance.getState();
       renderer.setAppearance(look.effectiveTheme, look.coat);
+      if (typeof renderer.setSkin === "function" && look.skin) {
+        renderer.setSkin(look.skin);
+      }
+      syncSkinUI(look.skin);
     }
+    buildSkinPopoverList();
     syncAppearanceToCanvas();
+    fetchExternalSkins({ force: true });
+
+    const skinBtnEl = $("btn-skin");
+    if (skinBtnEl) {
+      skinBtnEl.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (skinPopoverOpen) closeSkinPopover();
+        else openSkinPopover();
+      });
+    }
+    document.addEventListener("mousedown", (ev) => {
+      if (!skinPopoverOpen) return;
+      const wrap = $("btn-skin")?.parentElement;
+      if (wrap && !wrap.contains(ev.target)) {
+        closeSkinPopover();
+      }
+    });
     renderer.setEffectsEnabled(effectsEnabled);
+    renderer.setReducedMotion(reducedMotion);
     renderer.setLabelsHidden(labelsHidden);
+    syncWindCssVars(renderer.getWeatherState());
+    try {
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+        const onRmChange = (ev) => {
+          reducedMotion = Boolean(ev && ev.matches);
+          renderer.setReducedMotion(reducedMotion);
+          syncWindCssVars(renderer.getWeatherState());
+        };
+        if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", onRmChange);
+        else if (mq && typeof mq.addListener === "function") mq.addListener(onRmChange);
+      }
+    } catch (_) {}
     global.addEventListener("collie:theme", syncAppearanceToCanvas);
 
     // State fingerprint diff cache for HUD DOM nodes (0 DOM writes / 0 layout thrash when unchanged!)
@@ -587,11 +998,39 @@
         $("filter-attention").classList.toggle("has-items", hasAttn);
       }
 
-      const q = model.quota;
+      const q = model.quota || {};
+      const fmtQuotaNum = (w) => {
+        if (!w || w.remaining_pct === undefined || w.remaining_pct === null) return "";
+        const r = Math.round(Number(w.remaining_pct) * 10) / 10;
+        return `${Number.isInteger(r) ? r : r.toFixed(1)}%`;
+      };
+      const showProvTag = Boolean(
+        q.available && q.primaryShortName && (
+          (Array.isArray(q.providers) && q.providers.filter((p) => p.hasWindows).length > 1) ||
+          (q.prefs && q.prefs.primaryProvider && q.prefs.primaryProvider !== "auto")
+        )
+      );
+      const pctStr = q.available
+        ? [q.w5h ? `5h:${fmtQuotaNum(q.w5h)}` : "", q.w7d ? `7d:${fmtQuotaNum(q.w7d)}` : ""].filter(Boolean).join(" ")
+        : "";
       const qVal = q.available
-        ? [q.w5h ? `5h:${q.w5h.remaining_pct}%` : "", q.w7d ? `7d:${q.w7d.remaining_pct}%` : ""].filter(Boolean).join(" ")
-        : "未接";
+        ? (showProvTag ? `${q.primaryShortName} ${pctStr}` : pctStr)
+        : (q.costDisplay && q.costDisplay.visible ? (q.costDisplay.hidden ? "费用已隐藏" : q.costDisplay.text) : "未接");
       setTextIfChanged("val-quota", qVal);
+      const qTitleLines = [];
+      if (q.available) {
+        qTitleLines.push(`主显示：${q.primaryName} · ${pctStr}`);
+        if (q.fallbackActive && q.missingPreferredProvider) {
+          qTitleLines.push(`已选 ${q.missingPreferredProvider} 暂不可用，自动回退`);
+        }
+      } else {
+        qTitleLines.push("狗粮储备（狗粮盆=5h 短期额度，麻布大粮袋=7d 长期额度）");
+      }
+      if (q.costDisplay && q.costDisplay.visible) {
+        qTitleLines.push(`费用摘要：${q.costDisplay.hidden ? "已隐藏" : q.costDisplay.text}`);
+      }
+      qTitleLines.push("点击切换主 Provider、配置 24H/7d 费用与手动刷新");
+      setAttrIfChanged("hud-quota", "title", qTitleLines.join("\n"));
       const qLevel = q.available ? (q.level === "danger" ? "danger" : q.level === "warn" ? "warn" : "") : "";
       if (prevHud.qLevel !== qLevel) {
         prevHud.qLevel = qLevel;
@@ -776,6 +1215,7 @@
         }
       }
       updateHUD(state, model);
+      syncGameAttentionBadge(model);
       // Auto-clear active 4-state spotlight filter if SSE state transitions leave 0 matching sheep on the meadow
       if (activeFilter && typeof Renderer.reconcileSpotlightFilter === "function") {
         const rec = Renderer.reconcileSpotlightFilter(activeFilter, model.meadowTopics || []);
@@ -789,11 +1229,13 @@
         }
       }
       if (Store.detectNewAttentionAlerts(attentionTracker, model, Boolean(state.superSnap))) {
-        if (typeof sound.playDogBark === "function") sound.playDogBark();
-        else sound.playChime("attention");
-        const alertTopicKey = model.attentionCards[0]?.topic
-          || (model.meadowTopics || []).find((t) => t.state === "attention")?.key;
-        if (alertTopicKey) renderer.focusCollieOnTopic(alertTopicKey, "attention");
+        if (!activeGameSession) {
+          if (typeof sound.playDogBark === "function") sound.playDogBark();
+          else sound.playChime("attention");
+          const alertTopicKey = model.attentionCards[0]?.topic
+            || (model.meadowTopics || []).find((t) => t.state === "attention")?.key;
+          if (alertTopicKey) renderer.focusCollieOnTopic(alertTopicKey, "attention");
+        }
       }
       if (!terrainDirty && currentLayout && currentLayout.mode === viewMode && typeof Layout.syncLayoutData === "function") {
         const synced = Layout.syncLayoutData(currentLayout, model);
@@ -872,6 +1314,7 @@
       try { localStorage.setItem(EFFECTS_STORAGE_KEY, effectsEnabled ? "1" : "0"); } catch (_) {}
       renderer.setEffectsEnabled(effectsEnabled);
       syncEffectsBtn();
+      syncWindCssVars(renderer.getWeatherState());
       return effectsEnabled;
     }
     syncEffectsBtn();
@@ -896,6 +1339,12 @@
       }
       if (icOff) icOff.classList.toggle("hidden", on);
       if (icOn) icOn.classList.toggle("hidden", !on);
+      const gBtn = $("game-btn-sound");
+      const gOff = $("game-sound-off");
+      const gOn = $("game-sound-on");
+      if (gBtn) gBtn.setAttribute("aria-pressed", String(on));
+      if (gOff) gOff.classList.toggle("hidden", on);
+      if (gOn) gOn.classList.toggle("hidden", !on);
     }
     syncSoundBtn();
     const soundBtn = $("btn-sound");
@@ -951,6 +1400,8 @@
     }
 
     function openWeatherPopover() {
+      if (skinPopoverOpen) closeSkinPopover();
+      if (gamePopoverOpen) closeGamePopover();
       weatherPopoverOpen = true;
       renderWeatherPopover(renderer.getWeatherState());
       const pop = $("weather-popover");
@@ -979,8 +1430,18 @@
     function applyWeatherPreview(previewId, opts) {
       if (previewId) {
         manualThemeOverride = false;
+      } else if (!opts || opts.clearWind !== false) {
+        renderer.setWindOverride(null, { snap: Boolean(opts && opts.snap) });
       }
       renderer.setWeatherPreview(previewId || null, { snap: Boolean(opts && opts.snap) });
+      const ws = renderer.getWeatherState();
+      updateWeatherPill(ws);
+      renderWeatherPopover(ws);
+      return ws;
+    }
+
+    function applyWindOverride(kmh, opts) {
+      renderer.setWindOverride(kmh, { snap: Boolean(opts && opts.snap) });
       const ws = renderer.getWeatherState();
       updateWeatherPill(ws);
       renderWeatherPopover(ws);
@@ -1402,6 +1863,39 @@
       }
     }
 
+    // Build compact 4-tier wind coupling preview chips inside #weather-popover
+    const wpWindGrid = $("wp-wind-grid");
+    if (wpWindGrid && WeatherMod && Array.isArray(WeatherMod.WIND_PREVIEW_OPTIONS)) {
+      wpWindGrid.replaceChildren();
+      for (const opt of WeatherMod.WIND_PREVIEW_OPTIONS) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "wp-chip";
+        chip.dataset.windTier = opt.id;
+        chip.dataset.windKmh = String(opt.kmh);
+        chip.title = `预览${opt.label}（${opt.hint}，联动风车/草丛/树冠）`;
+        chip.textContent = opt.label;
+        chip.addEventListener("click", () => {
+          const curWind = renderer.getWeatherState()?.windOverrideKmh;
+          if (curWind !== null && curWind !== undefined && Math.round(Number(curWind)) === opt.kmh) {
+            applyWindOverride(null);
+            showToast("已恢复实时风速联动");
+          } else {
+            applyWindOverride(opt.kmh);
+            showToast(`正在预览风速：${opt.label}（${opt.kmh} km/h）`);
+          }
+        });
+        wpWindGrid.appendChild(chip);
+      }
+    }
+    const wpClearWind = $("wp-clear-wind");
+    if (wpClearWind) {
+      wpClearWind.addEventListener("click", () => {
+        applyWindOverride(null);
+        showToast("已恢复实时风速联动");
+      });
+    }
+
     // Browser Geolocation (short timeout, silent fallback, zero annoying permission popups if denied)
     async function probeBrowserCoords(timeoutMs, forceFresh) {
       if (typeof navigator === "undefined" || !navigator.geolocation || typeof navigator.geolocation.getCurrentPosition !== "function") {
@@ -1607,7 +2101,7 @@
     const wpClearPreview = $("wp-clear-preview");
     if (wpClearPreview) {
       wpClearPreview.addEventListener("click", () => {
-        applyWeatherPreview(null);
+        applyWeatherPreview(null, { clearWind: true });
         showToast("已恢复实时草原环境");
       });
     }
@@ -2005,9 +2499,739 @@
       return Boolean(el.isContentEditable);
     }
 
+    /* ---------------- Isolated Pure-Frontend Game Mode Controller ---------------- */
+    function syncPlaytimeUI(snap) {
+      const s = snap || (playtimeTracker ? playtimeTracker.getSnapshot() : null);
+      if (!s) return;
+      const hudTime = $("game-today-time");
+      const popTime = $("gp-today-pill");
+      if (hudTime) hudTime.textContent = s.formattedTotal || "00:00";
+      if (popTime) popTime.textContent = `今日已玩 ${s.formattedTotal || "00:00"}`;
+      if (gamePopoverOpen) renderGamePopover();
+    }
+
+    function hideWellnessReminder() {
+      const el = $("game-wellness");
+      if (el) el.classList.add("hidden");
+    }
+
+    function showWellnessReminder(info) {
+      if (!info) return;
+      const el = $("game-wellness");
+      const titleEl = $("game-wellness-title");
+      const msgEl = $("game-wellness-msg");
+      const attnBtn = $("game-wellness-attn");
+      if (!el) return;
+      if (titleEl) titleEl.textContent = info.title || "劳逸结合小提醒";
+      if (msgEl) msgEl.textContent = info.message || "";
+      const attnCnt = Number(store.getModel()?.counts?.attention || 0);
+      if (attnBtn) attnBtn.classList.toggle("hidden", attnCnt <= 0);
+      el.classList.remove("hidden");
+    }
+
+    const playtimeTracker = (GameMod && typeof GameMod.createPlaytimeTracker === "function")
+      ? GameMod.createPlaytimeTracker({
+          onTick: syncPlaytimeUI,
+          onReminder: showWellnessReminder,
+        })
+      : null;
+
+    function renderGamePopover() {
+      const listEl = $("gp-list");
+      const todayEl = $("gp-today-pill");
+      const footEl = $("gp-foot");
+      if (!listEl || !GameMod || typeof GameMod.listGames !== "function") return;
+      const currentSkin = renderer.getSkin ? renderer.getSkin() : "pasture";
+      const skinCfg = SpritesMod && typeof SpritesMod.getSkinConfig === "function"
+        ? SpritesMod.getSkinConfig(currentSkin)
+        : { id: currentSkin, label: currentSkin };
+      const daily = playtimeTracker ? playtimeTracker.getSnapshot() : GameMod.loadDailyStats();
+      if (todayEl) todayEl.textContent = `今日已玩 ${daily.formattedTotal || GameMod.formatDurationMMSS(daily.totalSeconds)}`;
+
+      listEl.replaceChildren();
+      const games = GameMod.listGames();
+      const anySupported = typeof GameMod.hasAnySupportedGame === "function"
+        ? GameMod.hasAnySupportedGame(currentSkin, skinCfg)
+        : true;
+
+      if (!anySupported) {
+        const banner = document.createElement("div");
+        banner.className = "gp-unsupported-banner";
+        banner.setAttribute("role", "status");
+        const bt = document.createElement("div");
+        bt.className = "gp-unsupported-title";
+        bt.textContent = "当前皮肤暂不支持游戏";
+        const bd = document.createElement("div");
+        bd.className = "gp-unsupported-desc";
+        bd.textContent = `「${skinCfg.label || currentSkin}」为第三方皮肤且未适配游戏模式，切换至支持游戏的皮肤即可游玩。`;
+        const switchBtn = document.createElement("button");
+        switchBtn.type = "button";
+        switchBtn.className = "gp-unsupported-switch";
+        switchBtn.textContent = "切换至水彩草原游玩";
+        switchBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          applySkin("pasture", { toast: true });
+          renderGamePopover();
+        });
+        banner.append(bt, bd, switchBtn);
+        listEl.appendChild(banner);
+      }
+
+      for (const g of games) {
+        const supported = typeof GameMod.isGameSupportedForSkin === "function"
+          ? GameMod.isGameSupportedForSkin(g.id, currentSkin, skinCfg)
+          : true;
+        const theme = GameMod.getGameTheme(g.id, currentSkin, skinCfg);
+        const hs = GameMod.getHighScoreRecord(g.id);
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "gp-card" + (supported ? "" : " is-unsupported");
+        card.dataset.gameId = g.id;
+        card.dataset.supported = supported ? "1" : "0";
+        card.setAttribute("role", "menuitem");
+        if (!supported) card.setAttribute("aria-disabled", "true");
+
+        const top = document.createElement("span");
+        top.className = "gp-card-top";
+        const nm = document.createElement("span");
+        nm.className = "gp-card-name";
+        nm.textContent = supported ? (theme.title || g.defaultTitle) : g.defaultTitle;
+        const badge = document.createElement("span");
+        if (!supported) {
+          badge.className = "gp-card-badge unsupported";
+          badge.textContent = "暂不支持";
+        } else {
+          badge.className = "gp-card-badge" + (g.mode === "overlay" ? " overlay" : "");
+          badge.textContent = g.badge || (g.mode === "overlay" ? "当前草原直玩" : "独立沙盒 · 60s");
+        }
+        top.append(nm, badge);
+
+        const desc = document.createElement("span");
+        desc.className = "gp-card-desc";
+        desc.textContent = supported
+          ? (theme.subtitle || g.description || "")
+          : (theme.reason || "该第三方皮肤未适配游戏模式，切换至支持游戏的皮肤即可游玩");
+
+        const meta = document.createElement("span");
+        meta.className = "gp-card-meta";
+        if (!supported) {
+          meta.textContent = `当前皮肤：${skinCfg.label || currentSkin} · 正常草原功能完全可用`;
+        } else if (g.id === GameMod.LEAPFROG_GAME_ID) {
+          meta.textContent = `最高分 ${hs.bestScore} · 今日跳羊 ${daily.totalJumps || 0} 次`;
+        } else if (g.id === GameMod.COUNTING_GAME_ID) {
+          meta.textContent = `最高分 ${hs.bestScore} · 历史最多命中 ${hs.bestCaught || 0} / 5 轮`;
+        } else {
+          meta.textContent = `最高分 ${hs.bestScore} · 历史最多入圈 ${hs.bestCaught || 0}`;
+        }
+
+        card.append(top, desc, meta);
+        card.addEventListener("click", () => {
+          if (!supported) {
+            showToast(`当前皮肤「${skinCfg.label || currentSkin}」暂不支持「${g.defaultTitle}」，切换至支持游戏的皮肤即可游玩`);
+            return;
+          }
+          closeGamePopover();
+          enterGameMode(g.id);
+        });
+        listEl.appendChild(card);
+      }
+
+      if (footEl) {
+        if (!anySupported) {
+          footEl.textContent = "正常草原工作模式不受影响 · 切回支持皮肤即可开玩";
+        } else {
+          const jumpsPart = daily.totalJumps > 0 ? `今日跳羊 ${daily.totalJumps} 次 · ` : "";
+          footEl.textContent = `${jumpsPart}纯前端零侵入 · Esc 随时退出`;
+        }
+      }
+    }
+
+    function closeGamePopover() {
+      if (!gamePopoverOpen) return;
+      gamePopoverOpen = false;
+      const pop = $("game-popover");
+      const btn = $("btn-game");
+      if (pop) pop.classList.add("hidden");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        btn.classList.remove("is-open");
+      }
+    }
+
+    function openGamePopover() {
+      if (skinPopoverOpen) closeSkinPopover();
+      if (weatherPopoverOpen) closeWeatherPopover();
+      gamePopoverOpen = true;
+      renderGamePopover();
+      const pop = $("game-popover");
+      const btn = $("btn-game");
+      if (pop) pop.classList.remove("hidden");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "true");
+        btn.classList.add("is-open");
+      }
+    }
+
+    function syncGameAttentionBadge(model) {
+      const badge = $("game-attn-badge");
+      const txt = $("game-attn-text");
+      if (!badge || !txt) return;
+      const cnt = Number(model?.counts?.attention || 0);
+      badge.classList.toggle("hidden", cnt <= 0);
+      if (cnt > 0) {
+        txt.textContent = `! ${cnt} 待拍板`;
+        badge.title = `后台有 ${cnt} 项真实待拍板事项（不打断游戏，点击可退出并前往处理）`;
+      }
+    }
+
+    function hideCountingPanel() {
+      const panel = $("game-counting-panel");
+      if (panel) panel.classList.add("hidden");
+    }
+
+    function syncCountingPanel(snap) {
+      const panel = $("game-counting-panel");
+      if (!panel) return;
+      const isCounting = Boolean(GameMod && snap && snap.gameId === GameMod.COUNTING_GAME_ID);
+      if (!isCounting || (snap.phase !== "answering" && snap.phase !== "reveal")) {
+        panel.classList.add("hidden");
+        return;
+      }
+      panel.classList.remove("hidden");
+      const ansView = $("gc-answer-view");
+      const revView = $("gc-reveal-view");
+      if (snap.phase === "answering") {
+        if (ansView) ansView.classList.remove("hidden");
+        if (revView) revView.classList.add("hidden");
+        const rBadge = $("gc-round-badge");
+        const cdEl = $("gc-countdown");
+        const fillEl = $("gc-progress-fill");
+        const promptEl = $("gc-prompt");
+        const valEl = $("gc-value");
+        const subBtn = $("gc-btn-submit");
+        if (rBadge) rBadge.textContent = `${snap.roundLabel || `第 ${snap.round} / ${snap.totalRounds} 轮`} · 眼力抢答`;
+        const sec = snap.timeSec != null ? snap.timeSec : 0;
+        const isUrgent = sec <= 3;
+        const isWarn = !isUrgent && sec <= 6;
+        if (cdEl) {
+          cdEl.textContent = `${sec}s`;
+          cdEl.classList.toggle("urgent", isUrgent);
+          cdEl.classList.toggle("warn", isWarn);
+        }
+        if (fillEl) {
+          fillEl.style.width = `${Math.round((snap.answerPct || 0) * 100)}%`;
+          fillEl.classList.toggle("urgent", isUrgent);
+          fillEl.classList.toggle("warn", isWarn);
+        }
+        if (promptEl) promptEl.textContent = snap.answerPrompt || `刚才跑过去几只真羊？（不算${snap.decoyLabel || "干扰角色"}哦！）`;
+        if (valEl) valEl.textContent = String(snap.guessValue ?? 0);
+        if (subBtn) subBtn.textContent = `${snap.actionLabel || "确认提交"} (Enter)`;
+      } else if (snap.phase === "reveal" && snap.reveal) {
+        if (ansView) ansView.classList.add("hidden");
+        if (revView) revView.classList.remove("hidden");
+        const rev = snap.reveal;
+        const badgeEl = $("gc-rev-badge");
+        const calloutEl = $("gc-rev-callout");
+        const lineEl = $("gc-rev-line");
+        const metaEl = $("gc-rev-meta");
+        const nextBtn = $("gc-btn-next");
+        if (badgeEl) {
+          badgeEl.textContent = rev.badgeText || "";
+          badgeEl.className = `gc-rev-badge ${rev.grade || "miss"}`;
+        }
+        if (calloutEl) calloutEl.textContent = rev.callout || "";
+        if (lineEl) lineEl.textContent = rev.revealLine || "";
+        if (metaEl) {
+          const comboPart = rev.combo >= 2 ? ` · 连击 ×${rev.combo}` : "";
+          metaEl.textContent = `你的回答：${rev.guess} 只${comboPart}`;
+        }
+        if (nextBtn) nextBtn.textContent = snap.isLastRound ? "查看总成绩 (Enter)" : "下一轮 (Enter)";
+      }
+    }
+
+    function updateGameHud(snap) {
+      if (!snap) return;
+      const isLeapfrog = Boolean(GameMod && snap.gameId === GameMod.LEAPFROG_GAME_ID);
+      const isCounting = Boolean(GameMod && snap.gameId === GameMod.COUNTING_GAME_ID);
+      const isTimed = snap.timeSec != null;
+      const titleEl = $("game-title");
+      const timerEl = $("game-timer");
+      const timerPill = $("game-timer-pill");
+      const jumpsPill = $("game-jumps-pill");
+      const jumpsEl = $("game-jumps");
+      const scoreEl = $("game-score");
+      const comboEl = $("game-combo");
+      const comboPill = $("game-combo-pill");
+      const wavePill = $("game-wave-pill");
+      const waveEl = $("game-wave");
+      const bestEl = $("game-best");
+      const actionLbl = $("game-action-label");
+      const actionChip = $("game-action-chip");
+      const legendHerding = $("game-foot-legend-herding");
+      const legendLeapfrog = $("game-foot-legend-leapfrog");
+      const legendCounting = $("game-foot-legend-counting");
+
+      if (titleEl) titleEl.textContent = snap.title || "牧羊赶圈";
+      if (timerPill) {
+        timerPill.classList.toggle("hidden", !isTimed);
+        if (isTimed) {
+          const activeUrgent = isCounting ? (snap.phase === "answering" && snap.timeSec <= 3) : (snap.timeSec <= 5 && snap.phase === "playing");
+          const activeWarn = isCounting ? (snap.phase === "answering" && snap.timeSec > 3 && snap.timeSec <= 6) : (snap.timeSec > 5 && snap.timeSec <= 15 && snap.phase === "playing");
+          timerPill.classList.toggle("urgent", activeUrgent);
+          timerPill.classList.toggle("warn", activeWarn);
+        }
+      }
+      if (timerEl && isTimed) timerEl.textContent = `${snap.timeSec}s`;
+      if (jumpsPill) jumpsPill.classList.toggle("hidden", !isLeapfrog);
+      if (jumpsEl && isLeapfrog) jumpsEl.textContent = String(snap.jumps || 0);
+      const showWavePill = snap.wave != null || Boolean(snap.roundLabel);
+      if (wavePill) wavePill.classList.toggle("hidden", !showWavePill);
+      if (waveEl && showWavePill) waveEl.textContent = snap.roundLabel || `第 ${snap.wave} 波`;
+
+      if (scoreEl) scoreEl.textContent = String(snap.score);
+      if (comboEl) comboEl.textContent = `×${snap.combo}`;
+      if (comboPill) comboPill.classList.toggle("hot", snap.combo >= 2);
+      if (bestEl) bestEl.textContent = String(snap.bestScore);
+      if (actionLbl) actionLbl.textContent = snap.actionLabel || (isLeapfrog ? "起跳越羊" : (isCounting ? "确认提交" : "汪！驱赶"));
+      if (actionChip) {
+        actionChip.classList.toggle("ready", Boolean(snap.actionReady));
+        actionChip.classList.toggle("cooling", !snap.actionReady);
+      }
+      if (legendHerding) legendHerding.classList.toggle("hidden", isLeapfrog || isCounting);
+      if (legendLeapfrog) legendLeapfrog.classList.toggle("hidden", !isLeapfrog);
+      if (legendCounting) legendCounting.classList.toggle("hidden", !isCounting);
+      const moveHint = $("game-foot-move-hint");
+      const countHint = $("game-foot-count-hint");
+      if (moveHint) moveHint.classList.toggle("hidden", isCounting);
+      if (countHint) countHint.classList.toggle("hidden", !isCounting);
+      syncCountingPanel(snap);
+      if (playtimeTracker) syncPlaytimeUI(playtimeTracker.getSnapshot());
+    }
+
+    function hideGameResult() {
+      const modal = $("game-result");
+      if (modal) modal.classList.add("hidden");
+      lastGameSummary = null;
+    }
+
+    function showGameResult(summary) {
+      if (!summary) return;
+      lastGameSummary = summary;
+      if (playtimeTracker) playtimeTracker.flush();
+      const modal = $("game-result");
+      if (!modal) return;
+      const modeEl = $("game-res-mode");
+      const newBestEl = $("game-res-newbest");
+      const verdictEl = $("game-res-verdict");
+      const subEl = $("game-res-sub");
+      const scoreEl = $("game-res-score");
+      const caughtLbl = $("game-res-caught-label");
+      const caughtEl = $("game-res-caught");
+      const comboEl = $("game-res-combo");
+      const bestEl = $("game-res-best");
+      const breakdownEl = $("game-res-breakdown");
+
+      if (modeEl) modeEl.textContent = summary.modeSubtitle || `${summary.title} · 60s 结算`;
+      if (newBestEl) newBestEl.classList.toggle("hidden", !summary.isNewBest);
+      if (verdictEl) verdictEl.textContent = summary.verdictTitle || "时间到！";
+      if (subEl) subEl.textContent = summary.verdictSubtitle || "";
+      if (scoreEl) scoreEl.textContent = String(summary.score);
+      if (caughtLbl) caughtLbl.textContent = summary.caughtStatLabel || "入圈羊数";
+      if (caughtEl) caughtEl.textContent = summary.caughtDisplay || String(summary.caught);
+      if (comboEl) comboEl.textContent = `×${summary.maxCombo}`;
+      if (bestEl) bestEl.textContent = String(summary.bestScore);
+      if (breakdownEl) {
+        if (typeof summary.breakdownText === "string" && summary.breakdownText) {
+          breakdownEl.textContent = summary.breakdownText;
+        } else {
+          const bt = summary.caughtByType || {};
+          breakdownEl.textContent = `普通羊 ${bt.normal || 0} · 敏捷羊 ${bt.agile || 0} · 打盹羊 ${bt.nap || 0}`;
+        }
+      }
+      hideCountingPanel();
+      modal.classList.remove("hidden");
+    }
+
+    function populateGameSelector() {
+      const sel = $("game-selector");
+      const titleEl = $("game-title");
+      if (!sel || !GameMod || typeof GameMod.listGames !== "function") return;
+      const currentSkin = renderer.getSkin ? renderer.getSkin() : "pasture";
+      const games = typeof GameMod.getSupportedGamesForSkin === "function"
+        ? GameMod.getSupportedGamesForSkin(currentSkin)
+        : GameMod.listGames();
+      sel.replaceChildren();
+      if (games.length <= 1) {
+        sel.classList.add("hidden");
+        if (titleEl) titleEl.classList.remove("hidden");
+        return;
+      }
+      for (const g of games) {
+        const theme = GameMod.getGameTheme(g.id, currentSkin);
+        const opt = document.createElement("option");
+        opt.value = g.id;
+        opt.textContent = theme.shortTitle || theme.title || g.defaultTitle || g.id;
+        if (g.id === activeGameId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.classList.remove("hidden");
+      if (titleEl) titleEl.classList.add("hidden");
+    }
+
+    function startGameSession(gameId) {
+      if (!GameMod) return null;
+      const resolvedId = GameMod.resolveGameId(gameId || activeGameId);
+      const currentSkin = renderer.getSkin ? renderer.getSkin() : "pasture";
+      if (typeof GameMod.isGameSupportedForSkin === "function" && !GameMod.isGameSupportedForSkin(resolvedId, currentSkin)) {
+        return null;
+      }
+      const gameDef = GameMod.getGame(resolvedId);
+      if (!gameDef) return null;
+
+      if (activeGameSession) {
+        activeGameSession.destroy();
+        activeGameSession = null;
+      }
+      hideCountingPanel();
+      hideGameResult();
+      activeGameId = resolvedId;
+      const creatureSnap = renderer.getCreatureStates ? renderer.getCreatureStates() : null;
+      const startX = gameDef.mode === "overlay" && creatureSnap?.collie ? creatureSnap.collie.x : undefined;
+      const startY = gameDef.mode === "overlay" && creatureSnap?.collie ? creatureSnap.collie.y : undefined;
+      const initialLiveSheep = gameDef.mode === "overlay" && typeof renderer.getLiveSheepSnapshot === "function"
+        ? renderer.getLiveSheepSnapshot()
+        : undefined;
+
+      activeGameSession = gameDef.createSession({
+        skinId: currentSkin,
+        sound,
+        startX,
+        startY,
+        initialLiveSheep,
+        onHudChange: updateGameHud,
+        onFinish: showGameResult,
+      });
+
+      if (playtimeTracker) {
+        playtimeTracker.startSession(resolvedId);
+      }
+
+      renderer.setGameBridge({
+        getMode: () => (activeGameSession && activeGameSession.mode) || gameDef.mode || "overlay",
+        isActive: () => Boolean(activeGameSession && activeGameSession.isActive()),
+        isPlaying: () => Boolean(activeGameSession && activeGameSession.isPlaying()),
+        step: (dt, env) => {
+          if (!activeGameSession) return;
+          activeGameSession.step(dt, env);
+          if (playtimeTracker && activeGameSession.isPlaying() && !document.hidden) {
+            playtimeTracker.tick(dt, Number(store.getModel()?.counts?.attention || 0));
+          }
+        },
+        render: (ctxArg, env) => {
+          if (activeGameSession) activeGameSession.render(ctxArg, env);
+        },
+        renderBackground: (activeGameSession && typeof activeGameSession.renderBackground === "function")
+          ? (ctxArg, env) => {
+              if (activeGameSession && typeof activeGameSession.renderBackground === "function") {
+                activeGameSession.renderBackground(ctxArg, env);
+              }
+            }
+          : undefined,
+        getSheepOverride: (topicKey) => (
+          activeGameSession && typeof activeGameSession.getSheepOverride === "function"
+            ? activeGameSession.getSheepOverride(topicKey)
+            : null
+        ),
+        getExtraSheepRenderItems: () => (
+          activeGameSession && typeof activeGameSession.getExtraSheepRenderItems === "function"
+            ? activeGameSession.getExtraSheepRenderItems()
+            : []
+        ),
+        renderExtraSheep: (ctxArg, sheepItem, env) => {
+          if (activeGameSession && typeof activeGameSession.renderExtraSheep === "function") {
+            activeGameSession.renderExtraSheep(ctxArg, sheepItem, env);
+          }
+        },
+        renderPracticeSheepIfNeeded: (ctxArg, env) => {
+          if (activeGameSession && typeof activeGameSession.renderPracticeSheepIfNeeded === "function") {
+            activeGameSession.renderPracticeSheepIfNeeded(ctxArg, env);
+          }
+        },
+        renderPlayer: (ctxArg, env) => {
+          if (activeGameSession && typeof activeGameSession.renderPlayer === "function") {
+            activeGameSession.renderPlayer(ctxArg, env);
+          }
+        },
+        renderForeground: (ctxArg, env) => {
+          if (activeGameSession && typeof activeGameSession.renderForeground === "function") {
+            activeGameSession.renderForeground(ctxArg, env);
+          }
+        },
+        getPlayerRenderY: () => (
+          activeGameSession && typeof activeGameSession.getPlayerRenderY === "function"
+            ? activeGameSession.getPlayerRenderY()
+            : 700
+        ),
+        handlePointer: (type, wx, wy) => {
+          if (!activeGameSession || !activeGameSession.isPlaying()) return;
+          if (type === "move") {
+            activeGameSession.setPointerTarget(wx, wy, true);
+          } else if (type === "down") {
+            activeGameSession.setPointerTarget(wx, wy, true);
+            activeGameSession.triggerAction(wx, wy);
+          } else if (type === "leave") {
+            activeGameSession.setPointerTarget(wx, wy, false);
+          }
+        },
+      });
+      populateGameSelector();
+      syncSkinUI(currentSkin);
+      syncSoundBtn();
+      syncGameAttentionBadge(store.getModel());
+      return activeGameSession;
+    }
+
+    function enterGameMode(gameId) {
+      if (!GameMod) {
+        showToast("游戏模块暂未加载", true);
+        return false;
+      }
+      const currentSkin = renderer.getSkin ? renderer.getSkin() : "pasture";
+      const resolvedId = GameMod.resolveGameId(gameId || activeGameId);
+      if (typeof GameMod.isGameSupportedForSkin === "function" && !GameMod.isGameSupportedForSkin(resolvedId, currentSkin)) {
+        const cfg = getActiveSkinConfig();
+        showToast(`当前皮肤「${cfg.label || currentSkin}」暂不支持游戏，切换至支持游戏的皮肤即可游玩`);
+        return false;
+      }
+      closeGamePopover();
+      if (drawer.isOpen()) drawer.close();
+      if (skinPopoverOpen) closeSkinPopover();
+      if (weatherPopoverOpen) closeWeatherPopover();
+      hideSearchDropdown();
+      tooltip.classList.remove("visible");
+      if (typeof renderer.cancelDrag === "function") renderer.cancelDrag();
+      if (document.activeElement && isEditableTarget(document.activeElement)) {
+        document.activeElement.blur();
+      }
+
+      if (!savedCameraBeforeGame && typeof renderer.getCameraSnapshot === "function") {
+        savedCameraBeforeGame = renderer.getCameraSnapshot();
+      }
+      renderer.fitWorld(false);
+
+      const stageWrap = $("stage-wrap");
+      const gHud = $("game-hud");
+      const gFoot = $("game-foot");
+      const gBtn = $("btn-game");
+      if (stageWrap) stageWrap.classList.add("game-mode-active");
+      if (gHud) gHud.classList.remove("hidden");
+      if (gFoot) gFoot.classList.remove("hidden");
+      if (gBtn) {
+        gBtn.setAttribute("aria-pressed", "true");
+        gBtn.classList.add("is-active");
+      }
+
+      const sess = startGameSession(gameId);
+      if (!sess) {
+        exitGameMode();
+        return false;
+      }
+      return true;
+    }
+
+    function restartGameMode() {
+      if (!activeGameSession) return enterGameMode(activeGameId);
+      startGameSession(activeGameId);
+      return true;
+    }
+
+    function exitGameMode(opts) {
+      if (!activeGameSession && !$("stage-wrap")?.classList.contains("game-mode-active")) {
+        return false;
+      }
+      if (playtimeTracker) playtimeTracker.endSession();
+      hideWellnessReminder();
+      if (activeGameSession) {
+        activeGameSession.destroy();
+        activeGameSession = null;
+      }
+      hideCountingPanel();
+      hideGameResult();
+      const stageWrap = $("stage-wrap");
+      const gHud = $("game-hud");
+      const gFoot = $("game-foot");
+      const gBtn = $("btn-game");
+      if (stageWrap) stageWrap.classList.remove("game-mode-active");
+      if (gHud) gHud.classList.add("hidden");
+      if (gFoot) gFoot.classList.add("hidden");
+      if (gBtn) {
+        gBtn.setAttribute("aria-pressed", "false");
+        gBtn.classList.remove("is-active");
+      }
+
+      renderer.setGameBridge(null);
+      if (savedCameraBeforeGame && typeof renderer.restoreCameraSnapshot === "function") {
+        renderer.restoreCameraSnapshot(savedCameraBeforeGame);
+        savedCameraBeforeGame = null;
+      } else {
+        renderer.renderOnce();
+      }
+      if (opts && opts.openAttention) {
+        cycleNextAttention();
+      }
+      return true;
+    }
+
+    const gameBtnEl = $("btn-game");
+    if (gameBtnEl) {
+      gameBtnEl.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (activeGameSession) exitGameMode();
+        else if (gamePopoverOpen) closeGamePopover();
+        else openGamePopover();
+      });
+    }
+    document.addEventListener("mousedown", (ev) => {
+      if (!gamePopoverOpen) return;
+      const wrap = $("btn-game")?.parentElement;
+      if (wrap && !wrap.contains(ev.target)) {
+        closeGamePopover();
+      }
+    });
+    const gameWellnessDismiss = $("game-wellness-dismiss");
+    if (gameWellnessDismiss) {
+      gameWellnessDismiss.addEventListener("click", () => hideWellnessReminder());
+    }
+    const gameWellnessAttn = $("game-wellness-attn");
+    if (gameWellnessAttn) {
+      gameWellnessAttn.addEventListener("click", () => {
+        hideWellnessReminder();
+        exitGameMode({ openAttention: true });
+      });
+    }
+    const gameSelectorEl = $("game-selector");
+    if (gameSelectorEl) {
+      gameSelectorEl.addEventListener("change", () => {
+        if (activeGameSession) startGameSession(gameSelectorEl.value);
+      });
+    }
+    const gameAttnBtn = $("game-attn-badge");
+    if (gameAttnBtn) {
+      gameAttnBtn.addEventListener("click", () => {
+        exitGameMode({ openAttention: true });
+      });
+    }
+    const gameSkinBtn = $("game-btn-skin");
+    if (gameSkinBtn) {
+      gameSkinBtn.addEventListener("click", () => {
+        const allSkins = (SpritesMod && typeof SpritesMod.listSkins === "function")
+          ? SpritesMod.listSkins()
+          : [{ id: "pasture" }, { id: "shanshui" }];
+        const compatible = allSkins
+          .filter((s) => !(GameMod && typeof GameMod.isGameSupportedForSkin === "function") || GameMod.isGameSupportedForSkin(activeGameId, s.id, s))
+          .map((s) => s.id);
+        const pool = compatible.length ? compatible : ["pasture", "shanshui"];
+        const cur = renderer.getSkin ? renderer.getSkin() : "pasture";
+        const idx = pool.indexOf(cur);
+        const next = pool[(idx + 1) % pool.length] || "pasture";
+        applySkin(next, { toast: true });
+      });
+    }
+    const gameSoundBtn = $("game-btn-sound");
+    if (gameSoundBtn) {
+      gameSoundBtn.addEventListener("click", () => {
+        const on = sound.toggle();
+        syncSoundBtn();
+        showToast(on ? "游戏与牧场音效已开启" : "已静音");
+      });
+    }
+    const gameRestartBtn = $("game-btn-restart");
+    if (gameRestartBtn) {
+      gameRestartBtn.addEventListener("click", () => restartGameMode());
+    }
+    const gameExitTopBtn = $("game-btn-exit-top");
+    if (gameExitTopBtn) {
+      gameExitTopBtn.addEventListener("click", () => exitGameMode());
+    }
+    const gameReplayBtn = $("game-btn-replay");
+    if (gameReplayBtn) {
+      gameReplayBtn.addEventListener("click", () => restartGameMode());
+    }
+    const gameExitBtn = $("game-btn-exit");
+    if (gameExitBtn) {
+      gameExitBtn.addEventListener("click", () => exitGameMode());
+    }
+    const gcMinusBtn = $("gc-btn-minus");
+    if (gcMinusBtn) {
+      gcMinusBtn.addEventListener("click", () => {
+        if (activeGameSession && typeof activeGameSession.adjustGuess === "function") {
+          activeGameSession.adjustGuess(-1);
+        }
+      });
+    }
+    const gcPlusBtn = $("gc-btn-plus");
+    if (gcPlusBtn) {
+      gcPlusBtn.addEventListener("click", () => {
+        if (activeGameSession && typeof activeGameSession.adjustGuess === "function") {
+          activeGameSession.adjustGuess(1);
+        }
+      });
+    }
+    const gcSubmitBtn = $("gc-btn-submit");
+    if (gcSubmitBtn) {
+      gcSubmitBtn.addEventListener("click", () => {
+        if (activeGameSession && typeof activeGameSession.submitAnswer === "function") {
+          activeGameSession.submitAnswer();
+        }
+      });
+    }
+    const gcNextBtn = $("gc-btn-next");
+    if (gcNextBtn) {
+      gcNextBtn.addEventListener("click", () => {
+        if (activeGameSession && typeof activeGameSession.advanceFromReveal === "function") {
+          activeGameSession.advanceFromReveal();
+        }
+      });
+    }
+
+    global.addEventListener("keyup", (e) => {
+      if (activeGameSession) activeGameSession.setKeyState(e.key, false);
+    });
+    global.addEventListener("blur", () => {
+      if (activeGameSession) activeGameSession.clearInputs();
+    });
+    global.addEventListener("pagehide", () => {
+      if (playtimeTracker) playtimeTracker.flush();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        if (activeGameSession) activeGameSession.clearInputs();
+        if (playtimeTracker) playtimeTracker.flush();
+      }
+    });
+
     // Keyboard shortcuts (100% pass-through when any input/textarea/IME is active)
     global.addEventListener("keydown", (e) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (activeGameSession) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          exitGameMode();
+          return;
+        }
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key === " ") {
+          e.preventDefault();
+          if (activeGameSession.isPlaying()) activeGameSession.triggerAction();
+          return;
+        }
+        if (activeGameSession.setKeyState(e.key, true)) {
+          e.preventDefault();
+          return;
+        }
+        // Prevent normal pasture shortcuts while in Game Mode
+        return;
+      }
       const typing = isEditableTarget(e.target) || isEditableTarget(document.activeElement);
       if (typing) {
         if (e.key === "Escape") {
@@ -2019,6 +3243,8 @@
       if (e.key === "Escape") {
         if (drawer.hasOpenSelectionQuote && drawer.hasOpenSelectionQuote()) drawer.dismissSelectionQuote();
         else if (renderer.isDragging && renderer.isDragging()) renderer.cancelDrag();
+        else if (gamePopoverOpen) closeGamePopover();
+        else if (skinPopoverOpen) closeSkinPopover();
         else if (weatherPopoverOpen) closeWeatherPopover();
         else if (drawer.isLightboxOpen && drawer.isLightboxOpen()) drawer.closeLightbox();
         else if (drawer.isOpen()) drawer.close();
@@ -2076,6 +3302,23 @@
       getSheepOpacityStates: () => renderer.getSheepOpacityStates(),
       getFilterState: () => renderer.getFilterState(),
       getContextAlpha: () => renderer.getContextAlpha(),
+      getWindCssVars: () => {
+        const rootEl = document.documentElement;
+        const st = rootEl ? getComputedStyle(rootEl) : null;
+        return {
+          windTier: rootEl?.dataset?.windTier || "",
+          ecoMode: rootEl?.dataset?.ecoMode || "0",
+          "--wind-kmh": st?.getPropertyValue("--wind-kmh").trim() || "",
+          "--wind-duration": st?.getPropertyValue("--wind-duration").trim() || "",
+          "--wind-amp": st?.getPropertyValue("--wind-amp").trim() || "",
+          "--wind-lean": st?.getPropertyValue("--wind-lean").trim() || "",
+          "--wind-tree-duration": st?.getPropertyValue("--wind-tree-duration").trim() || "",
+          "--wind-tree-amp": st?.getPropertyValue("--wind-tree-amp").trim() || "",
+          "--wind-tree-lean": st?.getPropertyValue("--wind-tree-lean").trim() || "",
+          "--wind-windmill-duration": st?.getPropertyValue("--wind-windmill-duration").trim() || "",
+          "--wind-play-state": st?.getPropertyValue("--wind-play-state").trim() || "",
+        };
+      },
       exportPostcardDataUrl: () => renderer.exportPostcardDataUrl(),
     });
     global.__colliePasture = Object.freeze({
@@ -2086,6 +3329,13 @@
       camera: renderer.camera,
       weather: renderer.weather,
       setEffectsEnabled,
+      setReducedMotion: (v) => {
+        reducedMotion = Boolean(v);
+        renderer.setReducedMotion(reducedMotion);
+        syncWindCssVars(renderer.getWeatherState());
+        return reducedMotion;
+      },
+      setWindOverride: (kmh, opts) => applyWindOverride(kmh, opts),
       setLabelsHidden,
       getPinnedOverlays: () => renderer.getPinnedOverlays(),
       setOverlayPinned: (k, v) => renderer.setOverlayPinned(k, v),
@@ -2116,6 +3366,24 @@
         try { localStorage.setItem("collie.coat", JSON.stringify(c)); } catch (_) {}
         Appearance.applyLook();
       },
+      setSkin: (id, opts) => applySkin(id, opts),
+      getSkin: () => (renderer.getSkin ? renderer.getSkin() : "pasture"),
+      listSkins: () => (SpritesMod && typeof SpritesMod.listSkins === "function" ? SpritesMod.listSkins() : []),
+      reloadSkins: (opts) => fetchExternalSkins({ force: true, ...(opts || {}) }),
+      openSkinPopover,
+      closeSkinPopover,
+      enterGameMode,
+      exitGameMode,
+      restartGameMode,
+      openGamePopover,
+      closeGamePopover,
+      isGameModeActive: () => Boolean(activeGameSession),
+      getGameSession: () => activeGameSession,
+      getGameState: () => (activeGameSession ? activeGameSession.getState() : null),
+      getDailyPlaytimeStats: () => (playtimeTracker ? playtimeTracker.getSnapshot() : null),
+      showWellnessReminder,
+      hideWellnessReminder,
+      finishGameNow: () => (activeGameSession ? activeGameSession.finishRound() : null),
     });
 
     store.start();
