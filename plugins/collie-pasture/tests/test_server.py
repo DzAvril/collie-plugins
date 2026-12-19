@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
 import service  # noqa: E402
+import skins_loader  # noqa: E402
 import weather_env  # noqa: E402
 
 
@@ -84,6 +85,46 @@ class TestHTTPServerSecurity(unittest.TestCase):
                 hdrs.get("Content-Type", "").startswith(expected_mime),
                 f"Asset {asset_path} MIME mismatch: {hdrs.get('Content-Type')}",
             )
+
+    def test_skin_and_fg_mask_assets_registered_and_served(self) -> None:
+        required = [
+            "/assets/backdrop-fg-mask-day.webp",
+            "/assets/backdrop-fg-mask-night.webp",
+            "/assets/skins/shanshui/backdrop-day.webp",
+            "/assets/skins/shanshui/backdrop-night.webp",
+            "/assets/skins/shanshui/backdrop-fg-mask-day.webp",
+            "/assets/skins/shanshui/backdrop-fg-mask-night.webp",
+            "/assets/skins/shanshui/sprites/sheep-sheet.webp",
+            "/assets/skins/shanshui/sprites/collie-sheet.webp",
+            "/assets/skins/shanshui/sprites/husky-sheet.webp",
+            "/assets/skins/shanshui/sprites/windmill-blades.webp",
+        ]
+        for asset_path in required:
+            self.assertIn(asset_path, server.ASSETS, f"Missing skin/mask asset: {asset_path}")
+            st, hdrs, body = self._req("GET", asset_path)
+            self.assertEqual(st, 200, f"Asset {asset_path} returned {st}")
+            self.assertGreater(len(body), 500, f"Asset {asset_path} unexpectedly small")
+            self.assertTrue(hdrs.get("Content-Type", "").startswith("image/webp"))
+
+    def test_game_mode_asset_registered_and_served(self) -> None:
+        self.assertIn("/game.js", server.ASSETS)
+        st, hdrs, body = self._req("GET", "/game.js")
+        self.assertEqual(st, 200)
+        self.assertTrue(hdrs.get("Content-Type", "").startswith("text/javascript"))
+        text = body.decode("utf-8")
+        self.assertIn("ColliePastureGame", text)
+        self.assertIn("createHerdingSession", text)
+        self.assertIn("createLeapfrogSession", text)
+        self.assertIn("createCountingSession", text)
+
+        st_idx, _, idx_body = self._req("GET", "/")
+        self.assertEqual(st_idx, 200)
+        idx_html = idx_body.decode("utf-8")
+        self.assertIn('./game.js', idx_html)
+        self.assertIn('id="btn-game"', idx_html)
+        self.assertIn('id="game-hud"', idx_html)
+        self.assertIn('id="game-result"', idx_html)
+        self.assertIn('id="game-counting-panel"', idx_html)
 
     def test_health_hmac_challenge(self) -> None:
         st, _, _ = self._req("GET", "/health?challenge=bad")
@@ -971,6 +1012,380 @@ class TestEnvironmentWeather(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 t.join(timeout=2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestExternalSkinsPlugin(unittest.TestCase):
+    TINY_PNG = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xff"
+        b"\xff?\x00\x05\xfe\x02\xfeA\x89\x19\x97\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    def test_api_skins_hot_discovery_env_override_and_security(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-skins-test-"))
+        skins_dir = tmp / "skins"
+        outside_dir = tmp / "outside"
+        skins_dir.mkdir()
+        outside_dir.mkdir()
+        secret_img = outside_dir / "secret.png"
+        secret_img.write_bytes(self.TINY_PNG)
+        (outside_dir / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+
+        # 1. Valid minimal DIY skin (no games declared -> unsupported)
+        diy_dir = skins_dir / "starry-camp"
+        diy_dir.mkdir()
+        (diy_dir / "bg.png").write_bytes(self.TINY_PNG)
+        (diy_dir / "evil.js").write_text("alert(1)", encoding="utf-8")
+        (diy_dir / "escape.png").symlink_to(secret_img)
+        (diy_dir / "skin.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "starry-camp",
+                    "name": "星空营地",
+                    "shortName": "星空",
+                    "icon": "✦",
+                    "author": "diy-tester",
+                    "version": "0.1.0",
+                    "description": "极简 DIY 皮肤",
+                    "swatch": ["#2b4570", "#f6bd60"],
+                    "backdrops": {
+                        "day": "bg.png",
+                        "fgMaskDay": "../outside/secret.png",
+                    },
+                    "theme": {
+                        "light": {
+                            "--bg": "#112233",
+                            "--accent": "url(https://evil.example/x.png)",
+                            "--fg": "#ffffff; color: red",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 2. Attempt to shadow built-in skin ID "pasture" -> must be ignored
+        shadow_dir = skins_dir / "pasture"
+        shadow_dir.mkdir()
+        (shadow_dir / "bg.png").write_bytes(self.TINY_PNG)
+        (shadow_dir / "skin.json").write_text(json.dumps({"id": "pasture", "name": "Hijack"}), encoding="utf-8")
+
+        # 3. Symlinked skin directory escaping skins_dir -> must be ignored
+        ext_skin_real = outside_dir / "escaped-skin"
+        ext_skin_real.mkdir()
+        (ext_skin_real / "bg.png").write_bytes(self.TINY_PNG)
+        (ext_skin_real / "skin.json").write_text(
+            json.dumps({"id": "escaped-skin", "name": "Escaped", "backdrops": {"day": "bg.png"}}),
+            encoding="utf-8",
+        )
+        (skins_dir / "escaped-skin").symlink_to(ext_skin_real)
+
+        # 4. Directory without skin.json -> assets must NOT be served (404)
+        no_manifest_dir = skins_dir / "no-manifest"
+        no_manifest_dir.mkdir()
+        (no_manifest_dir / "stray.png").write_bytes(self.TINY_PNG)
+
+        # 5. Directory whose skin.json is a symlink escaping skin_dir -> assets must NOT be served (404)
+        outside_manifest = outside_dir / "outside-skin.json"
+        outside_manifest.write_text(json.dumps({"id": "symlink-manifest", "name": "Symlink"}), encoding="utf-8")
+        symlink_manifest_dir = skins_dir / "symlink-manifest"
+        symlink_manifest_dir.mkdir()
+        (symlink_manifest_dir / "bg.png").write_bytes(self.TINY_PNG)
+        (symlink_manifest_dir / "skin.json").symlink_to(outside_manifest)
+
+        try:
+            with mock.patch.dict(os.environ, {skins_loader.SKINS_ENV_VAR: str(skins_dir)}):
+                app = server.Application(
+                    tmp,
+                    {"host": "127.0.0.1", "port": 0, "default_view": "topic"},
+                    "e" * 64,
+                )
+                httpd = server.PastureServer(("127.0.0.1", 0), app)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+                t.start()
+                try:
+                    def req(method: str, path: str, headers: dict | None = None):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                        try:
+                            conn.request(method, path, headers=headers or {})
+                            r = conn.getresponse()
+                            return r.status, dict(r.getheaders()), r.read()
+                        finally:
+                            conn.close()
+
+                    # /api/skins and /skins/* require Hub proxy verification & reject writes
+                    self.assertEqual(req("GET", "/api/skins")[0], 403)
+                    self.assertEqual(req("POST", "/api/skins")[0], 405)
+                    # Direct loopback GET /skins/... without Hub proxy -> 403
+                    self.assertEqual(req("GET", "/skins/starry-camp/bg.png")[0], 403)
+                    # Even with X-Forwarded-Prefix, unverified direct loopback (trusted_hub=False) -> 403
+                    with mock.patch("proxy_guard.trusted_hub", return_value=False):
+                        self.assertEqual(
+                            req(
+                                "GET",
+                                "/skins/starry-camp/bg.png",
+                                {"X-Forwarded-Prefix": server.PREFIX, "Sec-Fetch-Site": "same-origin"},
+                            )[0],
+                            403,
+                        )
+
+                    hub_hdrs = {
+                        "X-Collie-Pasture": "1",
+                        "X-Forwarded-Prefix": server.PREFIX,
+                        "Origin": f"http://127.0.0.1:{port}",
+                    }
+                    # Asset requests from <img> omit X-Collie-Pasture but still require Hub proxy + same-origin
+                    asset_hub_hdrs = {
+                        "X-Forwarded-Prefix": server.PREFIX,
+                        "Sec-Fetch-Site": "same-origin",
+                    }
+                    with mock.patch("proxy_guard.trusted_hub", return_value=True):
+                        st, _, body = req("GET", "/api/skins", hub_hdrs)
+                        self.assertEqual(st, 200)
+                        catalog = json.loads(body)
+                        ids = [s["id"] for s in catalog["skins"]]
+                        self.assertEqual(ids, ["pasture", "shanshui", "starry-camp"])
+
+                        diy = next(s for s in catalog["skins"] if s["id"] == "starry-camp")
+                        self.assertEqual(diy["source"], "external")
+                        self.assertEqual(diy["backdrops"]["day"], "./skins/starry-camp/bg.png")
+                        self.assertEqual(diy["backdrops"]["night"], "./skins/starry-camp/bg.png")
+                        self.assertIsNone(diy["backdrops"]["fgMaskDay"])
+                        self.assertEqual(diy["games"], {})
+                        # CSS injection values stripped while safe --bg retained
+                        self.assertEqual(diy["theme"]["light"], {"--bg": "#112233"})
+
+                        # Cross-site Sec-Fetch-Site or untrusted Origin/Referer on /skins/* -> 403
+                        self.assertEqual(
+                            req(
+                                "GET",
+                                "/skins/starry-camp/bg.png",
+                                {"X-Forwarded-Prefix": server.PREFIX, "Sec-Fetch-Site": "cross-site"},
+                            )[0],
+                            403,
+                        )
+                        self.assertEqual(
+                            req(
+                                "GET",
+                                "/skins/starry-camp/bg.png",
+                                {"X-Forwarded-Prefix": server.PREFIX, "Origin": "https://evil.example"},
+                            )[0],
+                            403,
+                        )
+                        self.assertEqual(
+                            req(
+                                "GET",
+                                "/skins/starry-camp/bg.png",
+                                {"X-Forwarded-Prefix": server.PREFIX, "Referer": "https://evil.example/page"},
+                            )[0],
+                            403,
+                        )
+
+                        # Valid Hub-proxied same-origin image asset served cleanly with ETag + 304 + CORP + strict CSP
+                        st_img, hdr_img, raw_img = req("GET", "/skins/starry-camp/bg.png", asset_hub_hdrs)
+                        self.assertEqual(st_img, 200)
+                        self.assertEqual(hdr_img.get("Content-Type"), "image/png")
+                        self.assertEqual(hdr_img.get("Cross-Origin-Resource-Policy"), "same-origin")
+                        self.assertEqual(raw_img, self.TINY_PNG)
+                        self.assertIn("script-src 'none'", hdr_img.get("Content-Security-Policy", ""))
+                        etag = hdr_img.get("ETag")
+                        self.assertTrue(etag)
+                        st_304, hdr_304, _ = req(
+                            "GET",
+                            "/skins/starry-camp/bg.png",
+                            {**asset_hub_hdrs, "If-None-Match": etag},
+                        )
+                        self.assertEqual(st_304, 304)
+                        self.assertEqual(hdr_304.get("Cross-Origin-Resource-Policy"), "same-origin")
+
+                        # Strict security checks: traversal, encoded separators, non-image extensions, symlink escape, shadowing, missing/escaped skin.json
+                        self.assertEqual(req("GET", "/skins/starry-camp/../outside/secret.png", asset_hub_hdrs)[0], 400)
+                        self.assertEqual(req("GET", "/skins/starry-camp/%2e%2e/outside/secret.png", asset_hub_hdrs)[0], 400)
+                        self.assertEqual(req("GET", "/skins/starry-camp/a%2fb.png", asset_hub_hdrs)[0], 400)
+                        self.assertEqual(req("GET", "/skins/starry-camp/a%5cb.png", asset_hub_hdrs)[0], 400)
+                        self.assertEqual(req("GET", "/skins/starry-camp/skin.json", asset_hub_hdrs)[0], 403)
+                        self.assertEqual(req("GET", "/skins/starry-camp/evil.js", asset_hub_hdrs)[0], 403)
+                        self.assertEqual(req("GET", "/skins/starry-camp/escape.png", asset_hub_hdrs)[0], 404)
+                        self.assertEqual(req("GET", "/skins/escaped-skin/bg.png", asset_hub_hdrs)[0], 404)
+                        self.assertEqual(req("GET", "/skins/no-manifest/stray.png", asset_hub_hdrs)[0], 404)
+                        self.assertEqual(req("GET", "/skins/symlink-manifest/bg.png", asset_hub_hdrs)[0], 404)
+                        self.assertEqual(req("GET", "/skins/pasture/bg.png", asset_hub_hdrs)[0], 404)
+
+                        # Hot discovery: drop a second skin pack AFTER server started -> immediately listed!
+                        hot_dir = skins_dir / "hot-added"
+                        hot_dir.mkdir()
+                        (hot_dir / "day.png").write_bytes(self.TINY_PNG)
+                        (hot_dir / "skin.json").write_text(
+                            json.dumps({"id": "hot-added", "name": "热加载皮肤", "backdrops": {"day": "day.png"}}),
+                            encoding="utf-8",
+                        )
+                        st_hot, _, body_hot = req("GET", "/api/skins", hub_hdrs)
+                        self.assertEqual(st_hot, 200)
+                        hot_ids = [s["id"] for s in json.loads(body_hot)["skins"]]
+                        self.assertIn("hot-added", hot_ids)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    t.join(timeout=2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_full_diy_external_skin_pack_with_cast_and_games_end_to_end(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-diy-full-"))
+        skins_dir = tmp / "skins"
+        pack_dir = skins_dir / "forest-folk"
+        (pack_dir / "sprites").mkdir(parents=True)
+        for rel in (
+            "day.png",
+            "night.png",
+            "fg-day.png",
+            "fg-night.png",
+            "sprites/pet.png",
+            "sprites/char-a.png",
+            "sprites/char-b.png",
+        ):
+            (pack_dir / rel).write_bytes(self.TINY_PNG)
+
+        (pack_dir / "skin.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "forest-folk",
+                    "name": "森林童话",
+                    "shortName": "森林",
+                    "icon": "✿",
+                    "author": "community",
+                    "version": "1.0.0",
+                    "description": "多角色三游戏兼容示例皮肤",
+                    "swatch": ["#2f6f4e", "#6bb37e", "#f4c95d"],
+                    "backdrops": {
+                        "day": "day.png",
+                        "night": "night.png",
+                        "fgMaskDay": "fg-day.png",
+                        "fgMaskNight": "fg-night.png",
+                    },
+                    "sprites": {"collie-sheet": "sprites/pet.png"},
+                    "sheep": {
+                        "sheetLayout": "bipedal-2x4",
+                        "characters": [
+                            {"id": "sprout", "name": "小芽", "sprite": "sprites/char-a.png", "role": "agile"},
+                            {"id": "acorn", "name": "橡果", "sprite": "sprites/char-b.png", "role": "nap"},
+                        ],
+                    },
+                    "games": {
+                        "herding": {
+                            "supported": True,
+                            "title": "森林赶羊",
+                            "shortTitle": "森林赶羊",
+                            "goalLabel": "树屋大门",
+                            "showCharacterTags": True,
+                            "prefixCharacterName": True,
+                        },
+                        "leapfrog": {"supported": True, "title": "林间跳羊"},
+                        "counting": {
+                            "supported": True,
+                            "title": "林间数羊眼力王",
+                            "decoyLabel": "淘气狐狸",
+                            "decoySprite": "pet",
+                            "decoyAccessory": "disguise",
+                            "revealTemplate": "真羊 {trueCount} 只，另混入 {decoyCount} 只{decoyLabel}！",
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        try:
+            app = server.Application(
+                tmp,
+                {"host": "127.0.0.1", "port": 0, "default_view": "topic"},
+                "f" * 64,
+                skins_dir=skins_dir,
+            )
+            httpd = server.PastureServer(("127.0.0.1", 0), app)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            try:
+                def req(method: str, path: str, headers: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        conn.request(method, path, headers=headers or {})
+                        r = conn.getresponse()
+                        return r.status, dict(r.getheaders()), r.read()
+                    finally:
+                        conn.close()
+
+                hub_hdrs = {
+                    "X-Collie-Pasture": "1",
+                    "X-Forwarded-Prefix": server.PREFIX,
+                    "Origin": f"http://127.0.0.1:{port}",
+                }
+                asset_hub_hdrs = {
+                    "X-Forwarded-Prefix": server.PREFIX,
+                    "Sec-Fetch-Site": "same-origin",
+                }
+                with mock.patch("proxy_guard.trusted_hub", return_value=True):
+                    st, _, body = req("GET", "/api/skins", hub_hdrs)
+                    self.assertEqual(st, 200)
+                    catalog = json.loads(body)
+                    pack = next((s for s in catalog["skins"] if s["id"] == "forest-folk"), None)
+                    self.assertIsNotNone(pack)
+                    self.assertEqual(pack["source"], "external")
+                    self.assertEqual(len(pack["sheep"]["characters"]), 2)
+                    self.assertTrue(pack["games"]["herding"]["supported"])
+                    self.assertTrue(pack["games"]["leapfrog"]["supported"])
+                    self.assertTrue(pack["games"]["counting"]["supported"])
+                    self.assertEqual(pack["games"]["counting"]["decoyAccessory"], "disguise")
+                    self.assertEqual(pack["games"]["counting"]["decoySprite"], "pet")
+                    self.assertIn("{decoyLabel}", pack["games"]["counting"]["revealTemplate"])
+
+                    for rel_url in (*pack["backdrops"].values(), *pack["sprites"].values()):
+                        if not rel_url:
+                            continue
+                        self.assertTrue(rel_url.startswith("./skins/forest-folk/"))
+                        st_a, hdr_a, raw_a = req("GET", rel_url[1:], asset_hub_hdrs)
+                        self.assertEqual(st_a, 200, f"External skin asset {rel_url} returned {st_a}")
+                        self.assertEqual(hdr_a.get("Cross-Origin-Resource-Policy"), "same-origin")
+                        self.assertEqual(raw_a, self.TINY_PNG)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                t.join(timeout=2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_external_asset_cache_lru_max_bytes_and_size_recheck(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-cache-test-"))
+        try:
+            f1 = tmp / "a.png"
+            f2 = tmp / "b.png"
+            f3 = tmp / "c.png"
+            f1.write_bytes(b"A" * 60)
+            f2.write_bytes(b"B" * 60)
+            f3.write_bytes(b"C" * 60)
+
+            cache = server._ExternalAssetCache(max_entries=10, max_bytes=120)
+            cache.get(f1)
+            cache.get(f2)
+            self.assertEqual(cache._total_bytes, 120)
+            # Touch f1 so f2 becomes least recently used
+            cache.get(f1)
+            cache.get(f3)
+            self.assertLessEqual(cache._total_bytes, 120)
+            self.assertIn(str(f1), cache._entries)
+            self.assertIn(str(f3), cache._entries)
+            self.assertNotIn(str(f2), cache._entries)
+
+            # Re-check MAX_ASSET_BYTES on read rejects oversized files cleanly
+            with mock.patch.object(skins_loader, "MAX_ASSET_BYTES", 32):
+                with self.assertRaises(OSError):
+                    cache.get(f1)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

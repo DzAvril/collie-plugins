@@ -61,6 +61,16 @@
     maxY: 965,
   });
 
+  /**
+   * Safe grass bounds for user-dragged topic sheep placement (strictly below horizon/sky/top-HUD and clear of viewport edges).
+   */
+  const SHEEP_DROP_BOUNDS = Object.freeze({
+    minX: 220,
+    maxX: 1655,
+    minY: 472,
+    maxY: 942,
+  });
+
   const COLLIDERS = Object.freeze([
     { id: "barn-silo", kind: "rect", x: 245, y: 200, w: 500, h: 332 },
     { id: "water-trough", kind: "rect", x: 205, y: 495, w: 270, h: 162 },
@@ -721,6 +731,22 @@
   }
 
   /**
+   * Clamp & collision-resolve a user-dragged topic sheep drop point into valid meadow grass bounds
+   * with continuous perspective depthScale adaptation (never allows placing in sky/HUD or inside landmarks).
+   */
+  function clampTopicDropPosition(wx, wy, opts) {
+    const bounds = (opts && opts.bounds) || SHEEP_DROP_BOUNDS;
+    const rawX = Number(wx);
+    const rawY = Number(wy);
+    const cx = clamp(Number.isFinite(rawX) ? rawX : 960, bounds.minX, bounds.maxX);
+    const cy = clamp(Number.isFinite(rawY) ? rawY : 740, bounds.minY, bounds.maxY);
+    const safe = resolveCollision(cx, cy, 36);
+    const x = Math.round(clamp(safe.x, bounds.minX, bounds.maxX) * 10) / 10;
+    const y = Math.round(clamp(safe.y, bounds.minY, bounds.maxY) * 10) / 10;
+    return { x, y, scale: depthScale(y) };
+  }
+
+  /**
    * Generous hit-box for dragging a sheep into the right-side wooden 羊圈 shed.
    */
   function isPointInBarnDropZone(wx, wy, barnRect) {
@@ -803,8 +829,21 @@
       }
 
       // 2. Assign sticky spots first for existing locked topics, then pick farthest empty slot for newly arrived idle/scheduled topics
+      const customPositions = (opts && opts.customPositions) || (model && model.customSheepPositions) || null;
       const occupiedIdle = Array.from(sticky.idle.values());
       const occupiedSched = Array.from(sticky.scheduled.values());
+
+      // Seed occupied lists with user custom-placed sheep so newly auto-placed sheep avoid landing directly on top of them
+      if (customPositions && typeof customPositions === "object") {
+        for (const topic of meadowTopics) {
+          const cp = customPositions[topic.key];
+          if (!cp || !Number.isFinite(Number(cp.x)) || !Number.isFinite(Number(cp.y))) continue;
+          const st = topic.state || (topic.attentionTotal > 0 ? "attention" : topic.workingCount > 0 ? "working" : topic.hasWaitingTimer ? "scheduled" : "idle");
+          const clamped = clampTopicDropPosition(cp.x, cp.y);
+          if (st === "scheduled") occupiedSched.push({ x: clamped.x, y: clamped.y });
+          else if (st === "idle") occupiedIdle.push({ x: clamped.x, y: clamped.y });
+        }
+      }
 
       for (const topic of meadowTopics) {
         const st = topic.state || (topic.attentionTotal > 0 ? "attention" : topic.workingCount > 0 ? "working" : topic.hasWaitingTimer ? "scheduled" : "idle");
@@ -813,8 +852,17 @@
         let roamRx = 28;
         let roamRy = 14;
         let locked = false;
+        let customPlaced = false;
 
-        if (st === "idle" || st === "scheduled") {
+        const rawCustom = customPositions && typeof customPositions === "object" ? customPositions[topic.key] : null;
+        if (rawCustom && Number.isFinite(Number(rawCustom.x)) && Number.isFinite(Number(rawCustom.y))) {
+          const placed = clampTopicDropPosition(rawCustom.x, rawCustom.y);
+          safe = { x: placed.x, y: placed.y };
+          roamRx = st === "working" ? 54 : 0;
+          roamRy = st === "working" ? 22 : 0;
+          locked = true;
+          customPlaced = true;
+        } else if (st === "idle" || st === "scheduled") {
           const map = st === "scheduled" ? sticky.scheduled : sticky.idle;
           const occ = st === "scheduled" ? occupiedSched : occupiedIdle;
           let spot = map.get(topic.key);
@@ -845,9 +893,11 @@
           w: 360,
           h: 270,
         };
-        const depthBand = st === "scheduled"
-          ? [465, 548]
-          : (st === "idle" ? [584, 712] : [795, 935]);
+        const depthBand = customPlaced
+          ? null
+          : (st === "scheduled"
+            ? [465, 548]
+            : (st === "idle" ? [584, 712] : [795, 935]));
         sheepNodes.push({
           kind: "topic",
           key: topic.key,
@@ -856,6 +906,7 @@
           state: st,
           depthBand,
           locked,
+          customPlaced,
           activeAgentCount: Number(topic.activeAgentCount ?? (topic.agents ? topic.agents.length : 0)),
           timerCount: Number(topic.timerCount || 0),
           groupKey: topic.key,
@@ -1053,6 +1104,7 @@
     MAX_TOTAL_VISIBLE_SHEEP,
     LANDMARKS,
     WALKABLE_BOUNDS,
+    SHEEP_DROP_BOUNDS,
     COLLIDERS,
     PATROL_WAYPOINTS,
     WINDMILL_NAP_SLOTS,
@@ -1067,6 +1119,7 @@
     depthScale,
     isWalkable,
     resolveCollision,
+    clampTopicDropPosition,
     isPointInBarnDropZone,
     clusterFlocks,
     relaxSheepPositions,

@@ -17,6 +17,7 @@ const markdown = require("../static/markdown.js");
 const actions = require("../static/actions.js");
 const sound = require("../static/sound.js");
 const rendererMod = require("../static/renderer.js");
+const gameMod = require("../static/game.js");
 
 test("strict 3-state classifier: blocked with ask_silenced===true is working, never attention", () => {
   const silenced = store.classifyWorker({
@@ -1513,7 +1514,7 @@ test("R14: Pending decision cards resolve full Markdown body (never truncated su
   const cssSrc = fs.readFileSync(path.resolve(baseDir, "../static/style.css"), "utf-8");
   assert.equal(drawerSrc.includes("renderRichText(sumNode, card.summary)"), false, "Topic pending cards must never render truncated card.summary");
   assert.equal(drawerSrc.includes("renderRichText(summary, card.summary)"), false, "Mailbox pending cards must never render truncated card.summary");
-  assert.ok(drawerSrc.includes("pending-card-body") && drawerSrc.includes("↑ 定位原消息") && drawerSrc.includes("待你拍板 · ↓ 前往底部拍板"));
+  assert.ok(drawerSrc.includes("pending-card-body") && drawerSrc.includes("chat-msg-decision-wrap") && drawerSrc.includes("pending-float-bar") && drawerSrc.includes("定位去拍板") && drawerSrc.includes("补充一句"));
   assert.ok(drawerSrc.includes("hydratePendingEntriesIfNeeded") && drawerSrc.includes("actions.fetchEntryById"));
   assert.match(cssSrc, /\.card-text\.pending-card-body\s*\{[^}]*white-space:\s*normal;[^}]*max-height:\s*none;/s);
   assert.equal(cssSrc.includes("-webkit-line-clamp"), false, "CSS must never apply -webkit-line-clamp truncation");
@@ -3732,7 +3733,7 @@ test("R22: Visitor peer dogs — parsing, online/offline, 0-peer empty state, ze
     }
   }
 
-  // 5. Manual DM sending: strict isTrusted guard, body validation, exact native endpoint & payload
+  // 5. Manual DM sending: strict isTrusted guard, body validation, native /api/super/say approval flow
   const prevFetch = globalThis.fetch;
   const fetchCalls = [];
   globalThis.fetch = async (url, init) => {
@@ -3741,7 +3742,7 @@ test("R22: Visitor peer dogs — parsing, online/offline, 0-peer empty state, ze
       ok: true,
       status: 200,
       headers: { get: () => "application/json" },
-      json: async () => ({ ok: true, msg_id: "pm_99", status: "delivered", created_at: "2026-12-18T10:01:00Z" }),
+      json: async () => ({ entry: { id: "e_peer_99" }, trigger: { id: "t_peer_99" } }),
     };
   };
   try {
@@ -3762,13 +3763,33 @@ test("R22: Visitor peer dogs — parsing, online/offline, 0-peer empty state, ze
     );
     assert.equal(fetchCalls.length, 0, "Rejected calls must never hit network");
 
-    const res = await Actions.sendPeerMessage({ isTrusted: true }, "alice", "中午一起吃狗粮吗？");
-    assert.equal(res.msg_id, "pm_99");
+    const res = await Actions.sendPeerMessage(
+      { isTrusted: true },
+      "alice",
+      "中午一起吃狗粮吗？",
+      { peerName: "小柴", clientMsgId: "pasture_peer_dm_test1" }
+    );
+    assert.equal(res.mode, "collie_approval");
+    assert.equal(res.peer_id, "alice");
+    assert.equal(res.entry.id, "e_peer_99");
     assert.equal(fetchCalls.length, 1);
-    assert.equal(fetchCalls[0].url, "../../api/super/peers/alice/send");
+    assert.equal(fetchCalls[0].url, "../../api/super/say");
     assert.equal(fetchCalls[0].init.method, "POST");
+    assert.equal(fetchCalls[0].init.credentials, "same-origin");
     const sentBody = JSON.parse(fetchCalls[0].init.body);
-    assert.deepEqual(sentBody, { kind: "fyi", body: "中午一起吃狗粮吗？", confirm: true });
+    assert.deepEqual(sentBody, {
+      text: "给「小柴」（peer_id: alice）发消息：中午一起吃狗粮吗？",
+      client_msg_id: "pasture_peer_dm_test1",
+    });
+
+    const resPlain = await Actions.sendPeerMessage({ isTrusted: true }, "alice", "汪！");
+    assert.equal(resPlain.mode, "collie_approval");
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(fetchCalls[1].url, "../../api/super/say");
+    const sentPlain = JSON.parse(fetchCalls[1].init.body);
+    assert.equal(sentPlain.text, "给「alice」发消息：汪！");
+    assert.match(sentPlain.client_msg_id, /^pasture_peer_dm_/);
+    assert.equal(fetchCalls.some((c) => c.url.includes("/peers/") && c.url.endsWith("/send")), false);
   } finally {
     globalThis.fetch = prevFetch;
   }
@@ -4599,6 +4620,2949 @@ test("PR #8 review fixes: CSS vars & barn clipping, peer spacing, DM race/unread
   }
 });
 
+test("R24: Quota primary provider selection, generic 24H/7d note cost summary & privacy hide mask", () => {
+  // 1. formatCurrencyAmount formatting (¥ and $)
+  assert.equal(store.formatCurrencyAmount(0, "priced"), "¥0");
+  assert.equal(store.formatCurrencyAmount(0.004, "priced"), "<¥0.01");
+  assert.equal(store.formatCurrencyAmount(0.45, "priced"), "¥0.45");
+  assert.equal(store.formatCurrencyAmount(12.5, "priced"), "¥12.5");
+  assert.equal(store.formatCurrencyAmount(12.0, "priced"), "¥12");
+  assert.equal(store.formatCurrencyAmount(2209.756, "priced"), "¥2,210");
+  assert.equal(store.formatCurrencyAmount(7449.414, "partial"), "¥7,449+");
+  assert.equal(store.formatCurrencyAmount(12.5, "priced", "$"), "$12.5");
+  assert.equal(store.formatCurrencyAmount(-1, "priced"), "");
 
+  // 2. redactCostNote masks all concrete ¥/$ amounts when hideCost=true and preserves text when false
+  const rawNote = "24h ¥2,210 · 7d ¥7,449+ · 滚动窗口额度";
+  assert.equal(store.redactCostNote(rawNote, false), rawNote);
+  const redacted = store.redactCostNote(rawNote, true);
+  assert.ok(!redacted.includes("2,210") && !redacted.includes("7,449"), "Redacted note must not contain concrete amounts");
+  assert.ok(redacted.includes("¥••••") && redacted.includes("滚动窗口额度"));
 
+  // 3. Multi-provider primary selection + fallback logic
+  const quotaSnap = {
+    updated_at: "2026-12-18T14:05:08Z",
+    agents: [
+      {
+        kind: "claude",
+        name: "Claude",
+        plan: "Max",
+        status: "ok",
+        note: rawNote,
+        pools: [{ group: "default", windows: [{ id: "5h", label: "5小时", remaining_pct: 62, resets_at: "2026-12-18T18:00:00Z" }, { id: "7d", label: "7天", remaining_pct: 48 }] }],
+      },
+      {
+        kind: "codex",
+        name: "Codex",
+        plan: "Pro",
+        status: "ok",
+        pools: [{ group: "default", windows: [{ id: "5h", label: "5小时", remaining_pct: 84, reset_at: "2026-12-18T14:05:10Z" }, { id: "7d", label: "7天", remaining_pct: 79 }] }],
+      },
+    ],
+  };
 
+  // Auto default picks first provider with windows
+  const qAuto = store.extractPrimaryQuota(quotaSnap, { primaryProvider: "auto" });
+  assert.equal(qAuto.available, true);
+  assert.equal(qAuto.primaryKind, "claude");
+  assert.equal(qAuto.primaryShortName, "Claude");
+  assert.equal(qAuto.fallbackActive, false);
+  assert.equal(qAuto.costSummary.available, true);
+  assert.equal(qAuto.costSummary.source, "quota-note");
+  assert.equal(qAuto.costDisplay.visible, true);
+  assert.equal(qAuto.costDisplay.text, "24h ¥2,210 · 7d ¥7,449+");
+
+  // Explicit Codex primary selection + 7d disabled
+  const qCodex = store.extractPrimaryQuota(quotaSnap, { primaryProvider: "codex", showCost24h: true, showCost7d: false, hideCost: false });
+  assert.equal(qCodex.primaryKind, "codex");
+  assert.equal(qCodex.primaryName, "Codex");
+  assert.equal(qCodex.w5h.remaining_pct, 84);
+  assert.equal(qCodex.w5h.resets_at, "2026-12-18T14:05:10Z", "reset_at normalized to resets_at");
+  assert.equal(qCodex.w7d.remaining_pct, 79);
+  assert.equal(qCodex.fallbackActive, false);
+  assert.equal(qCodex.costDisplay.text, "24h ¥2,210", "7d disabled must omit 7d cost");
+
+  // Missing preferred provider gracefully falls back while preserving saved preference
+  const qFallback = store.extractPrimaryQuota(quotaSnap, { primaryProvider: "cursor" });
+  assert.equal(qFallback.primaryKind, "claude");
+  assert.equal(qFallback.fallbackActive, true);
+  assert.equal(qFallback.missingPreferredProvider, "cursor");
+
+  // Privacy hideCost=true removes ALL concrete digits from summary
+  const qHidden = store.extractPrimaryQuota(quotaSnap, { primaryProvider: "auto", showCost24h: true, showCost7d: true, hideCost: true });
+  assert.equal(qHidden.costDisplay.visible, true);
+  assert.equal(qHidden.costDisplay.hidden, true);
+  assert.ok(!qHidden.costDisplay.text.includes("2,210") && !qHidden.costDisplay.text.includes("7,449"));
+  assert.equal(qHidden.costDisplay.text, "24h ¥•••• · 7d ¥••••");
+
+  // Cleanly unavailable when no provider note carries cost info
+  const qNoCost = store.extractPrimaryQuota({ agents: [quotaSnap.agents[1]] }, null);
+  assert.equal(qNoCost.available, true);
+  assert.equal(qNoCost.primaryKind, "codex");
+  assert.equal(qNoCost.costSummary.available, false);
+  assert.equal(qNoCost.costDisplay.visible, false);
+
+  // 4. Persistence across reloads via createLiveStore(storage) + Drawer DOM interactions
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+  };
+  const live1 = store.createLiveStore({ storage: fakeStorage });
+  live1.state.quotaSnap = quotaSnap;
+  live1.recompute("seed-quota");
+  assert.equal(live1.getModel().quota.primaryKind, "claude");
+
+  live1.setQuotaPrefs({ primaryProvider: "codex", showCost24h: true, showCost7d: true, hideCost: true });
+  assert.equal(live1.getModel().quota.primaryKind, "codex");
+  assert.equal(live1.getModel().quota.prefs.hideCost, true);
+
+  const live2 = store.createLiveStore({ storage: fakeStorage });
+  live2.state.quotaSnap = quotaSnap;
+  live2.recompute("reload-quota");
+  assert.equal(live2.getModel().quota.primaryKind, "codex", "Primary provider preference must survive reload");
+  assert.equal(live2.getModel().quota.prefs.hideCost, true, "hideCost preference must survive reload");
+
+  // 5. Drawer renderTrough DOM test: Provider selector, 24H/7d toggles, privacy mask (zero leaked digits)
+  const makeNode = (tag) => {
+    const listeners = new Map();
+    const cls = new Set();
+    const attrs = new Map();
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: "",
+      type: "",
+      value: "",
+      title: "",
+      htmlFor: "",
+      textContent: "",
+      disabled: false,
+      style: {},
+      dataset: {},
+      children: [],
+      parentElement: null,
+      get className() { return Array.from(cls).join(" "); },
+      set className(v) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((c) => cls.add(c)); },
+      classList: {
+        add: (...xs) => xs.forEach((x) => cls.add(x)),
+        remove: (...xs) => xs.forEach((x) => cls.delete(x)),
+        toggle: (x, f) => { const on = f === undefined ? !cls.has(x) : Boolean(f); if (on) cls.add(x); else cls.delete(x); return on; },
+        contains: (x) => cls.has(x),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: (k) => attrs.delete(k),
+      append(...xs) { for (const x of xs) if (x !== null && x !== undefined) this.appendChild(typeof x === "string" ? { nodeType: 3, textContent: x, children: [] } : x); },
+      appendChild(x) { if (!x) return x; x.parentElement = this; this.children.push(x); return x; },
+      replaceChildren(...xs) { this.children = []; this.append(...xs); },
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      dispatchEvent(ev) { for (const fn of (listeners.get(ev.type) || [])) fn(ev); },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of (n.children || [])) {
+            if (sel.startsWith("#") ? c.id === sel.slice(1) : sel.startsWith(".") ? (c.classList && c.classList.contains(sel.slice(1))) : c.tagName === sel.toUpperCase()) {
+              out.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 800 }),
+    };
+    return node;
+  };
+  const collectAllTextAndTitles = (n) => {
+    if (!n) return "";
+    return [n.textContent || "", n.title || "", ...(n.children || []).map(collectAllTextAndTitles)].join(" ");
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRAF = globalThis.requestAnimationFrame;
+  globalThis.document = {
+    documentElement: makeNode("html"),
+    body: makeNode("body"),
+    activeElement: null,
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t ?? ""), children: [] }),
+    createDocumentFragment: () => ({ children: [], append(...xs) { this.children.push(...xs); }, appendChild(x) { this.children.push(x); return x; } }),
+    getElementById: () => null,
+  };
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {} };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+
+  try {
+    const rootEl = makeNode("div");
+    rootEl.parentElement = makeNode("div");
+    const titleEl = makeNode("h2");
+    const subEl = makeNode("div");
+    const extraEl = makeNode("span");
+    const bodyEl = makeNode("div");
+    const footEl = makeNode("div");
+
+    const qDrawer = drawer.createDrawer({
+      root: rootEl,
+      arrowEl: makeNode("div"),
+      titleEl,
+      subEl,
+      extraEl,
+      bodyEl,
+      footEl,
+      closeBtn: makeNode("button"),
+      storage: null,
+      store: live2,
+      actions: { refreshQuota: async () => ({}) },
+      toast: () => {},
+    });
+
+    qDrawer.open("trough", "", { anchor: { x: 300, y: 400 } });
+    const hiddenDump = collectAllTextAndTitles(bodyEl) + " " + collectAllTextAndTitles(subEl);
+    assert.ok(hiddenDump.includes("Codex"), "Drawer must highlight persisted Codex primary provider");
+    assert.ok(hiddenDump.includes("¥••••"), "Hidden cost mode must display privacy mask");
+    assert.ok(!hiddenDump.includes("2,210") && !hiddenDump.includes("7,449"), "Hidden cost mode must leak ZERO concrete amounts in text or tooltips");
+
+    const hideBtn = bodyEl.querySelector("#quota-toggle-hide-cost");
+    assert.ok(hideBtn);
+    hideBtn.dispatchEvent({ type: "click" });
+    const visibleDump = collectAllTextAndTitles(bodyEl);
+    assert.ok(visibleDump.includes("¥2,210") && visibleDump.includes("¥7,449+"), "Unhiding cost must show real 24H & 7d amounts");
+
+    const toggle7d = bodyEl.querySelector("#quota-toggle-cost-7d");
+    toggle7d.dispatchEvent({ type: "click" });
+    const only24Dump = collectAllTextAndTitles(bodyEl);
+    assert.ok(only24Dump.includes("¥2,210"));
+    assert.equal(bodyEl.querySelectorAll(".quota-cost-kv").length, 1, "Disabling 7d cost must leave only 1 cost tile");
+
+    const selectEl = bodyEl.querySelector("#quota-primary-provider");
+    assert.ok(selectEl);
+    globalThis.document.activeElement = selectEl;
+    selectEl.value = "claude";
+    selectEl.dispatchEvent({ type: "change" });
+    assert.equal(live2.getModel().quota.primaryKind, "claude");
+    assert.ok(collectAllTextAndTitles(subEl).includes("Claude"));
+
+    globalThis.document.activeElement = null;
+    qDrawer.refreshIfOpen();
+    assert.ok(collectAllTextAndTitles(subEl).includes("Claude"));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRAF;
+  }
+});
+
+test("R25: Drag topic sheep to custom meadow position — bounds/perspective clamping, persistence, state coordination & barn-drop preservation", () => {
+  // 1. Sky/HUD & edge clamping + landmark collision resolution + perspective scaling
+  const skyDrop = layout.clampTopicDropPosition(960, 40);
+  assert.ok(skyDrop.y >= layout.SHEEP_DROP_BOUNDS.minY, `Sky drop y=${skyDrop.y} must clamp below horizon/HUD`);
+  assert.ok(Math.abs(skyDrop.scale - layout.depthScale(skyDrop.y)) < 1e-6, "Scale must match depthScale(y)");
+
+  const edgeDrop = layout.clampTopicDropPosition(-500, 2000);
+  assert.ok(edgeDrop.x >= layout.SHEEP_DROP_BOUNDS.minX && edgeDrop.x <= layout.SHEEP_DROP_BOUNDS.maxX);
+  assert.ok(edgeDrop.y >= layout.SHEEP_DROP_BOUNDS.minY && edgeDrop.y <= layout.SHEEP_DROP_BOUNDS.maxY);
+
+  // Drop inside mailbox collider -> slides cleanly out of collider
+  const mbDrop = layout.clampTopicDropPosition(760, 630);
+  assert.ok(Math.hypot(mbDrop.x - 760, mbDrop.y - 630) >= 110, "Drop on mailbox must resolve outside collider");
+
+  // Perspective scale increases smoothly from far hill to foreground
+  const farSpot = layout.clampTopicDropPosition(980, 490);
+  const midSpot = layout.clampTopicDropPosition(980, 680);
+  const nearSpot = layout.clampTopicDropPosition(980, 910);
+  assert.ok(farSpot.scale < midSpot.scale && midSpot.scale < nearSpot.scale, "Perspective scale must increase with Y");
+
+  // 2. Barn drop zone remains intact
+  assert.equal(layout.isPointInBarnDropZone(layout.LANDMARKS.barn.x + 80, layout.LANDMARKS.barn.y + 80, layout.LANDMARKS.barn), true);
+  assert.equal(layout.isPointInBarnDropZone(960, 740, layout.LANDMARKS.barn), false);
+
+  // 3. Persistence across reload + state coordination for idle, scheduled, attention & working sheep
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+  };
+  const nowMs = Date.now();
+  const superSnap = {
+    router: { alive: true, status: "working" },
+    topics: [
+      { topic: "卧倒羊话题", root_id: "r1", latest_at: new Date(nowMs - 60_000).toISOString() },
+      { topic: "定时熟睡羊", root_id: "r2", latest_at: new Date(nowMs - 60_000).toISOString(), has_waiting_timer: true, waiting_timer_next_run: new Date(nowMs + 600_000).toISOString() },
+      { topic: "走动羊话题", root_id: "r3", latest_at: new Date(nowMs - 10_000).toISOString() },
+    ],
+    workers: [
+      { name: "w-run", status: "working", kind: "claude", topic: "走动羊话题" },
+    ],
+    timers_count: 1,
+  };
+  const stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+
+  const live1 = store.createLiveStore({ storage: fakeStorage, now: () => nowMs });
+  let dirtyEvents = 0;
+  live1.subscribe(({ terrainDirty }) => { if (terrainDirty) dirtyEvents++; });
+  live1.state.superSnap = superSnap;
+  live1.state.stateSnap = stateSnap;
+  live1.recompute("init");
+  const baseDirty = dirtyEvents;
+
+  const pIdle = layout.clampTopicDropPosition(620, 820);
+  const pSched = layout.clampTopicDropPosition(1040, 720);
+  const pWork = layout.clampTopicDropPosition(1360, 620);
+  live1.setCustomSheepPosition("卧倒羊话题", pIdle);
+  live1.setCustomSheepPosition("定时熟睡羊", pSched);
+  live1.setCustomSheepPosition("走动羊话题", pWork);
+  assert.ok(dirtyEvents > baseDirty, "Setting custom sheep position must mark terrainDirty for layout recompute");
+
+  // Reload into fresh store backed by same storage
+  const live2 = store.createLiveStore({ storage: fakeStorage, now: () => nowMs });
+  live2.state.superSnap = superSnap;
+  live2.state.stateSnap = stateSnap;
+  live2.recompute("reload");
+
+  const model2 = live2.getModel();
+  assert.deepEqual(model2.customSheepPositions["卧倒羊话题"], { x: pIdle.x, y: pIdle.y });
+  assert.deepEqual(model2.customSheepPositions["定时熟睡羊"], { x: pSched.x, y: pSched.y });
+  assert.deepEqual(model2.customSheepPositions["走动羊话题"], { x: pWork.x, y: pWork.y });
+
+  const lay = layout.computeLayout(model2, "topic", { stickySpots: layout.createStickySpots() });
+  const nIdle = lay.sheepNodes.find((n) => n.key === "卧倒羊话题");
+  const nSched = lay.sheepNodes.find((n) => n.key === "定时熟睡羊");
+  const nWork = lay.sheepNodes.find((n) => n.key === "走动羊话题");
+  assert.ok(nIdle && nSched && nWork);
+
+  // Idle & scheduled sheep strictly lock at custom drop coordinates with zero drift
+  assert.equal(nIdle.customPlaced, true);
+  assert.equal(nIdle.locked, true);
+  assert.equal(nIdle.x, pIdle.x);
+  assert.equal(nIdle.y, pIdle.y);
+  assert.equal(nIdle.roamRx, 0);
+
+  assert.equal(nSched.customPlaced, true);
+  assert.equal(nSched.locked, true);
+  assert.equal(nSched.x, pSched.x);
+  assert.equal(nSched.y, pSched.y);
+  assert.equal(nSched.roamRx, 0);
+
+  // Working sheep anchors around new drop spot with local roam radius & no forced foreground depthBand
+  assert.equal(nWork.customPlaced, true);
+  assert.equal(nWork.locked, true);
+  assert.equal(nWork.homeX, pWork.x);
+  assert.equal(nWork.homeY, pWork.y);
+  assert.equal(nWork.depthBand, null);
+  assert.ok(nWork.roamRx > 0 && nWork.roamRy > 0);
+
+  // Reset single topic position & verify persistence update
+  assert.equal(live2.clearCustomSheepPosition("卧倒羊话题"), true);
+  assert.equal(live2.getCustomSheepPosition("卧倒羊话题"), null);
+  const layReset = layout.computeLayout(live2.getModel(), "topic", { stickySpots: layout.createStickySpots() });
+  assert.equal(layReset.sheepNodes.find((n) => n.key === "卧倒羊话题").customPlaced, false);
+
+  // Sending a custom-placed topic into Barn clears its stored meadow custom position
+  assert.equal(live2.sendTopicToPen("定时熟睡羊"), true);
+  assert.equal(live2.getCustomSheepPosition("定时熟睡羊"), null);
+
+  // Reset all clears remaining custom positions
+  assert.equal(live2.clearAllCustomSheepPositions(), true);
+  assert.deepEqual(live2.getCustomSheepPositions(), {});
+
+  // 4. Verify renderer drag/drop threshold & z-order/reset wiring in renderer.js source
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const rendererSrc = fs.readFileSync(path.resolve(testDir, "../static/renderer.js"), "utf-8");
+  assert.ok(rendererSrc.includes("onMoveTopicSheep"), "renderer.js must expose onMoveTopicSheep callback");
+  assert.ok(rendererSrc.includes("onResetTopicSheepPosition"), "renderer.js must expose onResetTopicSheepPosition callback");
+  assert.ok(rendererSrc.includes("clampTopicDropPosition"), "renderer.js must clamp drop coordinates via LayoutMod.clampTopicDropPosition");
+  assert.ok(rendererSrc.includes("drag.overBarn") && rendererSrc.includes("onDropTopicToBarn"), "Barn drop hotzone must remain prioritized");
+  assert.ok(rendererSrc.includes("contextmenu"), "Right-click reset handler must be wired on canvas");
+  assert.ok(rendererSrc.includes("SHEEP_DRAG_THRESHOLD_PX"), "Drag threshold must guard against accidental popover click");
+});
+
+test("R26: Inline pending decisions on original bubble, Collie native 「补充一句」 protocol, zero duplicate body & offscreen floating banner", async () => {
+  const now = Date.now();
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+
+  // 1. Exact Collie native POST /api/super/say payload alignment (no invented note/comment fields!)
+  const sampleCard = {
+    id: "e501",
+    entryId: "e501",
+    topic: "Agent可视化办公室",
+    kind: "opt",
+    isAttention: true,
+    isReview: false,
+    options: ["把青青草原里的（限流中）文案改掉", "明白意思就行，不用改"],
+  };
+  const pickPayload = actions.buildDecisionPickPayload(sampleCard, 0, { clientMsgId: "cid_pick_1" });
+  assert.deepEqual(pickPayload, {
+    re: "e501",
+    text: "把青青草原里的（限流中）文案改掉",
+    pick: true,
+    topic: "Agent可视化办公室",
+    client_msg_id: "cid_pick_1",
+  });
+  assert.equal("note" in pickPayload, false);
+  assert.equal("comment" in pickPayload, false);
+
+  const replyPayload = actions.buildDecisionReplyPayload(sampleCard, "  改掉文案，顺手保留超限红标  ", { clientMsgId: "cid_note_1" });
+  assert.deepEqual(replyPayload, {
+    re: "e501",
+    text: "改掉文案，顺手保留超限红标",
+    in_place: true,
+    topic: "Agent可视化办公室",
+    client_msg_id: "cid_note_1",
+  });
+  assert.equal("pick" in replyPayload, false, "「补充一句」 must NOT send pick:true (matches Collie native submitInlineDecision)");
+  assert.equal("note" in replyPayload, false, "Must not invent non-native note field");
+  assert.equal("comment" in replyPayload, false, "Must not invent non-native comment field");
+  assert.throws(() => actions.buildDecisionReplyPayload(sampleCard, "   "), /补充/);
+
+  // Mock fetch to verify real actions.replyDecision & actions.pickDecision wire payloads end-to-end
+  const prevFetch = globalThis.fetch;
+  const fetchCalls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    fetchCalls.push({ url: String(url), method: init.method || "GET", body: init.body ? JSON.parse(init.body) : null });
+    if (String(url).endsWith("/super")) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        json: async () => ({
+          pending: [{ id: "e501", kind: "opt", options: sampleCard.options }],
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ entry: "e502", trigger: "tr1", in_place: true }),
+    };
+  };
+  try {
+    await actions.replyDecision({ isTrusted: true }, sampleCard, "只保留真超限提示");
+    const postReply = fetchCalls.find((c) => c.method === "POST" && c.url.endsWith("/super/say"));
+    assert.ok(postReply, "replyDecision must POST /api/super/say");
+    assert.equal(postReply.body.re, "e501");
+    assert.equal(postReply.body.text, "只保留真超限提示");
+    assert.equal(postReply.body.in_place, true);
+    assert.equal(postReply.body.topic, "Agent可视化办公室");
+    assert.equal("pick" in postReply.body, false);
+    assert.equal("note" in postReply.body, false);
+
+    fetchCalls.length = 0;
+    await actions.pickDecision({ isTrusted: true }, sampleCard, 1);
+    const postPick = fetchCalls.find((c) => c.method === "POST" && c.url.endsWith("/super/say"));
+    assert.ok(postPick, "pickDecision must POST /api/super/say");
+    assert.equal(postPick.body.re, "e501");
+    assert.equal(postPick.body.text, "明白意思就行，不用改");
+    assert.equal(postPick.body.pick, true);
+    assert.equal(postPick.body.topic, "Agent可视化办公室");
+
+    await assert.rejects(() => actions.replyDecision({ isTrusted: false }, sampleCard, "伪造事件"), /真实点击/);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  // 2. Pure helpers: selectShownTopicEntries, computePendingFloatState, isInlineNoteCancelKey, receded guard
+  const twentyEntries = Array.from({ length: 20 }, (_, i) => ({ id: `e${i + 1}`, role: "collie", text: `msg ${i + 1}` }));
+  const shownWithOlderPending = drawer.selectShownTopicEntries(twentyEntries, new Set(["e2"]), 16, new Set(["e3"]));
+  assert.equal(shownWithOlderPending[0].id, "e2", "Older active pending entry must remain in feed");
+  assert.equal(shownWithOlderPending[1].id, "e3", "Session-resolved older entry must remain pinned during current open session");
+  assert.equal(shownWithOlderPending.length, 18);
+
+  const scroller = { top: 100, bottom: 500 };
+  assert.equal(drawer.computePendingFloatState(scroller, []).visible, false);
+  assert.equal(
+    drawer.computePendingFloatState(scroller, [{ entryId: "e501", isAttention: true, decisionRect: { top: 320, bottom: 420 } }]).visible,
+    false,
+    "Floating banner stays hidden when pending bubble decision controls are in viewport"
+  );
+  const aboveState = drawer.computePendingFloatState(scroller, [
+    { entryId: "e501", isAttention: true, decisionRect: { top: -80, bottom: 95 } },
+    { entryId: "e505", isAttention: true, decisionRect: { top: -20, bottom: 102 } },
+  ]);
+  assert.equal(aboveState.visible, true);
+  assert.equal(aboveState.count, 2);
+  assert.equal(aboveState.direction, "up");
+  assert.equal(aboveState.targetEntryId, "e501");
+  assert.equal(aboveState.label, "待你拍板（2 条）· ↑ 定位去拍板");
+
+  const belowState = drawer.computePendingFloatState(scroller, [
+    { entryId: "e509", isAttention: true, decisionRect: { top: 510, bottom: 600 } },
+  ]);
+  assert.equal(belowState.visible, true);
+  assert.equal(belowState.direction, "down");
+  assert.equal(belowState.label, "待你拍板（1 条）· ↓ 定位去拍板");
+
+  const reviewOff = drawer.computePendingFloatState(scroller, [
+    { entryId: "e510", isAttention: false, decisionRect: { top: -40, bottom: 50 } },
+  ]);
+  assert.equal(reviewOff.visible, true);
+  assert.equal(reviewOff.label, "未勾选便签（1 条）· ↑ 定位查看");
+
+  assert.equal(drawer.isInlineNoteCancelKey({ key: "Escape" }), true);
+  assert.equal(drawer.isInlineNoteCancelKey({ key: "Escape", isComposing: true }), false);
+  assert.equal(drawer.isInlineNoteCancelKey({ key: "Enter" }), false);
+
+  // Receded decision must NOT be rendered as resolved receipt
+  const recededEntry = { id: "e600", role: "collie", text: "旧问题", options: ["A", "B"], pick: { state: "receded" } };
+  assert.equal(drawer.resolveEntryDecision(recededEntry, [recededEntry], null, new Set(["e600"])), null);
+
+  // 3. Full Topic Popover DOM lifecycle: inline options + 「补充一句」 + zero duplicate body + floating banner + persistent receipts
+  const makeClassList = (init = []) => {
+    const set = new Set(init);
+    return {
+      add: (...cs) => cs.forEach((c) => set.add(c)),
+      remove: (...cs) => cs.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) { if (set.has(c)) { set.delete(c); return false; } set.add(c); return true; }
+        if (force) set.add(c); else set.delete(c);
+        return Boolean(force);
+      },
+      contains: (c) => set.has(c),
+    };
+  };
+  const walkAll = (n, out = []) => {
+    if (!n) return out;
+    out.push(n);
+    for (const c of n.children || []) walkAll(c, out);
+    return out;
+  };
+  const walkText = (n) => {
+    if (!n) return "";
+    let out = (n.textContent || "") + (n.innerHTML || "");
+    for (const c of n.children || []) out += walkText(c);
+    return out;
+  };
+  const matchesSimpleSel = (n, sel) => {
+    if (!n || !n.tagName) return false;
+    return sel.split(",").some((part) => {
+      const p = part.trim();
+      if (!p) return false;
+      const clsMatches = [...p.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map((m) => m[1]);
+      const tagMatch = p.match(/^([a-zA-Z0-9]+)/);
+      if (tagMatch && n.tagName.toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+      for (const c of clsMatches) {
+        if (!n.classList || !n.classList.contains(c)) return false;
+      }
+      return true;
+    });
+  };
+  const makeNode = (tag = "div") => {
+    const listeners = new Map();
+    const attrs = new Map();
+    let _cls = "";
+    const cl = makeClassList();
+    const node = {
+      tagName: tag.toUpperCase(),
+      get className() { return _cls; },
+      set className(v) {
+        _cls = String(v || "");
+        for (const c of _cls.split(/\s+/).filter(Boolean)) cl.add(c);
+      },
+      classList: cl,
+      dataset: {},
+      style: {},
+      children: [],
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      scrollTop: 0,
+      scrollHeight: 600,
+      clientHeight: 400,
+      offsetWidth: 420,
+      offsetHeight: 540,
+      parentElement: null,
+      _rect: { left: 0, top: 100, width: 420, height: 400, right: 420, bottom: 500 },
+      _scrollIntoViewCalls: [],
+      append(...items) {
+        for (const it of items) {
+          if (it && typeof it === "object") {
+            if (it._isFrag) {
+              for (const ch of it.children) { ch.parentNode = node; ch.parentElement = node; node.children.push(ch); }
+            } else {
+              it.parentNode = node;
+              it.parentElement = node;
+              node.children.push(it);
+            }
+          }
+        }
+      },
+      appendChild(it) { this.append(it); return it; },
+      prepend(it) { if (it && typeof it === "object") { it.parentNode = node; it.parentElement = node; node.children.unshift(it); } },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() {
+        if (node.parentNode && Array.isArray(node.parentNode.children)) {
+          node.parentNode.children = node.parentNode.children.filter((c) => c !== node);
+        }
+      },
+      addEventListener(evt, fn) {
+        if (!listeners.has(evt)) listeners.set(evt, []);
+        listeners.get(evt).push(fn);
+      },
+      dispatch(evt, payload = {}) {
+        const e = {
+          defaultPrevented: false,
+          propagationStopped: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this.propagationStopped = true; },
+          ...payload,
+        };
+        for (const fn of (listeners.get(evt) || [])) fn(e);
+        return e;
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      querySelector(sel) {
+        return walkAll(node).slice(1).find((c) => matchesSimpleSel(c, sel)) || null;
+      },
+      querySelectorAll(sel) {
+        return walkAll(node).slice(1).filter((c) => matchesSimpleSel(c, sel));
+      },
+      getBoundingClientRect() { return node._rect; },
+      scrollIntoView(opts) { node._scrollIntoViewCalls.push(opts); },
+      scrollTo(opts) { node.scrollTop = typeof opts === "object" ? Number(opts.top || 0) : Number(opts || 0); },
+      focus() { node._focused = true; },
+      contains(other) { return walkAll(node).includes(other); },
+    };
+    return node;
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.document = {
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => ({ tagName: "#TEXT", textContent: String(t ?? ""), children: [] }),
+    createDocumentFragment: () => { const f = makeNode("#FRAGMENT"); f._isFrag = true; return f; },
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {} };
+  globalThis.requestAnimationFrame = () => 1;
+
+  try {
+    const uniqueDecisionText = "要不要顺手把青青草原里容易误导的（限流中）文案改掉？UNIQUE_BODY_7539";
+    const uniqueSecondText = "第二条待拍板确认项 UNIQUE_SECOND_7539";
+    const mem = new Map();
+    const live = store.createLiveStore({
+      storage: { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)) },
+    });
+    live.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+    live.state.superSnap = {
+      router: { alive: true, status: "idle" },
+      topics: [{ topic: "Agent可视化办公室", root_id: "r7539", latest_at: new Date(now).toISOString() }],
+      pending: [
+        { id: "e701", kind: "opt", topic: "Agent可视化办公室", summary: "截断摘要…", options: ["改掉文案", "保持现状"] },
+        { id: "e702", kind: "opt", topic: "Agent可视化办公室", summary: "第二条截断…", options: ["方案甲", "方案乙"] },
+      ],
+      entries: [
+        { id: "e701", role: "collie", topic: "Agent可视化办公室", at: new Date(now - 60_000).toISOString(), text: uniqueDecisionText, options: ["改掉文案", "保持现状"] },
+        { id: "e702", role: "collie", topic: "Agent可视化办公室", at: new Date(now - 10_000).toISOString(), text: uniqueSecondText, options: ["方案甲", "方案乙"] },
+      ],
+      workers: [],
+    };
+    live.recompute("init-r26");
+
+    const stage = makeNode("div");
+    stage._rect = { left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 };
+    const root = makeNode("div");
+    root.parentElement = stage;
+    const bodyEl = makeNode("div");
+    bodyEl._rect = { left: 100, top: 100, width: 420, height: 400, right: 520, bottom: 500 };
+    const footEl = makeNode("div");
+
+    const sentReplies = [];
+    const sentPicks = [];
+    const drw = drawer.createDrawer({
+      root,
+      arrowEl: makeNode("div"),
+      titleEl: makeNode("h2"),
+      subEl: makeNode("div"),
+      extraEl: makeNode("span"),
+      bodyEl,
+      footEl,
+      widenBtn: makeNode("button"),
+      closeBtn: makeNode("button"),
+      storage: { getItem: () => null, setItem() {} },
+      store: live,
+      actions: {
+        fetchTopicView: async () => null,
+        fetchEntryById: async () => ({ entry: null, entries: [] }),
+        replyDecision: async (ev, card, text, opts) => {
+          sentReplies.push({ trusted: ev.isTrusted, cardId: card.id, text, topic: opts?.topic });
+          return { entry: "e799", in_place: true };
+        },
+        pickDecision: async (ev, card, idx, opts) => {
+          sentPicks.push({ trusted: ev.isTrusted, cardId: card.id, idx, label: card.options[idx], topic: opts?.topic });
+          return { entry: card.id, picked: true };
+        },
+        dismissCard: async () => ({ ok: true }),
+      },
+      toast: () => {},
+    });
+
+    drw.open("topic", "Agent可视化办公室");
+
+    // (a) Zero duplicate body rendering: uniqueDecisionText appears strictly ONCE in bodyEl, and .topic-pending-wrap is hidden & empty!
+    const allBodyText = walkText(bodyEl);
+    const occurrences = allBodyText.split(uniqueDecisionText).length - 1;
+    assert.equal(occurrences, 1, "Original pending message body must be rendered strictly ONCE (never duplicated in a bottom card)");
+    const pendingWrap = bodyEl.querySelector(".topic-pending-wrap");
+    assert.ok(pendingWrap && pendingWrap.classList.contains("hidden") && pendingWrap.children.length === 0, "Bottom .topic-pending-wrap must stay hidden & empty when entries are in feed");
+
+    // (b) Both original message bubbles embed .chat-msg-decision-wrap with option buttons & 「补充一句」 toggle
+    const msg701 = bodyEl.querySelectorAll(".chat-msg").find((m) => m.dataset.entryId === "e701");
+    const msg702 = bodyEl.querySelectorAll(".chat-msg").find((m) => m.dataset.entryId === "e702");
+    assert.ok(msg701 && msg702, "Both original pending messages rendered in chat feed");
+    const decWrap701 = msg701.querySelector(".chat-msg-decision-wrap");
+    assert.ok(decWrap701, "Decision controls must be embedded directly at bottom of original bubble");
+    const toggleBtn = decWrap701.querySelector(".decision-note-toggle");
+    const inlineForm = decWrap701.querySelector(".decision-inline-form");
+    const ta = decWrap701.querySelector(".decision-inline-ta");
+    const sendBtn = decWrap701.querySelector(".decision-inline-send");
+    assert.ok(toggleBtn && walkText(toggleBtn).includes("补充一句"));
+    assert.equal(inlineForm.hidden, true);
+    assert.equal(ta.placeholder, "补充一句…", "Placeholder must match Collie native 「补充一句…」 verbatim");
+    assert.equal(sendBtn.disabled, true);
+
+    // (c) Floating banner visibility: hidden when bubbles are inside viewport; appears when scrolled out of viewport!
+    const floatBar = footEl.querySelector(".pending-float-bar");
+    assert.ok(floatBar, "Compact single-line floating banner must exist in popover footer");
+    msg701._rect = { left: 100, top: 150, width: 400, height: 140, right: 500, bottom: 290 };
+    decWrap701._rect = { left: 100, top: 230, width: 400, height: 60, right: 500, bottom: 290 };
+    const decWrap702 = msg702.querySelector(".chat-msg-decision-wrap");
+    msg702._rect = { left: 100, top: 310, width: 400, height: 140, right: 500, bottom: 450 };
+    decWrap702._rect = { left: 100, top: 390, width: 400, height: 60, right: 500, bottom: 450 };
+    bodyEl.dispatch("scroll");
+    assert.equal(floatBar.hidden, true, "Floating banner must be hidden when all pending bubbles are in viewport");
+
+    // Scroll e701 above viewport top (bottom = 80 <= scroller.top + 8)
+    decWrap701._rect = { left: 100, top: -20, width: 400, height: 100, right: 500, bottom: 80 };
+    bodyEl.dispatch("scroll");
+    assert.equal(floatBar.hidden, false, "Floating banner must appear when pending bubble scrolls out of viewport");
+    assert.equal(walkText(floatBar), "待你拍板（1 条）· ↑ 定位去拍板");
+    assert.equal(walkText(floatBar).includes(uniqueDecisionText), false, "Floating banner must NEVER duplicate body text");
+
+    // Clicking floating banner smoothly scrolls to original bubble e701 and pulses highlight
+    floatBar.dispatch("click", { isTrusted: true });
+    assert.equal(msg701._scrollIntoViewCalls.length, 1);
+    assert.deepEqual(msg701._scrollIntoViewCalls[0], { behavior: "smooth", block: "center" });
+    assert.equal(msg701.classList.contains("msg-locate-pulse"), true);
+
+    // (d) Open 「补充一句」 inline input, verify IME/Shift+Enter/Esc/draft/SSE preservation, then Enter submit!
+    toggleBtn.dispatch("click", { isTrusted: true });
+    assert.equal(toggleBtn.hidden, true);
+    assert.equal(inlineForm.hidden, false);
+    assert.equal(ta._focused, true);
+
+    ta.value = "文案改掉，顺便加上单测";
+    ta.dispatch("input");
+    assert.equal(sendBtn.disabled, false);
+
+    // Shift+Enter and IME Enter must NOT submit
+    ta.dispatch("keydown", { key: "Enter", shiftKey: true, isTrusted: true });
+    ta.dispatch("keydown", { key: "Enter", isComposing: true, isTrusted: true });
+    assert.equal(sentReplies.length, 0);
+
+    // Esc collapses back to pill with draft preserved & stops propagation (does not close popover)
+    const escEv = ta.dispatch("keydown", { key: "Escape", isTrusted: true });
+    assert.equal(escEv.propagationStopped, true, "Esc inside 「补充一句」 must stopPropagation so popover stays open");
+    assert.equal(inlineForm.hidden, true);
+    assert.equal(toggleBtn.hidden, false);
+    assert.equal(toggleBtn.querySelector(".draft-dot").hidden, false, "Collapsed toggle pill must show draft dot when draft exists");
+
+    // Re-open & verify SSE incremental refresh preserves DOM node + typed draft!
+    toggleBtn.dispatch("click", { isTrusted: true });
+    drw.refreshIfOpen();
+    assert.equal(bodyEl.querySelectorAll(".chat-msg").find((m) => m.dataset.entryId === "e701"), msg701, "SSE refresh must reuse existing pending .chat-msg node without tearing down open 「补充一句」 input");
+    assert.equal(ta.value, "文案改掉，顺便加上单测");
+
+    // Press trusted Enter -> submits native replyDecision & transitions e701 bubble to persistent 「✓ 已补充：…」 receipt!
+    ta.dispatch("keydown", { key: "Enter", isTrusted: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sentReplies.length, 1);
+    assert.deepEqual(sentReplies[0], {
+      trusted: true,
+      cardId: "e701",
+      text: "文案改掉，顺便加上单测",
+      topic: "Agent可视化办公室",
+    });
+    const settledMsg701 = bodyEl.querySelectorAll(".chat-msg").find((m) => m.dataset.entryId === "e701");
+    assert.ok(settledMsg701, "Original bubble e701 stays in feed after 「补充一句」 submit");
+    assert.equal(settledMsg701.querySelector(".chat-msg-decision-wrap"), null, "Inline controls replaced by receipt once resolved");
+    const receipt701 = settledMsg701.querySelector(".decision-picked-bar");
+    assert.ok(receipt701 && walkText(receipt701).includes("✓ 已补充：文案改掉，顺便加上单测"));
+    // And floating banner is now hidden since e701 is settled and e702 is in viewport!
+    assert.equal(floatBar.hidden, true);
+
+    // (e) Click option 1 on e702 -> submits native pickDecision & persists 「✓ 已选择：方案甲」 on original bubble!
+    const optBtn0 = bodyEl.querySelectorAll(".chat-msg").find((m) => m.dataset.entryId === "e702").querySelector(".decision-opt-btn");
+    optBtn0.dispatch("click", { isTrusted: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(sentPicks.length, 1);
+    assert.deepEqual(sentPicks[0], {
+      trusted: true,
+      cardId: "e702",
+      idx: 0,
+      label: "方案甲",
+      topic: "Agent可视化办公室",
+    });
+    const settledMsg702 = bodyEl.querySelectorAll(".chat-msg").find((m) => m.dataset.entryId === "e702");
+    const receipt702 = settledMsg702.querySelector(".decision-picked-bar");
+    assert.ok(receipt702 && walkText(receipt702).includes("✓ 已选择：方案甲"));
+
+    // Verify CSS rules exist for inline decision controls & floating banner
+    const cssSrc = fs.readFileSync(path.resolve(baseDir, "../static/style.css"), "utf-8");
+    assert.ok(cssSrc.includes(".chat-msg-decision-wrap") && cssSrc.includes(".decision-note-toggle") && cssSrc.includes(".decision-inline-form") && cssSrc.includes(".pending-float-bar"));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test("R27: Whistle composer aligns with Collie native #super-composer (.cbox + .cbar + collapsible dispatch pill), auto-focuses on open & keeps image paste/pick", async () => {
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+
+  // 1. Pure helper: formatWhistleDispatchPill matches Collie native updateDispatchBar copy
+  const defCollapsed = drawer.formatWhistleDispatchPill({
+    expanded: false,
+    defaultMachineId: "hub",
+    machineId: "hub",
+    machineName: "devbox_2.1",
+    kind: "",
+    topic: "",
+  });
+  assert.equal(defCollapsed.hasOverride, false);
+  assert.equal(defCollapsed.label, "派活 · 默认");
+
+  const defExpanded = drawer.formatWhistleDispatchPill({
+    expanded: true,
+    defaultMachineId: "hub",
+    machineId: "hub",
+    kind: "",
+    topic: "",
+  });
+  assert.equal(defExpanded.label, "派活");
+
+  const ovCollapsed = drawer.formatWhistleDispatchPill({
+    expanded: false,
+    defaultMachineId: "hub",
+    machineId: "gpu-box",
+    machineName: "GPU节点",
+    kind: "codex",
+    topic: "性能压测",
+  });
+  assert.equal(ovCollapsed.hasOverride, true);
+  assert.equal(ovCollapsed.label, "本次 · GPU节点 · Codex · #性能压测");
+
+  const ovExpanded = drawer.formatWhistleDispatchPill({
+    expanded: true,
+    defaultMachineId: "hub",
+    machineId: "hub",
+    kind: "claude",
+    topic: "",
+  });
+  assert.equal(ovExpanded.hasOverride, true);
+  assert.equal(ovExpanded.label, "本次派活");
+
+  // 2. Full DOM lifecycle for Whistle Popover ("发起新话题" default tab)
+  const makeClassList = (init = []) => {
+    const set = new Set(init);
+    return {
+      add: (...cs) => cs.forEach((c) => set.add(c)),
+      remove: (...cs) => cs.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) { if (set.has(c)) { set.delete(c); return false; } set.add(c); return true; }
+        if (force) set.add(c); else set.delete(c);
+        return Boolean(force);
+      },
+      contains: (c) => set.has(c),
+    };
+  };
+  const walkAll = (n, out = []) => {
+    if (!n) return out;
+    out.push(n);
+    for (const c of n.children || []) walkAll(c, out);
+    return out;
+  };
+  const walkText = (n) => {
+    if (!n) return "";
+    let out = n.textContent || "";
+    for (const c of n.children || []) out += walkText(c);
+    return out;
+  };
+  const matchesSimpleSel = (n, sel) => {
+    if (!n || !n.tagName) return false;
+    return sel.split(",").some((part) => {
+      const p = part.trim();
+      if (!p) return false;
+      const clsMatches = [...p.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map((m) => m[1]);
+      const tagMatch = p.match(/^([a-zA-Z0-9]+)/);
+      if (tagMatch && n.tagName.toLowerCase() !== tagMatch[1].toLowerCase()) return false;
+      for (const c of clsMatches) {
+        if (!n.classList || !n.classList.contains(c)) return false;
+      }
+      return true;
+    });
+  };
+  let activeEl = null;
+  const makeNode = (tag = "div") => {
+    const listeners = new Map();
+    const attrs = new Map();
+    let _cls = "";
+    const cl = makeClassList();
+    const node = {
+      tagName: tag.toUpperCase(),
+      get className() { return _cls; },
+      set className(v) {
+        _cls = String(v || "");
+        for (const c of _cls.split(/\s+/).filter(Boolean)) cl.add(c);
+      },
+      classList: cl,
+      dataset: {},
+      style: {},
+      children: [],
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 48,
+      offsetWidth: 420,
+      offsetHeight: 520,
+      parentElement: null,
+      _focusCount: 0,
+      append(...items) {
+        for (const it of items) {
+          if (it && typeof it === "object") {
+            if (it._isFrag) {
+              for (const ch of it.children) { ch.parentNode = node; ch.parentElement = node; node.children.push(ch); }
+            } else {
+              it.parentNode = node;
+              it.parentElement = node;
+              node.children.push(it);
+            }
+          }
+        }
+      },
+      appendChild(it) {
+        this.append(it);
+        if (node.tagName === "SELECT" && it && it.tagName === "OPTION") {
+          if (it.selected || node.children.length === 1) node.value = it.value;
+        }
+        return it;
+      },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      addEventListener(evt, fn) {
+        if (!listeners.has(evt)) listeners.set(evt, []);
+        listeners.get(evt).push(fn);
+      },
+      dispatch(evt, payload = {}) {
+        const e = {
+          defaultPrevented: false,
+          propagationStopped: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this.propagationStopped = true; },
+          ...payload,
+        };
+        for (const fn of (listeners.get(evt) || [])) fn(e);
+        return e;
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      querySelector(sel) {
+        return walkAll(node).slice(1).find((c) => matchesSimpleSel(c, sel)) || null;
+      },
+      querySelectorAll(sel) {
+        return walkAll(node).slice(1).filter((c) => matchesSimpleSel(c, sel));
+      },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 }; },
+      focus() { node._focusCount += 1; activeEl = node; },
+      click() { node._clicked = true; },
+      contains(other) { return walkAll(node).includes(other); },
+    };
+    return node;
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCreateObjUrl = URL.createObjectURL;
+  const prevRevokeObjUrl = URL.revokeObjectURL;
+  const rafQueue = [];
+  globalThis.document = {
+    body: makeNode("body"),
+    get activeElement() { return activeEl; },
+    createElement: (t) => makeNode(t),
+    createElementNS: (_ns, t) => makeNode(t),
+    createTextNode: (t) => ({ tagName: "#TEXT", textContent: String(t ?? ""), children: [] }),
+    createDocumentFragment: () => { const f = makeNode("#FRAGMENT"); f._isFrag = true; return f; },
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {} };
+  globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+  URL.createObjectURL = () => "blob:mock-whistle-img";
+  URL.revokeObjectURL = () => {};
+
+  try {
+    const live = store.createLiveStore({
+      storage: { getItem: () => null, setItem() {} },
+    });
+    live.state.stateSnap = {
+      agents: [],
+      machines: [
+        { id: "hub", name: "devbox_2.1", local: true, online: true },
+        { id: "gpu-2", name: "gpu-node", local: false, online: true },
+      ],
+    };
+    live.state.identitySnap = { assistant_name: "Bingo" };
+    live.state.superSnap = {
+      router: { alive: true, status: "idle", kind: "agy", model: "gemini-4-neon" },
+      topics: [],
+      pending: [],
+      entries: [],
+      workers: [],
+    };
+    live.recompute("init-r27");
+
+    const stage = makeNode("div");
+    const root = makeNode("div");
+    root.parentElement = stage;
+    const bodyEl = makeNode("div");
+    const footEl = makeNode("div");
+    const whistleSent = [];
+    const uploaded = [];
+
+    const drw = drawer.createDrawer({
+      root,
+      arrowEl: makeNode("div"),
+      titleEl: makeNode("h2"),
+      subEl: makeNode("div"),
+      extraEl: makeNode("span"),
+      bodyEl,
+      footEl,
+      widenBtn: makeNode("button"),
+      closeBtn: makeNode("button"),
+      storage: { getItem: () => null, setItem() {} },
+      store: live,
+      actions: {
+        whistleSay: async (ev, params) => {
+          whistleSent.push({ trusted: ev.isTrusted, ...params });
+          return { entry: "e901" };
+        },
+        uploadFile: async (_blob, name) => {
+          uploaded.push(name);
+          return { path: `/tmp/uploads/${name}`, name, size: 128 };
+        },
+      },
+      toast: () => {},
+    });
+
+    // Open whistle popover (default tab: say)
+    drw.open("whistle", "", { tab: "say" });
+
+    const cbox = bodyEl.querySelector(".whistle-cbox");
+    const ta = bodyEl.querySelector(".whistle-textarea");
+    const attachBtn = bodyEl.querySelector(".whistle-attach-btn");
+    const dispatchPill = bodyEl.querySelector(".whistle-dispatch-pill");
+    const dispatchControls = bodyEl.querySelector(".whistle-dispatch-controls");
+    const dispatchReset = bodyEl.querySelector(".whistle-dispatch-reset");
+    const sendBtn = bodyEl.querySelector(".whistle-send-btn");
+    assert.ok(cbox && ta && attachBtn && dispatchPill && dispatchControls && sendBtn, "Native Collie-style .whistle-cbox/.whistle-cbar structure must render");
+
+    // (a) Simplified layout: NO old multi-row verbose labels in default say tab!
+    const allText = walkText(bodyEl);
+    assert.equal(allText.includes("话题名称（可选，留空由 Collie 自动归类）"), false, "Verbose topic label must be removed");
+    assert.equal(allText.includes("偏好引擎（可选）"), false, "Verbose engine label must be removed");
+    assert.equal(allText.includes("新话题内容（支持 Ctrl/Cmd+V 粘贴图片）"), false, "Verbose task label must be removed");
+    assert.equal(dispatchControls.hidden, true, "Dispatch controls must start collapsed under 「派活 · 默认」 pill");
+    assert.equal(walkText(dispatchPill), "派活 · 默认");
+    assert.equal(ta.placeholder, "告诉 Bingo 你要做什么…");
+
+    // (b) Auto-focus immediately on open!
+    assert.equal(activeEl, ta, "Opening whistle popover must auto-focus the main composer textarea immediately");
+    assert.ok(ta._focusCount >= 1);
+
+    // (c) Direct type + Enter submits immediately with clean defaults (no forced machine/kind/topic)
+    assert.equal(sendBtn.disabled, true);
+    ta.value = "帮我查一下线上告警";
+    ta.dispatch("input");
+    assert.equal(sendBtn.disabled, false);
+
+    // Shift+Enter and IME Enter do NOT submit
+    ta.dispatch("keydown", { key: "Enter", shiftKey: true, isTrusted: true });
+    ta.dispatch("keydown", { key: "Enter", isComposing: true, isTrusted: true });
+    assert.equal(whistleSent.length, 0);
+
+    ta.dispatch("keydown", { key: "Enter", isTrusted: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(whistleSent.length, 1);
+    assert.equal(whistleSent[0].trusted, true);
+    assert.equal(whistleSent[0].text, "帮我查一下线上告警");
+    assert.equal(whistleSent[0].machine, "");
+    assert.equal(whistleSent[0].kind, "");
+    assert.equal(whistleSent[0].topic, "");
+    assert.equal(ta.value, "");
+    assert.equal(activeEl, ta, "Focus remains in textarea after send");
+
+    // (d) Expand 「派活 · 默认」 pill, select compact override, collapse -> shows 「本次 · ...」 & 「恢复默认」, sends override!
+    dispatchPill.dispatch("click");
+    assert.equal(dispatchControls.hidden, false);
+    const selects = dispatchControls.querySelectorAll("select");
+    const topicInp = dispatchControls.querySelector("input");
+    selects[0].value = "gpu-2";
+    selects[0].dispatch("change");
+    selects[1].value = "codex";
+    selects[1].dispatch("change");
+    topicInp.value = "压测排查";
+    topicInp.dispatch("input");
+    dispatchPill.dispatch("click"); // collapse
+    assert.equal(dispatchControls.hidden, true);
+    assert.equal(walkText(dispatchPill), "本次 · gpu-node · Codex · #压测排查");
+    assert.equal(dispatchReset.hidden, false);
+
+    ta.value = "跑一轮吞吐回归";
+    ta.dispatch("input");
+    ta.dispatch("keydown", { key: "Enter", isTrusted: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(whistleSent.length, 2);
+    assert.equal(whistleSent[1].machine, "gpu-2");
+    assert.equal(whistleSent[1].kind, "codex");
+    assert.equal(whistleSent[1].topic, "压测排查");
+
+    // Reset button restores 「派活 · 默认」
+    dispatchReset.dispatch("click");
+    assert.equal(walkText(dispatchPill), "派活 · 默认");
+    assert.equal(dispatchReset.hidden, true);
+
+    // (e) Image paste & attach button still work cleanly
+    const fakeImg = { name: "screen.png", type: "image/png" };
+    ta.dispatch("paste", {
+      clipboardData: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => fakeImg }],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(uploaded, ["screen.png"]);
+    assert.equal(sendBtn.disabled, false, "Image attachment alone enables send button");
+
+    const formEl = bodyEl.querySelector(".whistle-composer");
+    formEl.dispatch("submit", { isTrusted: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(whistleSent.length, 3);
+    assert.equal(whistleSent[2].files.length, 1);
+    assert.equal(whistleSent[2].files[0].path, "/tmp/uploads/screen.png");
+
+    // Verify CSS styles for native whistle composer exist
+    const cssSrc = fs.readFileSync(path.resolve(baseDir, "../static/style.css"), "utf-8");
+    assert.ok(cssSrc.includes(".whistle-cbox") && cssSrc.includes(".whistle-cbar") && cssSrc.includes(".whistle-dispatch-pill") && cssSrc.includes(".whistle-send-btn"));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+    URL.createObjectURL = prevCreateObjUrl;
+    URL.revokeObjectURL = prevRevokeObjUrl;
+  }
+});
+
+test("R28: Unified Wind Coupling (windmill, grass/flowers, trees, clouds, sparse leaves), CSS vars & Eco/reduced-motion pause", () => {
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+
+  // 1. Continuous monotonic wind coupling across calm -> breeze -> fresh -> strong -> gale
+  const w0 = weather.computeWindCoupling(0);
+  const w2 = weather.computeWindCoupling(2);
+  const w9 = weather.computeWindCoupling(9);
+  const w15 = weather.computeWindCoupling(15);
+  const w22 = weather.computeWindCoupling(22);
+  const w36 = weather.computeWindCoupling(36);
+  const w55 = weather.computeWindCoupling(55);
+
+  assert.equal(w0.windTier, "calm");
+  assert.equal(w0.windmillSpeedMul, 0, "Dead calm (0 km/h) must stop windmill cleanly");
+  assert.equal(w0.treeAmp, 0, "Dead calm must keep tree canopies still");
+  assert.equal(w0.leafRate, 0, "Low wind must not spawn blowing leaves");
+
+  assert.equal(w2.windTier, "calm");
+  assert.ok(w2.treeAmp < 0.12, "2 km/h calm keeps tree motion minimal");
+  assert.equal(w2.leafRate, 0);
+
+  assert.equal(w9.windTier, "breeze");
+  assert.ok(w9.treeAmp >= 0.30, "9 km/h everyday breeze must visibly sway tree canopies");
+  assert.equal(w9.leafRate, 0, "Breeze (<20 km/h) must not spawn blowing leaves");
+
+  assert.equal(w15.windTier, "fresh");
+  assert.equal(w15.leafRate, 0, "15 km/h (<20 km/h) must not spawn blowing leaves");
+
+  assert.equal(w22.windTier, "fresh");
+  assert.ok(w22.leafRate > 0 && w22.leafRate < 0.3, "22 km/h begins sparse leaf drift");
+
+  assert.equal(w36.windTier, "strong");
+  assert.ok(w36.leafRate > 0.5 && w36.leafRate <= 1);
+  assert.equal(w55.windTier, "gale");
+
+  // Strict monotonicity across key wind speeds
+  const seq = [w0, w2, w9, w15, w22, w36, w55];
+  for (let i = 1; i < seq.length; i++) {
+    assert.ok(seq[i].windmillSpeedMul >= seq[i - 1].windmillSpeedMul, "windmillSpeedMul must be monotonic");
+    assert.ok(seq[i].grassAmp >= seq[i - 1].grassAmp, "grassAmp must be monotonic");
+    assert.ok(seq[i].grassLean >= seq[i - 1].grassLean, "grassLean must be monotonic");
+    assert.ok(seq[i].grassFreq >= seq[i - 1].grassFreq, "grassFreq must be monotonic");
+    assert.ok(seq[i].treeAmp >= seq[i - 1].treeAmp, "treeAmp must be monotonic");
+    assert.ok(seq[i].cloudDriftMul >= seq[i - 1].cloudDriftMul, "cloudDriftMul must be monotonic");
+  }
+  assert.ok(w36.windmillSpeedMul > w15.windmillSpeedMul && w15.windmillSpeedMul > w2.windmillSpeedMul);
+  assert.ok(w36.grassAmp > w15.grassAmp && w15.grassAmp > w2.grassAmp);
+  assert.ok(w36.treeAmp > w15.treeAmp && w15.treeAmp > w2.treeAmp);
+
+  // 2. CSS custom properties reflect active wind tier and freeze cleanly when paused (Eco Mode / reduced-motion)
+  const cssCalm = weather.computeWindCssVars(w2, false);
+  const cssFresh = weather.computeWindCssVars(w15, false);
+  const cssStrong = weather.computeWindCssVars(w36, false);
+  const cssPaused = weather.computeWindCssVars(w36, true);
+
+  assert.equal(cssCalm.vars["--wind-play-state"], "running");
+  assert.equal(cssFresh.vars["--wind-play-state"], "running");
+  assert.equal(cssStrong.vars["--wind-play-state"], "running");
+  assert.ok(parseFloat(cssStrong.vars["--wind-duration"]) < parseFloat(cssFresh.vars["--wind-duration"]));
+  assert.ok(parseFloat(cssFresh.vars["--wind-duration"]) < parseFloat(cssCalm.vars["--wind-duration"]));
+  assert.ok(parseFloat(cssStrong.vars["--wind-amp"]) > parseFloat(cssFresh.vars["--wind-amp"]));
+  assert.ok(parseFloat(cssStrong.vars["--wind-lean"]) > parseFloat(cssCalm.vars["--wind-lean"]));
+  assert.ok(parseFloat(cssStrong.vars["--wind-windmill-duration"]) < parseFloat(cssCalm.vars["--wind-windmill-duration"]));
+
+  assert.equal(cssPaused.paused, true);
+  assert.equal(cssPaused.vars["--wind-play-state"], "paused");
+  assert.equal(cssPaused.vars["--wind-duration"], "0s");
+  assert.equal(cssPaused.vars["--wind-amp"], "0deg");
+  assert.equal(cssPaused.vars["--wind-lean"], "0deg");
+  assert.equal(cssPaused.vars["--wind-tree-amp"], "0deg");
+  assert.equal(cssPaused.vars["--wind-windmill-duration"], "0s");
+
+  // 3. WeatherEngine setWindOverride smoothly transitions & restores live /api/environment wind
+  const eng = weather.createWeatherEngine("auto");
+  eng.setEnvironment({
+    time: { period: "day", period_label: "白天" },
+    weather: { condition: "clear", label: "晴朗", wind_speed_kmh: 12, intensity: 0.4 },
+  });
+  let st = eng.snap({ theme: "light" });
+  assert.equal(st.windKmh, 12);
+  assert.equal(st.windTier, "breeze");
+
+  eng.setWindOverride(36);
+  // Smooth step should move partially without jumping instantaneously
+  const mid = eng.step(0.08, { theme: "light" });
+  assert.ok(mid.windKmh > 12 && mid.windKmh < 36, "Wind override must ramp smoothly without jump");
+  st = eng.snap({ theme: "light" });
+  assert.equal(st.windKmh, 36);
+  assert.equal(st.windTier, "strong");
+  assert.equal(st.windOverrideKmh, 36);
+
+  eng.setWindOverride(null);
+  st = eng.snap({ theme: "light" });
+  assert.equal(st.windKmh, 12, "Clearing wind override must restore live environment wind");
+  assert.equal(st.windOverrideKmh, null);
+
+  // 4. Leaf particle kind is registered inside strict MAX_ECO_PARTICLES budget
+  assert.ok(creatures.ECO_KINDS.has("leaf"), "leaf must be tracked in ECO_KINDS");
+  assert.ok(Array.isArray(weather.WIND_PREVIEW_OPTIONS) && weather.WIND_PREVIEW_OPTIONS.length === 4);
+
+  // 5. Static HTML/CSS/JS integrity checks (wind preview grid, CSS vars, Eco/reduced-motion rules)
+  const htmlSrc = fs.readFileSync(path.resolve(baseDir, "../static/index.html"), "utf-8");
+  const cssSrc = fs.readFileSync(path.resolve(baseDir, "../static/style.css"), "utf-8");
+  const rendererSrc = fs.readFileSync(path.resolve(baseDir, "../static/renderer.js"), "utf-8");
+  assert.ok(htmlSrc.includes('id="wp-wind-grid"') && htmlSrc.includes('id="wp-clear-wind"'));
+  assert.ok(cssSrc.includes("--wind-duration") && cssSrc.includes("--wind-amp") && cssSrc.includes("--wind-lean") && cssSrc.includes(':root[data-eco-mode="1"]'));
+  assert.ok(rendererSrc.includes("drawWindGrassLayer") && rendererSrc.includes("drawWindTreesLayer") && rendererSrc.includes("isWindAnimActive"));
+});
+
+test("R29: Cloudless backdrops + pixel-accurate mountain/tree foreground occlusion matte + multi-variant watercolor clouds", () => {
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  const assetsDir = path.resolve(baseDir, "../static/assets");
+  const rendererSrc = fs.readFileSync(path.resolve(baseDir, "../static/renderer.js"), "utf-8");
+
+  // 1. Both day & night foreground occlusion masks are registered in SpritesMod and exist on disk
+  assert.equal(sprites.BACKDROP_PATHS.fgMaskDay, "./assets/backdrop-fg-mask-day.webp");
+  assert.equal(sprites.BACKDROP_PATHS.fgMaskNight, "./assets/backdrop-fg-mask-night.webp");
+  assert.ok(fs.existsSync(path.join(assetsDir, "backdrop-day.webp")), "backdrop-day.webp must exist");
+  assert.ok(fs.existsSync(path.join(assetsDir, "backdrop-night.webp")), "backdrop-night.webp must exist");
+  assert.ok(fs.existsSync(path.join(assetsDir, "backdrop-fg-mask-day.webp")), "backdrop-fg-mask-day.webp must exist");
+  assert.ok(fs.existsSync(path.join(assetsDir, "backdrop-fg-mask-night.webp")), "backdrop-fg-mask-night.webp must exist");
+
+  // 2. Renderer uses pixel-accurate foreground occlusion matte (not rough polygon clip) & multi-variant watercolor clouds
+  assert.ok(rendererSrc.includes("rebuildSkyForegroundCache"), "renderer must build weather-tinted sky foreground occlusion cache");
+  assert.ok(rendererSrc.includes("SKY_OCCLUSION_WORLD_H"), "renderer must composite sky foreground occlusion strip");
+  assert.ok(rendererSrc.includes("CLOUD_SHAPES") && rendererSrc.includes("CLOUD_PALETTES") && rendererSrc.includes("resolveCloudPaletteMode"));
+  assert.ok(!rendererSrc.includes("Exact distant open-sky clip path"), "legacy hardcoded polygon clip hack must be removed");
+});
+
+test("R30: Extensible skin registry, Chinese Shan Shui full asset set, hot-swap asset bank & appearance persistence", async () => {
+  const vm = await import("node:vm");
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  const staticDir = path.resolve(baseDir, "../static");
+
+  // 1. Extensible built-in skin registry defaults & fallback safety (2 original built-in skins: pasture, shanshui)
+  sprites.unregisterExternalSkins();
+  assert.equal(sprites.DEFAULT_SKIN_ID, "pasture");
+  assert.deepEqual(sprites.SKIN_ORDER, ["pasture", "shanshui"]);
+  assert.equal(sprites.resolveSkinId("shanshui"), "shanshui");
+  assert.equal(sprites.resolveSkinId("SHANSHUI"), "shanshui");
+  assert.equal(sprites.resolveSkinId("nonexistent"), "pasture");
+  assert.equal(sprites.resolveSkinId(null), "pasture");
+  const skinList = sprites.listSkins();
+  assert.equal(skinList.length, 2);
+  assert.equal(skinList[0].id, "pasture");
+  assert.equal(skinList[1].id, "shanshui");
+
+  // 2. Every registered backdrop, fg-mask & sprite file for every built-in skin exists on disk and is non-empty
+  for (const sk of skinList) {
+    for (const [k, rel] of Object.entries(sk.backdrops)) {
+      if (!rel) continue;
+      const full = path.resolve(staticDir, rel);
+      assert.ok(fs.existsSync(full), `Missing ${sk.id} backdrop ${k}: ${rel}`);
+      assert.ok(fs.statSync(full).size > 500, `Empty ${sk.id} backdrop ${k}: ${rel}`);
+    }
+    for (const [k, rel] of Object.entries(sk.sprites)) {
+      const full = path.resolve(staticDir, rel);
+      assert.ok(fs.existsSync(full), `Missing ${sk.id} sprite ${k}: ${rel}`);
+      assert.ok(fs.statSync(full).size > 500, `Empty ${sk.id} sprite ${k}: ${rel}`);
+    }
+  }
+
+  // 3. AssetBank hot-switches cleanly between pasture and shanshui with distinct paths, palettes & mineral coat filters
+  let lastUpdateKey = "";
+  const bank = sprites.createAssetBank((key) => { lastUpdateKey = key; }, "pasture");
+  assert.equal(bank.getSkinId(), "pasture");
+  assert.equal(bank.resolvePath("backdrop-day"), "./assets/backdrop-day.webp");
+  assert.equal(bank.resolvePath("sheep-sheet"), "./assets/sprites/sheep-sheet.webp");
+  assert.equal(bank.getPalette("light").plaqueBg, sprites.UI_PALETTES.light.plaqueBg);
+
+  bank.setSkin("shanshui");
+  assert.equal(bank.getSkinId(), "shanshui");
+  assert.equal(lastUpdateKey, "__skin__");
+  assert.equal(bank.resolvePath("backdrop-day"), "./assets/skins/shanshui/backdrop-day.webp");
+  assert.equal(bank.resolvePath("backdrop-night"), "./assets/skins/shanshui/backdrop-night.webp");
+  assert.equal(bank.resolvePath("backdrop-fg-mask-day"), "./assets/skins/shanshui/backdrop-fg-mask-day.webp");
+  assert.equal(bank.resolvePath("backdrop-fg-mask-night"), "./assets/skins/shanshui/backdrop-fg-mask-night.webp");
+  assert.equal(bank.resolvePath("sheep-sheet"), "./assets/skins/shanshui/sprites/sheep-sheet.webp");
+  assert.equal(bank.resolvePath("collie-sheet"), "./assets/skins/shanshui/sprites/collie-sheet.webp");
+  assert.equal(bank.resolvePath("husky-sheet"), "./assets/skins/shanshui/sprites/husky-sheet.webp");
+  assert.equal(bank.resolvePath("windmill-blades"), "./assets/skins/shanshui/sprites/windmill-blades.webp");
+  assert.equal(bank.resolvePath("mailbox-up"), "./assets/skins/shanshui/sprites/mailbox-up.webp");
+  assert.equal(bank.getPalette("light").plaqueBg, sprites.SHANSHUI_UI_PALETTES.light.plaqueBg);
+  assert.equal(bank.getPalette("dark").plaqueBg, sprites.SHANSHUI_UI_PALETTES.dark.plaqueBg);
+  assert.notEqual(
+    sprites.getCoatConfig("shiba", "shanshui").filter,
+    sprites.getCoatConfig("shiba", "pasture").filter,
+    "shanshui must supply muted mineral-pigment coat filter variant"
+  );
+
+  // Switch back to pasture -> 100% restored
+  bank.setSkin("pasture");
+  assert.equal(bank.getSkinId(), "pasture");
+  assert.equal(bank.resolvePath("backdrop-day"), "./assets/backdrop-day.webp");
+  assert.equal(bank.getPalette("light").plaqueBg, sprites.UI_PALETTES.light.plaqueBg);
+
+  // 4. appearance.js skin switching & localStorage persistence across reload (with zero data-skin leak for pasture)
+  const appearanceSrc = fs.readFileSync(path.join(staticDir, "appearance.js"), "utf-8");
+  const storageMap = new Map();
+  const makeAppearanceEnv = () => {
+    const attrs = new Map();
+    const cssProps = new Map();
+    const events = [];
+    const docEl = {
+      style: {
+        setProperty: (k, v) => cssProps.set(k, String(v)),
+        removeProperty: (k) => cssProps.delete(k),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    };
+    const sandbox = {
+      URLSearchParams,
+      location: { pathname: "/", search: "" },
+      localStorage: {
+        getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+        setItem: (k, v) => storageMap.set(k, String(v)),
+        removeItem: (k) => storageMap.delete(k),
+      },
+      document: {
+        documentElement: docEl,
+        hidden: false,
+        querySelector: () => null,
+        addEventListener: () => {},
+      },
+      CustomEvent: class CustomEvent {
+        constructor(type, init) { this.type = type; this.detail = init?.detail; }
+      },
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      addEventListener: () => {},
+      dispatchEvent: (ev) => events.push(ev),
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.top = sandbox;
+    vm.runInNewContext(appearanceSrc, sandbox);
+    return { api: sandbox.ColliePastureAppearance, attrs, cssProps, events };
+  };
+
+  // Initial load: default pasture, no data-skin attribute
+  const env1 = makeAppearanceEnv();
+  assert.equal(env1.api.getSkin(), "pasture");
+  assert.equal(env1.attrs.get("data-skin"), undefined);
+
+  // Switch to shanshui -> persisted + data-skin="shanshui" + event emitted
+  const afterShanshui = env1.api.setSkin("shanshui");
+  assert.equal(afterShanshui.skin, "shanshui");
+  assert.equal(storageMap.get("collie.pasture.skin"), "shanshui");
+  assert.equal(env1.attrs.get("data-skin"), "shanshui");
+  assert.ok(env1.events.some((e) => e.type === "collie:skin" && e.detail.skin === "shanshui"));
+
+  // Fresh reload reads persisted shanshui skin before first paint & cycleSkin returns to pasture
+  const env2 = makeAppearanceEnv();
+  assert.equal(env2.api.getSkin(), "shanshui");
+  assert.equal(env2.attrs.get("data-skin"), "shanshui");
+  assert.equal(env2.api.cycleSkin().skin, "pasture");
+
+  // Switch back to pasture -> removes data-skin cleanly & persists pasture
+  env2.api.setSkin("pasture");
+  assert.equal(env2.api.getSkin(), "pasture");
+  assert.equal(storageMap.get("collie.pasture.skin"), "pasture");
+  assert.equal(env2.attrs.get("data-skin"), undefined);
+
+  // Corrupted storage value falls back safely to pasture
+  storageMap.set("collie.pasture.skin", "unknown_broken_skin");
+  const env3 = makeAppearanceEnv();
+  assert.equal(env3.api.getSkin(), "pasture");
+  assert.equal(env3.attrs.get("data-skin"), undefined);
+
+  // 5. HTML/CSS/JS integrity & zero astral emoji across skin UI
+  const emojiRe = /[\u{1F000}-\u{1FAFF}]/u;
+  const htmlSrc = fs.readFileSync(path.join(staticDir, "index.html"), "utf-8");
+  const cssSrc = fs.readFileSync(path.join(staticDir, "style.css"), "utf-8");
+  const spritesSrc = fs.readFileSync(path.join(staticDir, "sprites.js"), "utf-8");
+  assert.equal(emojiRe.test(spritesSrc), false, "sprites.js must not contain astral emoji");
+  assert.equal(emojiRe.test(appearanceSrc), false, "appearance.js must not contain astral emoji");
+  assert.ok(htmlSrc.includes('id="btn-skin"') && htmlSrc.includes('id="skin-popover"') && htmlSrc.includes('id="skin-list"'));
+  assert.ok(!htmlSrc.includes("style="), "index.html must remain 100% free of inline styles for strict CSP");
+  assert.ok(cssSrc.includes(':root[data-skin="shanshui"]') && cssSrc.includes(':root[data-skin="shanshui"][data-theme="dark"]'));
+});
+
+test("R31: Pending/approval Topic Sheep replaces flag with `!` corner badge matching unread style across skins & day/night", () => {
+  const staticDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "static");
+  const creaturesSrc = fs.readFileSync(path.join(staticDir, "creatures.js"), "utf-8");
+  const rendererSrc = fs.readFileSync(path.join(staticDir, "renderer.js"), "utf-8");
+  const spritesSrc = fs.readFileSync(path.join(staticDir, "sprites.js"), "utf-8");
+
+  // 1. Flag drawing and obsolete flag scene tokens are completely removed
+  assert.equal(creaturesSrc.includes("drawAmberFlag"), false, "drawAmberFlag must be completely removed from creatures.js");
+  assert.equal(spritesSrc.includes("flagColor"), false, "flagColor must be removed from sprites.js");
+  assert.equal(spritesSrc.includes("flagPoleColor"), false, "flagPoleColor must be removed from sprites.js");
+  for (const skinId of ["pasture", "shanshui"]) {
+    const skin = sprites.getSkinConfig(skinId);
+    assert.equal(skin.scene.flagColor, undefined, `${skinId} scene must not define flagColor`);
+    assert.equal(skin.scene.flagPoleColor, undefined, `${skinId} scene must not define flagPoleColor`);
+    for (const mode of ["light", "dark"]) {
+      const pal = skin.palettes[mode];
+      assert.ok(pal.pendingBadgeBg, `${skinId}.${mode} palette must define pendingBadgeBg`);
+      assert.ok(pal.unreadBadgeBg, `${skinId}.${mode} palette must define unreadBadgeBg`);
+      assert.ok(pal.badgeStroke, `${skinId}.${mode} palette must define badgeStroke`);
+      assert.notEqual(
+        pal.pendingBadgeBg.toLowerCase(),
+        pal.unreadBadgeBg.toLowerCase(),
+        `${skinId}.${mode} pending badge color must be visually distinct from unread badge color`
+      );
+    }
+  }
+
+  // 2. drawTopicSheep in attention pose draws NO flag pole/cloth/text and keeps normal topY height
+  const ops = [];
+  const mockCtx = {
+    save() {},
+    restore() {},
+    translate() {},
+    scale() {},
+    rotate() {},
+    beginPath() {},
+    closePath() {},
+    arc() {},
+    ellipse() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo(...args) { ops.push({ op: "quadraticCurveTo", args }); },
+    fill() {},
+    stroke() {},
+    drawImage(...args) { ops.push({ op: "drawImage", args }); },
+    fillText(...args) { ops.push({ op: "fillText", args }); },
+    createRadialGradient() { return { addColorStop() {} }; },
+  };
+  const fakeSheet = { naturalWidth: 1024, naturalHeight: 512, width: 1024, height: 512 };
+  const mockAssets = {
+    getBakedImage: () => fakeSheet,
+    getSkinConfig: () => sprites.getSkinConfig("shanshui"),
+  };
+  const attnGeom = creatures.drawTopicSheep(mockCtx, {
+    x: 500, y: 600, scale: 1, dir: "SE", pose: "attention",
+    gaitFrame: 0, clock: 1.5, phase: 0, assets: mockAssets,
+    nightAlpha: 0, attentionCount: 2, showClock: false,
+  });
+  const walkGeom = creatures.drawTopicSheep(mockCtx, {
+    x: 500, y: 600, scale: 1, dir: "SE", pose: "walk",
+    gaitFrame: 0, clock: 1.5, phase: 0, assets: mockAssets,
+    nightAlpha: 0, attentionCount: 0, showClock: false,
+  });
+  assert.equal(ops.some((o) => o.op === "quadraticCurveTo"), false, "attention sheep must not draw flag cloth curves");
+  assert.equal(ops.some((o) => o.op === "fillText"), false, "attention sheep must not draw flag text inside drawTopicSheep");
+  assert.equal(attnGeom.topY, walkGeom.topY, "attention sheep topY must match standing/walking sheep without extra flag clearance");
+
+  // 3. computeTopicCornerBadges: pending-only, unread-only, coexistence (zero overlap), and empty state
+  const pastureLight = sprites.getSkinConfig("pasture").palettes.light;
+  const shanshuiDark = sprites.getSkinConfig("shanshui").palettes.dark;
+
+  assert.deepEqual(
+    rendererMod.computeTopicCornerBadges({ anchorX: 200, anchorY: 100, hasPending: false, unreadCount: 0, pal: pastureLight }),
+    []
+  );
+
+  // Pending only -> single circular `!` badge at exact top-right corner
+  const pendingOnly = rendererMod.computeTopicCornerBadges({
+    anchorX: 200, anchorY: 100, hasPending: true, unreadCount: 0, pal: pastureLight,
+  });
+  assert.equal(pendingOnly.length, 1);
+  assert.equal(pendingOnly[0].kind, "pending");
+  assert.equal(pendingOnly[0].shape, "circle");
+  assert.equal(pendingOnly[0].text, "!");
+  assert.equal(pendingOnly[0].x, 200);
+  assert.equal(pendingOnly[0].y, 100);
+  assert.equal(pendingOnly[0].r, 8);
+  assert.equal(pendingOnly[0].fill, pastureLight.pendingBadgeBg);
+  assert.equal(pendingOnly[0].stroke, pastureLight.badgeStroke);
+
+  // Unread only -> preserves original red dot (1) and count pill (2+, 9+)
+  const unread1 = rendererMod.computeTopicCornerBadges({
+    anchorX: 200, anchorY: 100, hasPending: false, unreadCount: 1, pal: pastureLight,
+  });
+  assert.equal(unread1.length, 1);
+  assert.equal(unread1[0].kind, "unread");
+  assert.equal(unread1[0].shape, "circle");
+  assert.equal(unread1[0].text, "");
+  assert.equal(unread1[0].x, 200);
+  assert.equal(unread1[0].r, 5.4);
+
+  const unread12 = rendererMod.computeTopicCornerBadges({
+    anchorX: 200, anchorY: 100, hasPending: false, unreadCount: 12, pal: shanshuiDark,
+  });
+  assert.equal(unread12.length, 1);
+  assert.equal(unread12[0].kind, "unread");
+  assert.equal(unread12[0].shape, "pill");
+  assert.equal(unread12[0].text, "9+");
+  assert.equal(unread12[0].x, 200);
+  assert.equal(unread12[0].w, 20);
+
+  // Coexistence: pending + unread (both single & multi) -> `!` owns prime top-right, unread sits cleanly left with >= 3px gap
+  for (const cnt of [1, 3, 12]) {
+    const both = rendererMod.computeTopicCornerBadges({
+      anchorX: 200, anchorY: 100, hasPending: true, unreadCount: cnt, pal: shanshuiDark,
+    });
+    assert.equal(both.length, 2);
+    const unreadBadge = both.find((b) => b.kind === "unread");
+    const pendingBadge = both.find((b) => b.kind === "pending");
+    assert.ok(unreadBadge && pendingBadge);
+    assert.equal(pendingBadge.x, 200, "pending `!` badge must stay at prime top-right anchor");
+    assert.equal(pendingBadge.text, "!");
+    assert.equal(pendingBadge.fill, shanshuiDark.pendingBadgeBg);
+    assert.equal(pendingBadge.stroke, shanshuiDark.badgeStroke);
+    const pendingLeft = pendingBadge.x - pendingBadge.w / 2;
+    const unreadRight = unreadBadge.x + unreadBadge.w / 2;
+    assert.ok(
+      pendingLeft - unreadRight >= 2.99,
+      `unread badge (cnt=${cnt}) must sit strictly to the left of pending badge with >=3px gap (got ${pendingLeft - unreadRight})`
+    );
+  }
+
+  // 4. Both visible-pill and hidden-label paths in renderer.js use drawTopicCornerBadges
+  const drawBadgeCalls = rendererSrc.match(/drawTopicCornerBadges\(/g) || [];
+  assert.ok(drawBadgeCalls.length >= 3, "renderer.js must define and invoke drawTopicCornerBadges for both visible-pill and hidden-label paths");
+});
+
+test("R32: Extensible Game Mode (pasture/shanshui), herding AI, pen scoring, high-score persistence & zero-intrusion exit", () => {
+  // 1. Extensible registry & built-in skin themes
+  sprites.unregisterExternalSkins();
+  const games = gameMod.listGames();
+  assert.ok(games.some((g) => g.id === "herding"), "default herding game must be registered");
+  assert.equal(gameMod.resolveGameId("unknown-game"), "herding");
+
+  const tPasture = gameMod.getGameTheme("herding", "pasture");
+  const tShanshui = gameMod.getGameTheme("herding", "shanshui");
+  assert.equal(tPasture.title, "牧羊赶圈");
+  assert.equal(tShanshui.title, "水墨归栏");
+  assert.equal(gameMod.isGameSupportedForSkin("herding", "pasture"), true);
+  assert.equal(gameMod.isGameSupportedForSkin("herding", "shanshui"), true);
+  assert.equal(tShanshui.verdict({ score: 240, caught: 14 }).title, "丹青牧云宗师");
+  assert.equal(tPasture.verdict({ score: 0, caught: 0 }).title, "羊群自由放飞中…");
+
+  // Registering a future mini-game works cleanly without touching herding
+  const dummyEntry = gameMod.registerGame({
+    id: "test-dummy-future",
+    defaultTitle: "未来小游戏",
+    createSession: () => ({ isActive: () => false, isPlaying: () => false, destroy: () => {} }),
+  });
+  assert.equal(dummyEntry.id, "test-dummy-future");
+  assert.ok(gameMod.listGames().some((g) => g.id === "test-dummy-future"));
+
+  // 2. Score & combo math
+  assert.equal(gameMod.computeScoreGain("normal", 1).total, 10);
+  assert.equal(gameMod.computeScoreGain("nap", 1).total, 15);
+  assert.equal(gameMod.computeScoreGain("agile", 1).total, 25);
+  assert.equal(gameMod.computeScoreGain("normal", 2).total, 15);
+  assert.equal(gameMod.computeScoreGain("agile", 4).total, 40);
+
+  // 3. Deterministic memory storage & sound spy
+  const memMap = new Map();
+  const memStorage = {
+    getItem: (k) => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => memMap.set(k, String(v)),
+    removeItem: (k) => memMap.delete(k),
+  };
+  const soundCalls = [];
+  const soundSpy = {
+    playDogBark: (o) => { soundCalls.push({ kind: "bark", o }); return true; },
+    playSheepBaa: (o) => { soundCalls.push({ kind: "baa", o }); return true; },
+  };
+  let rngSeed = 42;
+  const detRng = () => {
+    rngSeed = (rngSeed * 16807) % 2147483647;
+    return (rngSeed - 1) / 2147483646;
+  };
+
+  let finishPayload = null;
+  const session = gameMod.createHerdingSession({
+    skinId: "shanshui",
+    storage: memStorage,
+    sound: soundSpy,
+    rng: detRng,
+    roundDuration: 60,
+    onFinish: (sum) => { finishPayload = sum; },
+  });
+
+  // 4. Dual controls: WASD movement + mouse pointer target + Space/click bark-dash with cooldown
+  const p0 = session.getState().player;
+  session.setKeyState("d", true);
+  for (let i = 0; i < 15; i++) session.step(0.02, { weather: { windKmh: 0 } });
+  const pAfterKey = session.getState().player;
+  assert.ok(pAfterKey.x > p0.x + 25, `Holding D must move player right (${p0.x} -> ${pAfterKey.x})`);
+  session.setKeyState("d", false);
+
+  session.setPointerTarget(pAfterKey.x, pAfterKey.y - 140, true);
+  for (let i = 0; i < 18; i++) session.step(0.02, { weather: { windKmh: 0 } });
+  const pAfterPtr = session.getState().player;
+  assert.ok(pAfterPtr.y < pAfterKey.y - 20, `Pointer target above must steer player upward (${pAfterKey.y} -> ${pAfterPtr.y})`);
+  session.setPointerTarget(0, 0, false);
+
+  // 5. Nap sheep stays asleep when distant, wakes on Bark/Pounce wave & gets pushed; normal/agile flee
+  const curP = session.getState().player;
+  session._debugSetSheepList([
+    {
+      id: "s-nap", kind: "nap", points: 15, characterId: null, characterName: "", sheetKey: null,
+      x: curP.x + 170, y: curP.y, vx: 0, vy: 0, dir: "SE", gaitPhase: 0, phase: 0,
+      asleep: true, awokeAt: -1, hopTimer: 0, wanderAng: 0, wanderTimer: 2, jukeSign: 1, callout: "", calloutTimer: 0, fleeing: false,
+    },
+    {
+      id: "s-norm", kind: "normal", points: 10, characterId: null, characterName: "", sheetKey: null,
+      x: curP.x + 120, y: curP.y + 10, vx: 0, vy: 0, dir: "SE", gaitPhase: 0, phase: 1,
+      asleep: false, awokeAt: -1, hopTimer: 0, wanderAng: 0, wanderTimer: 2, jukeSign: 1, callout: "", calloutTimer: 0, fleeing: false,
+    },
+  ]);
+
+  // Step without bark -> nap sheep >108px away remains asleep, normal sheep flees right
+  session.step(0.05, { weather: { windKmh: 0 } });
+  const stBeforeBark = session.getState();
+  const napBefore = stBeforeBark.sheep.find((s) => s.id === "s-nap");
+  const normBefore = stBeforeBark.sheep.find((s) => s.id === "s-norm");
+  assert.equal(napBefore.asleep, true, "distant nap sheep must stay asleep before player approaches or barks");
+  assert.ok(normBefore.vx > 5, "normal sheep within alertRadius must flee away from player");
+
+  // Trigger bark/pounce wave -> wakes nap sheep, pushes both, triggers dog bark sound, enforces cooldown
+  const actRes = session.triggerAction(curP.x + 200, curP.y);
+  assert.equal(actRes.triggered, true);
+  assert.equal(actRes.woken, 1, "bark wave must wake nearby napping sheep");
+  assert.equal(actRes.pushed, 2, "bark wave must push both sheep within radius");
+  assert.equal(session.triggerAction().triggered, false, "bark wave must respect cooldown");
+  assert.ok(soundCalls.some((c) => c.kind === "bark"), "bark action must invoke sound.playDogBark");
+  const napAfter = session.getState().sheep.find((s) => s.id === "s-nap");
+  assert.equal(napAfter.asleep, false, "nap sheep must be awakened after bark wave");
+
+  // 6. Pen capture scoring, combo streak, sheep baa sound & wave refill
+  const gz = gameMod.GOAL_ZONE;
+  session._debugSetSheepList([
+    {
+      id: "cap-1", kind: "normal", points: 10, characterId: null, characterName: "", sheetKey: null,
+      x: gz.cx - 20, y: gz.cy, vx: 40, vy: 0, dir: "SE", gaitPhase: 0, phase: 0,
+      asleep: false, awokeAt: -1, hopTimer: 0, wanderAng: 0, wanderTimer: 2, jukeSign: 1, callout: "", calloutTimer: 0, fleeing: true,
+    },
+    {
+      id: "cap-2", kind: "agile", points: 25, characterId: null, characterName: "", sheetKey: null,
+      x: gz.cx - 10, y: gz.cy + 5, vx: 40, vy: 0, dir: "SE", gaitPhase: 0, phase: 0,
+      asleep: false, awokeAt: -1, hopTimer: 0, wanderAng: 0, wanderTimer: 2, jukeSign: 1, callout: "", calloutTimer: 0, fleeing: true,
+    },
+    {
+      id: "cap-3", kind: "nap", points: 15, characterId: null, characterName: "", sheetKey: null,
+      x: gz.cx, y: gz.cy - 5, vx: 20, vy: 0, dir: "SE", gaitPhase: 0, phase: 0,
+      asleep: false, awokeAt: 1, hopTimer: 0, wanderAng: 0, wanderTimer: 2, jukeSign: 1, callout: "", calloutTimer: 0, fleeing: true,
+    },
+  ]);
+  session.step(0.02, { weather: { windKmh: 18 } });
+  const stAfterCap = session.getState();
+  assert.equal(stAfterCap.caught, 3);
+  assert.equal(stAfterCap.combo, 3);
+  assert.equal(stAfterCap.maxCombo, 3);
+  // Reverse iteration order: cap-3 (+15), cap-2 (+25+5=30), cap-1 (+10+10=20) => total 65!
+  assert.equal(stAfterCap.score, 65);
+  assert.ok(stAfterCap.wave >= 2, "capturing wave sheep must trigger next wave release");
+  assert.ok(stAfterCap.sheep.length + stAfterCap.pennedSheep.length >= 6, "next wave must preserve full flock across meadow + pen");
+  assert.ok(soundCalls.some((c) => c.kind === "baa"), "capture must invoke sound.playSheepBaa");
+
+  // 7. Round finish & high score persistence in localStorage
+  const summary = session.finishRound();
+  assert.ok(summary && finishPayload);
+  assert.equal(summary.score, 65);
+  assert.equal(summary.bestScore, 65);
+  assert.equal(summary.isNewBest, true);
+  assert.equal(summary.caughtStatLabel, "归栏羊数");
+  assert.equal(session.getPhase(), "finished");
+  assert.equal(session.isPlaying(), false);
+
+  const persisted = gameMod.getHighScoreRecord("herding", memStorage);
+  assert.equal(persisted.bestScore, 65);
+  assert.equal(persisted.bestCaught, 3);
+  assert.equal(persisted.bestCombo, 3);
+  assert.equal(persisted.bySkin.shanshui, 65);
+
+  // Lower second round preserves bestScore & sets isNewBest=false
+  const resLower = gameMod.recordHighScore("herding", { score: 20, caught: 2, maxCombo: 1 }, "pasture", memStorage);
+  assert.equal(resLower.isNewBest, false);
+  assert.equal(resLower.record.bestScore, 65);
+  assert.equal(resLower.record.bySkin.pasture, 20);
+
+  // 8. Clean destroy / exit state restoration & UI/HTML wiring checks
+  session.destroy();
+  assert.equal(session.isActive(), false);
+  assert.equal(session.getState().sheep.length, 0);
+
+  const html = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../static/index.html"), "utf8");
+  assert.ok(html.includes('id="btn-game"'), "index.html must include top toolbar #btn-game entry");
+  assert.ok(html.includes('id="game-hud"'), "index.html must include #game-hud");
+  assert.ok(html.includes('id="game-attn-badge"'), "index.html must include non-intrusive #game-attn-badge");
+  assert.ok(html.includes('id="game-result"'), "index.html must include #game-result modal");
+  assert.ok(html.includes('src="./game.js"'), "index.html must load ./game.js");
+
+  const appSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../static/app.js"), "utf8");
+  assert.ok(appSrc.includes("savedCameraBeforeGame"), "app.js must snapshot and restore camera on game enter/exit");
+  assert.ok(appSrc.includes("renderer.setGameBridge(null)"), "app.js must detach game bridge cleanly on exit");
+});
+
+test("R33: Leapfrog ('跳山羊') live overlay jump/vault/tumble mechanics + daily playtime & gentle wellness reminders", () => {
+  // 1. Registry exposes both herding (overlay) and leapfrog (overlay) with built-in skin themes
+  sprites.unregisterExternalSkins();
+  const herdingDef = gameMod.getGame("herding");
+  const leapDef = gameMod.getGame("leapfrog");
+  assert.equal(herdingDef.mode, "overlay");
+  assert.equal(herdingDef.badge, "当前草原直玩 · 60s");
+  assert.equal(leapDef.mode, "overlay");
+  assert.equal(gameMod.getGameTheme("leapfrog", "pasture").title, "跳山羊");
+  assert.equal(gameMod.getGameTheme("leapfrog", "shanshui").title, "水墨跃羊");
+
+  // 2. Pure collision evaluator: far -> none, high z -> vault, low z -> bump
+  const realSheep = { key: "topic-a", title: "核心话题", x: 960, y: 740, scale: 1.0, state: "working" };
+  assert.equal(gameMod.evaluateSheepVaultCollision({ x: 800, y: 740, z: 0 }, realSheep), "none");
+  assert.equal(gameMod.evaluateSheepVaultCollision({ x: 960, y: 740, z: 0 }, realSheep), "bump");
+  assert.equal(gameMod.evaluateSheepVaultCollision({ x: 960, y: 740, z: 20 }, realSheep), "bump");
+  assert.equal(gameMod.evaluateSheepVaultCollision({ x: 960, y: 740, z: 65 }, realSheep), "vault");
+
+  // 3. Memory storage + sound spy for leapfrog session
+  const memMap = new Map();
+  const memStorage = {
+    getItem: (k) => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => memMap.set(k, String(v)),
+    removeItem: (k) => memMap.delete(k),
+  };
+  const soundCalls = [];
+  const soundSpy = {
+    playPet: () => { soundCalls.push("pet"); return true; },
+    playSheepBaa: () => { soundCalls.push("baa"); return true; },
+    playDogBark: () => { soundCalls.push("bark"); return true; },
+  };
+
+  let fetchCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = () => { fetchCalls++; throw new Error("Leapfrog must never issue network requests"); };
+
+  try {
+  const sess = gameMod.createLeapfrogSession({
+    skinId: "shanshui",
+    storage: memStorage,
+    sound: soundSpy,
+    startX: 600,
+    startY: 740,
+  });
+
+  // Parabolic jump arc rises above vaultClearZ, prevents double-jump in mid-air, and lands cleanly at z=0
+  const jumpRes = sess.triggerAction(720, 740);
+  assert.equal(jumpRes.triggered, true);
+  assert.equal(sess.triggerAction().triggered, false, "must not allow mid-air double jump");
+  let maxZ = 0;
+  const liveSheepArr = [{ ...realSheep }];
+  const sheepBefore = JSON.stringify(liveSheepArr);
+  for (let i = 0; i < 60; i++) {
+    sess.step(0.02, { liveSheep: liveSheepArr });
+    maxZ = Math.max(maxZ, sess.getState().player.z);
+  }
+  assert.ok(maxZ > gameMod.LEAPFROG_PHYSICS.vaultClearZ * 2, `jump peak (${maxZ.toFixed(1)}) must cleanly clear vault threshold`);
+  assert.equal(sess.getState().player.z, 0, "player must land back on ground z=0");
+  assert.equal(sess.getState().player.inAir, false);
+
+  // Moving sheep verification: real topic sheep walks via getSheepOverride while source liveSheepArr is untouched!
+  const ovA = sess.getSheepOverride("topic-a");
+  assert.ok(ovA && !ovA.hidden, "leapfrog must expose temporary visual override for real topic sheep");
+  const movedDistA = Math.hypot(ovA.x - realSheep.x, ovA.y - realSheep.y);
+  assert.ok(movedDistA > 12, `real topic sheep must roam naturally during leapfrog (moved ${movedDistA.toFixed(1)}px)`);
+  assert.ok(ovA.x >= gameMod.ARENA_BOUNDS.minX && ovA.x <= gameMod.ARENA_BOUNDS.maxX);
+  assert.ok(ovA.y >= gameMod.ARENA_BOUNDS.minY && ovA.y <= gameMod.ARENA_BOUNDS.maxY);
+  assert.equal(JSON.stringify(liveSheepArr), sheepBefore, "leapfrog must NEVER mutate real topic sheep coordinates or data");
+  // Low-sheep fallback: with only 1 real sheep, 2 moving temp sheep join to reach LEAPFROG_MIN_SHEEP (3)
+  assert.equal(sess.getState().tempSheepCount, 2, "0-2 real sheep must supplement moving temporary playful sheep up to 3");
+  assert.equal(sess.getExtraSheepRenderItems().length, 2);
+
+  // Successful vault over moving real topic sheep at its LIVE dynamic position: awards score + combo + daily jump count!
+  sess._debugSetPlayer({ x: ovA.x, y: ovA.y, z: 75, vz: 50, inAir: true, tumbleTimer: 0, invulnTimer: 0 });
+  sess.step(0.02, { liveSheep: liveSheepArr });
+  const afterVault = sess.getState();
+  assert.equal(afterVault.jumps, 1);
+  assert.equal(afterVault.combo, 1);
+  assert.equal(afterVault.score, 15);
+  assert.equal(JSON.stringify(liveSheepArr), sheepBefore, "leapfrog must NEVER mutate real topic sheep coordinates or data");
+  assert.ok(soundCalls.includes("baa"), "successful vault must play sheep baa sound");
+
+  // Second consecutive vault on another moving sheep increments combo & awards bonus (+20)
+  const sheep2 = { key: "topic-b", title: "次要话题", x: 1120, y: 740, scale: 1.0, state: "idle" };
+  sess.step(0.02, { liveSheep: [realSheep, sheep2] });
+  const ovB = sess.getSheepOverride("topic-b");
+  assert.ok(ovB, "second real topic sheep must receive moving override");
+  sess._debugSetPlayer({ x: ovB.x, y: ovB.y, z: 70, vz: 0, inAir: true, tumbleTimer: 0, invulnTimer: 0 });
+  sess.step(0.02, { liveSheep: [realSheep, sheep2] });
+  assert.equal(sess.getState().combo, 2);
+  assert.equal(sess.getState().score, 35);
+  assert.equal(gameMod.loadDailyStats(memStorage).totalJumps, 2);
+  assert.equal(gameMod.getHighScoreRecord("leapfrog", memStorage).bestScore, 35);
+
+  // Failed bump (z=0 colliding with a third moving sheep at its dynamic position) triggers cute tumble animation & resets combo!
+  const sheep3 = { key: "topic-c", title: "绊脚小羊", x: 1280, y: 740, scale: 1.0, state: "attention" };
+  sess.step(0.02, { liveSheep: [realSheep, sheep2, sheep3] });
+  assert.equal(sess.getState().tempSheepCount, 0, "once >= 3 real topic sheep exist, temporary playful sheep are removed");
+  const ovC = sess.getSheepOverride("topic-c");
+  sess._debugSetPlayer({ x: ovC.x, y: ovC.y, z: 0, vz: 0, inAir: false, tumbleTimer: 0, invulnTimer: 0 });
+  sess.step(0.02, { liveSheep: [realSheep, sheep2, sheep3] });
+  const afterBump = sess.getState();
+  assert.equal(afterBump.tumbles, 1);
+  assert.equal(afterBump.combo, 0, "tumbling must reset active combo to 0");
+  assert.ok(afterBump.player.tumbleTimer > 0.8, "tumbling must activate dizzy recovery timer");
+  assert.equal(sess.triggerAction().triggered, false, "player cannot jump while tumbling/dizzy");
+  assert.ok(soundCalls.includes("bark"), "tumble must play stumble bark sound");
+
+  // Extended roaming stays strictly inside safe arena bounds with natural rebounds
+  for (let i = 0; i < 150; i++) sess.step(0.05, { liveSheep: [realSheep, sheep2, sheep3] });
+  assert.equal(sess.getState().player.tumbleTimer, 0, "player must recover upright after tumbleDurationSec");
+  assert.equal(sess.triggerAction().triggered, true, "player can jump again after standing up");
+  for (const s of sess.getState().sheep) {
+    assert.ok(s.x >= gameMod.ARENA_BOUNDS.minX && s.x <= gameMod.ARENA_BOUNDS.maxX, `roaming sheep x=${s.x} must stay within arena bounds`);
+    assert.ok(s.y >= gameMod.ARENA_BOUNDS.minY && s.y <= gameMod.ARENA_BOUNDS.maxY, `roaming sheep y=${s.y} must stay within arena bounds`);
+  }
+
+  // Instant restoration on exit (destroy): getSheepOverride returns null, temp sheep cleared, zero write requests!
+  sess.destroy();
+  assert.equal(sess.getSheepOverride("topic-a"), null);
+  assert.equal(sess.getSheepOverride("topic-b"), null);
+  assert.equal(sess.getSheepOverride("topic-c"), null);
+  assert.equal(sess.getState().sheep.length, 0);
+  assert.equal(JSON.stringify(liveSheepArr), sheepBefore);
+  assert.equal(fetchCalls, 0, "leapfrog must never issue backend write requests");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 4. Daily playtime tracking across both games, YYYY-MM-DD local day rollover & gentle wellness reminders
+  const day1 = new Date(2026, 11, 19, 11, 30, 0); // 2026-12-19 local
+  const day2 = new Date(2026, 11, 20, 9, 0, 0);   // 2026-12-20 local
+  assert.equal(gameMod.formatLocalDateKey(day1), "2026-12-19");
+  assert.equal(gameMod.formatDurationMMSS(0), "00:00");
+  assert.equal(gameMod.formatDurationMMSS(125), "02:05");
+  assert.equal(gameMod.formatDurationMMSS(905), "15:05");
+
+  const ptStorageMap = new Map();
+  const ptStorage = {
+    getItem: (k) => (ptStorageMap.has(k) ? ptStorageMap.get(k) : null),
+    setItem: (k, v) => ptStorageMap.set(k, String(v)),
+  };
+  let curDate = day1;
+  const reminders = [];
+  const tracker = gameMod.createPlaytimeTracker({
+    storage: ptStorage,
+    now: () => curDate,
+    flushIntervalSec: 1,
+    onReminder: (r) => reminders.push(r),
+  });
+
+  // Play herding 6m (360s) + leapfrog 4m (240s) => 10m continuous triggers session10 reminder (with pending attention note!)
+  tracker.startSession("herding");
+  for (let i = 0; i < 360; i++) tracker.tick(1.0, 2);
+  tracker.startSession("leapfrog");
+  for (let i = 0; i < 240; i++) tracker.tick(1.0, 2);
+  const snap10m = tracker.getSnapshot();
+  assert.equal(snap10m.formattedTotal, "10:00");
+  assert.equal(snap10m.byGame.herding, 360);
+  assert.equal(snap10m.byGame.leapfrog, 240);
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].kind, "session10");
+  assert.ok(reminders[0].message.includes("2 项待拍板"), "wellness reminder should gently mention pending attention topics when present");
+
+  // Play another 5m (300s) => hits 15:00 daily threshold -> triggers daily15 once (and never repeats!)
+  for (let i = 0; i < 305; i++) tracker.tick(1.0, 0);
+  assert.ok(reminders.some((r) => r.kind === "daily15"), "15 min cumulative playtime must trigger daily15 gentle reminder");
+  const daily15Count = reminders.filter((r) => r.kind === "daily15").length;
+  assert.equal(daily15Count, 1, "daily15 reminder must not spam on subsequent ticks");
+
+  // Play another 15m (900s) => hits 30:00 daily threshold -> triggers daily30
+  for (let i = 0; i < 905; i++) tracker.tick(1.0, 1);
+  assert.ok(reminders.some((r) => r.kind === "daily30"), "30 min cumulative playtime must trigger daily30 gentle reminder");
+  tracker.endSession();
+
+  // Next local calendar day rolls over daily playtime cleanly to 00:00
+  curDate = day2;
+  const nextDaySnap = tracker.getSnapshot();
+  assert.equal(nextDaySnap.date, "2026-12-20");
+  assert.equal(nextDaySnap.totalSeconds, 0);
+  assert.equal(nextDaySnap.formattedTotal, "00:00");
+
+  // 5. HTML includes game launcher menu, daily playtime HUD & gentle wellness banner
+  const html = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../static/index.html"), "utf8");
+  assert.ok(html.includes('id="game-popover"'), "index.html must include #game-popover launcher menu");
+  assert.ok(html.includes('id="gp-today-pill"'), "index.html must show daily playtime in game menu");
+  assert.ok(html.includes('id="game-today-time"'), "index.html must show daily playtime in top Game HUD");
+  assert.ok(html.includes('id="game-jumps-pill"'), "index.html must include leapfrog jumps stat pill");
+  assert.ok(html.includes('id="game-wellness"'), "index.html must include non-blocking #game-wellness reminder banner");
+});
+
+test("R34: External DIY skin pack protocol, unadapted skin game degradation, mid-game safe exit & multi-character cast parity", async () => {
+  const vm = await import("node:vm");
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  const staticDir = path.resolve(baseDir, "../static");
+
+  try {
+    // 1. Minimal DIY skin pack without `games` field -> normal pasture works, games cleanly marked unsupported
+    const minimalDiy = {
+      id: "diy-minimal",
+      name: "极简星空营地",
+      shortName: "星空",
+      icon: "✦",
+      author: "tester",
+      version: "1.0.0",
+      description: "未适配游戏的极简第三方皮肤",
+      source: "external",
+      swatch: ["#2b4570", "#f6bd60"],
+      backdrops: {
+        day: "./skins/diy-minimal/bg.png",
+        night: "./skins/diy-minimal/bg.png",
+        fgMaskDay: null,
+        fgMaskNight: null,
+      },
+      sprites: {},
+      sheep: { sheetLayout: "single", baseHeight: 110, sprite: "./skins/diy-minimal/sheep.png" },
+      scene: { foliageStyle: "none", labels: { barn: "星营大门" } },
+      games: {},
+    };
+    // Partial DIY skin supporting only herding (not leapfrog)
+    const partialDiy = {
+      id: "diy-herding-only",
+      name: "仅支持赶羊皮肤",
+      shortName: "单游",
+      source: "external",
+      backdrops: { day: "./skins/diy-herding-only/bg.png" },
+      games: {
+        herding: {
+          supported: true,
+          title: "单游赶羊",
+          caughtStatLabel: "单游入圈",
+          waveBannerTemplate: "第 {wave} 轮出动！",
+          verdicts: [{ minScore: 50, title: "达标！", subtitle: "不错" }, { minScore: 0, title: "继续加油", subtitle: "" }],
+        },
+      },
+    };
+
+    const reg = sprites.registerExternalSkins([minimalDiy, partialDiy]);
+    assert.equal(reg.length, 2);
+    assert.equal(sprites.resolveSkinId("diy-minimal"), "diy-minimal");
+    assert.equal(sprites.resolveSkinId("diy-herding-only"), "diy-herding-only");
+    assert.deepEqual(sprites.SKIN_ORDER, ["pasture", "shanshui", "diy-minimal", "diy-herding-only"]);
+
+    // Minimal DIY skin: both games unsupported, zero errors, safe asset fallbacks
+    assert.equal(gameMod.isGameSupportedForSkin("herding", "diy-minimal"), false);
+    assert.equal(gameMod.isGameSupportedForSkin("leapfrog", "diy-minimal"), false);
+    assert.equal(gameMod.hasAnySupportedGame("diy-minimal"), false);
+    assert.deepEqual(gameMod.getSupportedGamesForSkin("diy-minimal"), []);
+    assert.equal(gameMod.getGameTheme("herding", "diy-minimal").supported, false);
+
+    const bank = sprites.createAssetBank(null, "diy-minimal");
+    assert.equal(bank.resolvePath("backdrop-day"), "./skins/diy-minimal/bg.png");
+    assert.equal(bank.resolvePath("backdrop-night"), "./skins/diy-minimal/bg.png");
+    assert.equal(bank.resolvePath("backdrop-fg-mask-day"), null, "omitted fgMaskDay must stay null (no 404)");
+    assert.equal(bank.resolvePath("sheep-single"), "./skins/diy-minimal/sheep.png");
+    assert.equal(bank.resolvePath("windmill-blades"), "./assets/sprites/windmill-blades.webp", "omitted core sprites must fall back to pasture");
+    assert.equal(bank.getSkinConfig().scene.labels.barn, "星营大门");
+    assert.equal(bank.getSkinConfig().scene.labels.siloCard, "粮仓", "omitted labels must inherit pasture defaults");
+
+    // Partial DIY skin: herding supported with custom theme/verdict, leapfrog unsupported
+    assert.equal(gameMod.isGameSupportedForSkin("herding", "diy-herding-only"), true);
+    assert.equal(gameMod.isGameSupportedForSkin("leapfrog", "diy-herding-only"), false);
+    assert.equal(gameMod.hasAnySupportedGame("diy-herding-only"), true);
+    const partialTheme = gameMod.getGameTheme("herding", "diy-herding-only");
+    assert.equal(partialTheme.title, "单游赶羊");
+    assert.equal(partialTheme.waveBanner(3), "第 3 轮出动！");
+    assert.equal(partialTheme.verdict({ score: 80 }).title, "达标！");
+
+    // 2. Dynamic CSS variables & skin list reconciliation in appearance.js
+    const appearanceSrc = fs.readFileSync(path.join(staticDir, "appearance.js"), "utf-8");
+    const storageMap = new Map();
+    const attrs = new Map();
+    const cssProps = new Map();
+    const docEl = {
+      style: {
+        setProperty: (k, v) => cssProps.set(k, String(v)),
+        removeProperty: (k) => cssProps.delete(k),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+    };
+    const sandbox = {
+      URLSearchParams,
+      location: { pathname: "/", search: "" },
+      localStorage: {
+        getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+        setItem: (k, v) => storageMap.set(k, String(v)),
+        removeItem: (k) => storageMap.delete(k),
+      },
+      document: { documentElement: docEl, hidden: false, querySelector: () => null, addEventListener: () => {} },
+      CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      addEventListener: () => {},
+      dispatchEvent: () => {},
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.top = sandbox;
+    vm.runInNewContext(appearanceSrc, sandbox);
+    const appApi = sandbox.ColliePastureAppearance;
+
+    appApi.setAvailableSkins(
+      ["pasture", "shanshui", "diy-minimal"],
+      { "diy-minimal": { light: { "--bg": "#112233", "--accent": "url(evil)" }, dark: { "--bg": "#050a14" } } },
+      { "diy-minimal": "attn" }
+    );
+    appApi.setSkin("diy-minimal");
+    assert.equal(appApi.getSkin(), "diy-minimal");
+    assert.equal(cssProps.get("--bg"), "#112233");
+    assert.equal(cssProps.has("--accent"), false, "unsafe CSS url() value must be rejected");
+    assert.equal(attrs.get("data-game-badge-accent"), "attn");
+
+    // Removing external skin cleanly reconciles back to pasture & clears dynamic CSS properties
+    appApi.setAvailableSkins(["pasture", "shanshui"], {}, {});
+    assert.equal(appApi.getSkin(), "pasture");
+    assert.equal(cssProps.has("--bg"), false, "dynamic CSS vars must be cleared when switching back to built-in skin");
+    assert.equal(attrs.has("data-game-badge-accent"), false);
+
+    // 3. Verify synthetic multi-character bipedal DIY external pack loads cleanly across all games
+    const fullDiyPack = {
+      schema_version: 1,
+      id: "forest-folk",
+      name: "森林童话",
+      shortName: "森林",
+      icon: "✿",
+      author: "community",
+      version: "1.0.0",
+      source: "external",
+      backdrops: {
+        day: "./skins/forest-folk/day.webp",
+        night: "./skins/forest-folk/night.webp",
+        fgMaskDay: "./skins/forest-folk/fg-day.webp",
+        fgMaskNight: "./skins/forest-folk/fg-night.webp",
+      },
+      sprites: {
+        "collie-sheet": "./skins/forest-folk/sprites/pet.webp",
+        "sheep-sprout": "./skins/forest-folk/sprites/sprout.webp",
+        "sheep-acorn": "./skins/forest-folk/sprites/acorn.webp",
+        "sheep-clover": "./skins/forest-folk/sprites/clover.webp",
+        "sheep-moss": "./skins/forest-folk/sprites/moss.webp",
+      },
+      sheep: {
+        sheetLayout: "bipedal-2x4",
+        characters: [
+          { id: "sprout", name: "小芽", sheetKey: "sheep-sprout", role: "agile" },
+          { id: "acorn", name: "橡果", sheetKey: "sheep-acorn", role: "nap" },
+          { id: "clover", name: "四叶", sheetKey: "sheep-clover", role: "normal" },
+          { id: "moss", name: "青苔", sheetKey: "sheep-moss", role: "normal" },
+        ],
+      },
+      games: {
+        herding: {
+          supported: true,
+          title: "森林赶羊",
+          shortTitle: "森林赶羊",
+          caughtStatLabel: "护送小羊",
+          showCharacterTags: true,
+          prefixCharacterName: true,
+          catchCallouts: ["安全进门！"],
+          verdicts: [
+            { minScore: 200, minCaught: 10, title: "森林牧羊大丰收！", subtitle: "全部小羊平安归家！" },
+            { minScore: 0, title: "再接再厉！", subtitle: "继续加油！" },
+          ],
+        },
+        leapfrog: {
+          supported: true,
+          title: "林间跳羊",
+          playerBaseHeight: 144,
+          playerHeadTopRatio: 0.92,
+        },
+      },
+    };
+    sprites.registerExternalSkins([fullDiyPack, minimalDiy]);
+    assert.equal(sprites.resolveSkinId("forest-folk"), "forest-folk");
+    const folkCfg = sprites.getSkinConfig("forest-folk");
+    assert.equal(folkCfg.sheep.sheetLayout, "bipedal-2x4");
+    assert.equal(folkCfg.sheep.characters.length, 4);
+
+    const seen = new Set();
+    for (let i = 0; i < 64; i++) {
+      seen.add(sprites.resolveSkinSheepCharacter("forest-folk", `topic-sample-${i}`).id);
+    }
+    assert.equal(seen.size, 4);
+
+    assert.equal(gameMod.isGameSupportedForSkin("herding", "forest-folk"), true);
+    assert.equal(gameMod.isGameSupportedForSkin("leapfrog", "forest-folk"), true);
+    const herdTheme = gameMod.getGameTheme("herding", "forest-folk");
+    const leapTheme = gameMod.getGameTheme("leapfrog", "forest-folk");
+    assert.equal(herdTheme.title, "森林赶羊");
+    assert.equal(herdTheme.caughtStatLabel, "护送小羊");
+    assert.equal(herdTheme.verdict({ score: 240, caught: 14 }).title, "森林牧羊大丰收！");
+    assert.equal(herdTheme.verdict({ score: 0, caught: 0 }).title, "再接再厉！");
+    assert.equal(leapTheme.title, "林间跳羊");
+    assert.equal(leapTheme.playerBaseHeight, 144);
+    assert.equal(leapTheme.playerHeadTopRatio, 0.92);
+
+    const hSess = gameMod.createHerdingSession({ skinId: "pasture", roundDuration: 60 });
+    hSess.setSkin("forest-folk");
+    const hSheep = hSess.getState().sheep;
+    assert.equal(hSheep.length, 6);
+    assert.ok(hSheep.every((s) => Boolean(s.characterName) && Boolean(s.sheetKey)), "external multi-character herding sheep must carry cast character names & sheetKeys");
+    hSess.destroy();
+
+    const lSess = gameMod.createLeapfrogSession({ skinId: "pasture" });
+    assert.equal(lSess.setSkin("forest-folk"), "forest-folk");
+    assert.equal(lSess.getHudSnapshot().title, "林间跳羊");
+    lSess.destroy();
+
+    // 4. app.js unadapted-skin game fallback & mid-game safe exit checks
+    const appSrc = fs.readFileSync(path.join(staticDir, "app.js"), "utf-8");
+    assert.ok(appSrc.includes("当前皮肤暂不支持游戏"), "app.js must show friendly unsupported game notice");
+    assert.ok(appSrc.includes("暂不支持"), "app.js must mark unsupported game cards");
+    assert.ok(appSrc.includes("exitedUnsupportedGame = exitGameMode()"), "app.js must safely exit active game when switching to an unadapted skin");
+    assert.ok(appSrc.includes('fetch("./api/skins"'), "app.js must hot-discover external skins via ./api/skins");
+  } finally {
+    sprites.unregisterExternalSkins();
+  }
+});
+
+test("R35: In-place herding on live pasture — real topic sheep, topic-name popups, pen wave/cooldown respawn, low-sheep fallback & instant zero-intrusion exit", () => {
+  sprites.unregisterExternalSkins();
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  const staticDir = path.resolve(baseDir, "../static");
+
+  // 1. Herding game is registered as live in-place overlay with updated badge (no standalone sandbox!)
+  const herdDef = gameMod.getGame("herding");
+  assert.equal(herdDef.mode, "overlay");
+  assert.equal(herdDef.badge, "当前草原直玩 · 60s");
+  assert.ok(!herdDef.badge.includes("独立沙盒"), "herding badge must not mention 独立沙盒");
+
+  // 2. Real topic sheep (>= 4): 0 temporary sheep spawned, zero mutation of source array, temporary visual override tracks herding
+  const liveSheep = [
+    { key: "t-core", title: "核心发布任务", x: 960, y: 650, dir: "SE", state: "working", phase: 0.2 },
+    { key: "t-alert", title: "审批拍板", x: 1080, y: 740, dir: "SW", state: "attention", phase: 0.8 },
+    { key: "t-cron", title: "定时巡检", x: 880, y: 810, dir: "SE", state: "scheduled", phase: 1.4 },
+    { key: "t-idle", title: "日常杂项", x: 1180, y: 690, dir: "SW", state: "idle", phase: 2.1 },
+  ];
+  const liveSnapshotBefore = JSON.stringify(liveSheep);
+
+  const memMap = new Map();
+  const memStorage = {
+    getItem: (k) => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => memMap.set(k, String(v)),
+    removeItem: (k) => memMap.delete(k),
+  };
+
+  let fetchCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = () => { fetchCalls++; throw new Error("Game mode must never issue network requests"); };
+
+  try {
+    const sess = gameMod.createHerdingSession({
+      skinId: "pasture",
+      storage: memStorage,
+      initialLiveSheep: liveSheep,
+      startX: 840,
+      startY: 650,
+      roundDuration: 60,
+    });
+    assert.equal(sess.mode, "overlay");
+    assert.equal(sess.getState().realSheepCount, 4);
+    assert.equal(sess.getState().tempSheepCount, 0, "no temporary sheep needed when >= 4 real topic sheep exist");
+    assert.equal(sess.getExtraSheepRenderItems().length, 0);
+
+    // Scheduled topic sheep starts asleep (nap), working/attention start agile
+    const ovCron0 = sess.getSheepOverride("t-cron");
+    const ovCore0 = sess.getSheepOverride("t-core");
+    assert.equal(ovCron0.asleep, true);
+    assert.equal(ovCron0.kind, "nap");
+    assert.equal(ovCore0.kind, "agile");
+
+    // Step herding: player at (840, 650) drives t-core at (960, 650) rightward via temporary override, source untouched!
+    for (let i = 0; i < 12; i++) sess.step(0.03, { liveSheep, weather: { windKmh: 0 } });
+    const ovCoreAfter = sess.getSheepOverride("t-core");
+    assert.ok(ovCoreAfter.x > 960 + 5, `real sheep override must flee rightward (${ovCoreAfter.x})`);
+    assert.equal(JSON.stringify(liveSheep), liveSnapshotBefore, "liveSheep source coordinates must NEVER be mutated");
+
+    // Drive t-core into GOAL_ZONE -> scores with real topic name in floating popup & temporarily hides inside pen
+    const gz = gameMod.GOAL_ZONE;
+    const coreObj = sess.getState().sheep.find((s) => s.topicKey === "t-core");
+    assert.ok(coreObj);
+    // Position player right behind t-core at goal entrance via debug helper preserving realSheepMap
+    sess._debugSetSheepList([
+      { ...coreObj, x: gz.cx - 8, y: gz.cy, vx: 60, vy: 0, fleeing: true },
+      ...sess.getState().sheep.filter((s) => s.topicKey !== "t-core"),
+    ]);
+    sess.step(0.02, { liveSheep, weather: { windKmh: 0 } });
+
+    const stPenned = sess.getState();
+    assert.equal(stPenned.caught, 1);
+    assert.equal(stPenned.pennedSheep.length, 1);
+    assert.equal(stPenned.pennedSheep[0].topicKey, "t-core");
+    assert.equal(sess.getSheepOverride("t-core").hidden, true, "penned real topic sheep must temporarily hide inside pen");
+    assert.ok(
+      stPenned.floatingTexts.some((f) => f.text.includes("赶进羊圈") && f.text.includes("核心发布任务")),
+      `floating score popup must include real topic name, got: ${JSON.stringify(stPenned.floatingTexts)}`
+    );
+
+    // Advance past short pen cooldown (PEN_RESPAWN_COOLDOWN_SEC) -> t-core joyfully runs back onto the meadow!
+    const stepsForRespawn = Math.ceil((gameMod.PEN_RESPAWN_COOLDOWN_SEC + 0.5) / 0.05);
+    for (let i = 0; i < stepsForRespawn; i++) {
+      sess.step(0.05, { liveSheep, weather: { windKmh: 0 } });
+    }
+    const stRespawned = sess.getState();
+    assert.equal(stRespawned.pennedSheep.length, 0, "penned real topic sheep must run back out after short cooldown");
+    const ovCoreBack = sess.getSheepOverride("t-core");
+    assert.equal(ovCoreBack.hidden, false, "respawned real topic sheep must be visible again on meadow");
+    assert.ok(ovCoreBack.x < gz.cx, "respawned sheep must emerge outside pen gate");
+
+    // Instant restoration on exit (destroy): getSheepOverride returns null -> renderer immediately restores original positions!
+    sess.destroy();
+    assert.equal(sess.getSheepOverride("t-core"), null);
+    assert.equal(sess.getSheepOverride("t-alert"), null);
+    assert.equal(sess.getState().sheep.length, 0);
+    assert.equal(sess.getState().pennedSheep.length, 0);
+    assert.equal(JSON.stringify(liveSheep), liveSnapshotBefore, "source topic sheep data must remain 100% untouched on exit");
+
+    // 3. Low-sheep fallback (< 4 real sheep): auto-spawns temporary '贪玩小羊' to fill up to 4, removed cleanly on exit
+    const fewLiveSheep = [
+      { key: "t-only-1", title: "唯一任务", x: 920, y: 720, dir: "SE", state: "working", phase: 0.1 },
+      { key: "t-only-2", title: "第二个任务", x: 1080, y: 760, dir: "SW", state: "idle", phase: 0.4 },
+    ];
+    const fewSess = gameMod.createHerdingSession({
+      skinId: "pasture",
+      storage: memStorage,
+      initialLiveSheep: fewLiveSheep,
+      roundDuration: 60,
+    });
+    const fewState = fewSess.getState();
+    assert.equal(fewState.realSheepCount, 2);
+    assert.equal(fewState.tempSheepCount, 2, "must spawn 2 temporary playful sheep when only 2 real sheep exist");
+    assert.equal(fewState.sheep.length, gameMod.HERDING_MIN_SHEEP);
+    assert.equal(fewSess.getExtraSheepRenderItems().length, 2);
+    assert.ok(fewSess.getExtraSheepRenderItems().every((s) => s.topicTitle === "贪玩小羊" && s.isTemp));
+    fewSess.destroy();
+    assert.equal(fewSess.getExtraSheepRenderItems().length, 0, "temporary playful sheep must be cleared on exit");
+
+    // 4. External multi-character DIY skin incorporates real topic name & character catch callout
+    const diyCastPack = {
+      id: "forest-folk",
+      name: "森林童话",
+      source: "external",
+      sprites: { "sheep-sprout": "./skins/forest-folk/sprout.webp" },
+      sheep: {
+        sheetLayout: "bipedal-2x4",
+        characters: [{ id: "sprout", name: "小芽", sheetKey: "sheep-sprout", role: "normal" }],
+      },
+      games: {
+        herding: {
+          supported: true,
+          title: "森林赶羊",
+          showCharacterTags: true,
+          prefixCharacterName: true,
+          catchCallouts: ["平安入圈！"],
+        },
+      },
+    };
+    sprites.registerExternalSkins([diyCastPack]);
+    const folkSess = gameMod.createHerdingSession({
+      skinId: "forest-folk",
+      storage: memStorage,
+      initialLiveSheep: liveSheep,
+      roundDuration: 60,
+    });
+    const fCore = folkSess.getState().sheep.find((s) => s.topicKey === "t-core");
+    folkSess._debugSetSheepList([
+      { ...fCore, x: gz.cx - 6, y: gz.cy, vx: 50, vy: 0, fleeing: true },
+      ...folkSess.getState().sheep.filter((s) => s.topicKey !== "t-core"),
+    ]);
+    folkSess.step(0.02, { liveSheep, weather: { windKmh: 0 } });
+    const fFloats = folkSess.getState().floatingTexts;
+    assert.ok(
+      fFloats.some((f) => f.text.includes("核心发布任务") && f.subtext.includes("：")),
+      `external skin floating popup must combine topic name & character catch flavor, got: ${JSON.stringify(fFloats)}`
+    );
+    folkSess.destroy();
+    sprites.unregisterExternalSkins();
+
+    assert.equal(fetchCalls, 0, "herding game must never issue any backend/network write requests");
+
+    // 5. Renderer & app wiring assertions for in-place herding
+    const rendererSrc = fs.readFileSync(path.join(staticDir, "renderer.js"), "utf-8");
+    assert.ok(rendererSrc.includes("getSheepOverride"), "renderer.js must apply non-mutating getSheepOverride in overlay mode");
+    assert.ok(rendererSrc.includes("renderBackground"), "renderer.js must draw herding goal zone & waves via renderBackground");
+    assert.ok(rendererSrc.includes("getLiveSheepSnapshot"), "renderer.js must expose getLiveSheepSnapshot");
+  } finally {
+    globalThis.fetch = origFetch;
+    sprites.unregisterExternalSkins();
+  }
+});
+
+test("R36: Counting ('草原数羊眼力王') 5-round wave counts, scoring/combo, high-score persistence, skin degradation & zero-intrusion exit", () => {
+  sprites.unregisterExternalSkins();
+
+  const memMap = new Map();
+  const memStorage = {
+    getItem: (k) => (memMap.has(k) ? memMap.get(k) : null),
+    setItem: (k, v) => memMap.set(k, String(v)),
+    removeItem: (k) => memMap.delete(k),
+  };
+
+  let fetchCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = () => {
+    fetchCalls += 1;
+    throw new Error("counting game must never issue network requests");
+  };
+
+  try {
+    // 1. Registered as 3rd built-in live overlay game
+    const games = gameMod.listGames();
+    const countingDef = games.find((g) => g.id === gameMod.COUNTING_GAME_ID);
+    assert.ok(countingDef, "counting game must be registered in listGames()");
+    assert.equal(countingDef.mode, "overlay");
+    assert.equal(gameMod.isGameSupportedForSkin("counting", "pasture"), true);
+    assert.equal(gameMod.isGameSupportedForSkin("counting", "shanshui"), true);
+
+    // 2. Deterministic wave generation across all 5 rounds: exact true sheep & decoy counts + escalating difficulty
+    let seed = 42;
+    const seededRng = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    const waves = [1, 2, 3, 4, 5].map((r) => gameMod.generateCountingWave(r, { rng: seededRng }));
+    for (let idx = 0; idx < waves.length; idx++) {
+      const w = waves[idx];
+      assert.equal(w.round, idx + 1);
+      const actualTrue = w.runners.filter((rn) => !rn.isDecoy).length;
+      const actualDecoy = w.runners.filter((rn) => rn.isDecoy).length;
+      assert.equal(w.trueCount, actualTrue, `round ${w.round} trueCount must match non-decoy runners`);
+      assert.equal(w.decoyCount, actualDecoy, `round ${w.round} decoyCount must match decoy runners`);
+      assert.ok(w.decoyCount >= 1 && w.decoyCount <= 3, `round ${w.round} decoyCount must be 1..3`);
+      assert.equal(w.totalCount, actualTrue + actualDecoy);
+    }
+    assert.equal(waves[0].twoWay, false, "round 1 should be single-direction warm-up");
+    assert.equal(waves[4].twoWay, true, "round 5 should be two-way crisscrossing");
+    assert.ok(waves[4].trueCount > waves[0].trueCount, "round 5 should have more true sheep than round 1");
+
+    // 3. Scoring & combo multiplier rules (PERFECT +100 with combo, ±1 -> +40, diff>=2 -> 0)
+    const p1 = gameMod.evaluateCountingGuess(10, 10, 0);
+    assert.equal(p1.grade, "perfect");
+    assert.equal(p1.points, 100);
+    assert.equal(p1.nextCombo, 1);
+
+    const p2 = gameMod.evaluateCountingGuess(12, 12, p1.nextCombo);
+    assert.equal(p2.grade, "perfect");
+    assert.equal(p2.points, 125);
+    assert.equal(p2.nextCombo, 2);
+
+    const p3 = gameMod.evaluateCountingGuess(14, 14, p2.nextCombo);
+    assert.equal(p3.grade, "perfect");
+    assert.equal(p3.points, 150);
+    assert.equal(p3.nextCombo, 3);
+
+    const c1 = gameMod.evaluateCountingGuess(10, 11, p3.nextCombo);
+    assert.equal(c1.grade, "close");
+    assert.equal(c1.points, 40);
+    assert.equal(c1.nextCombo, 0, "close hit resets perfect streak");
+
+    const m1 = gameMod.evaluateCountingGuess(7, 11, 2);
+    assert.equal(m1.grade, "miss");
+    assert.equal(m1.points, 0);
+    assert.equal(m1.nextCombo, 0);
+
+    // 4. Full 5-round session lifecycle, keyboard controls, reveal copy, summary & localStorage persistence
+    let finishedSummary = null;
+    const sess = gameMod.createCountingSession({
+      skinId: "pasture",
+      storage: memStorage,
+      rng: seededRng,
+      countdownSec: 0.3,
+      answerTimeoutSec: 10,
+      revealDurationSec: 1.0,
+      onFinish: (sum) => { finishedSummary = sum; },
+    });
+
+    // Zero-intrusion invariants: never overrides real sheep or replaces Collie
+    assert.equal(sess.getSheepOverride("t-real-1"), null);
+    assert.equal(sess.getPlayerRenderY(), null);
+    assert.equal(sess.getPhase(), "countdown");
+
+    // Play through all 5 rounds (R1-R3 perfect, R4 off-by-1, R5 perfect)
+    for (let r = 1; r <= 5; r++) {
+      assert.equal(sess.getState().round, r);
+      // Advance past countdown into running
+      for (let i = 0; i < 10 && sess.getPhase() === "countdown"; i++) sess.step(0.05);
+      assert.equal(sess.getPhase(), "running");
+
+      // Advance until all runners cross & exit -> answering phase
+      let guard = 0;
+      while (sess.getPhase() === "running" && guard < 600) {
+        sess.step(0.05);
+        guard++;
+      }
+      assert.equal(sess.getPhase(), "answering", `round ${r} must transition to answering after all runners exit`);
+
+      const waveInfo = sess.getState().currentWave;
+      const targetGuess = r === 4 ? waveInfo.trueCount - 1 : waveInfo.trueCount;
+
+      if (r === 1) {
+        // Test digit input + Backspace + ArrowUp/ArrowDown + Enter
+        sess.setKeyState("9", true);
+        assert.equal(sess.getState().guessValue, 9);
+        sess.setKeyState("Backspace", true);
+        assert.equal(sess.getState().guessValue, 0);
+        for (const ch of String(targetGuess)) sess.setKeyState(ch, true);
+        sess.setKeyState("ArrowUp", true);
+        sess.setKeyState("ArrowDown", true);
+        assert.equal(sess.getState().guessValue, targetGuess);
+        sess.setKeyState("Enter", true);
+      } else {
+        sess.setGuess(targetGuess);
+        sess.submitAnswer();
+      }
+
+      assert.equal(sess.getPhase(), "reveal");
+      const rev = sess.getState().lastReveal;
+      assert.ok(rev);
+      assert.equal(rev.revealLine, `真羊 ${waveInfo.trueCount} 只，另混入 ${waveInfo.decoyCount} 只淘气牧犬！`);
+      if (r === 4) {
+        assert.equal(rev.grade, "close");
+        assert.equal(rev.points, 40);
+      } else {
+        assert.equal(rev.grade, "perfect");
+      }
+
+      // Advance to next round (or finish on round 5)
+      sess.advanceFromReveal();
+    }
+
+    assert.equal(sess.getPhase(), "finished");
+    assert.ok(finishedSummary, "onFinish must fire after round 5");
+    // Expected score: R1(100) + R2(125) + R3(150) + R4(40) + R5(100) = 515
+    assert.equal(finishedSummary.score, 515);
+    assert.equal(finishedSummary.perfectCount, 4);
+    assert.equal(finishedSummary.maxCombo, 3);
+    assert.equal(finishedSummary.isNewBest, true);
+    assert.ok(finishedSummary.verdictTitle.length > 0);
+    assert.ok(finishedSummary.breakdownText.includes("R1 ✓(") && finishedSummary.breakdownText.includes("R4 ±1("));
+
+    // Verify high score persisted in localStorage
+    const savedRec = gameMod.getHighScoreRecord("counting", memStorage);
+    assert.equal(savedRec.bestScore, 515);
+    assert.equal(savedRec.bestCaught, 4);
+    assert.equal(savedRec.bestCombo, 3);
+    assert.equal(savedRec.plays, 1);
+
+    // Verify daily playtime tracker records counting playtime cleanly
+    const tracker = gameMod.createPlaytimeTracker({ storage: memStorage, flushIntervalSec: 1 });
+    tracker.startSession("counting");
+    tracker.tick(1.0, 0);
+    tracker.tick(1.0, 0);
+    const snapTime = tracker.endSession();
+    assert.ok(snapTime.byGame.counting >= 2, "daily playtime must accumulate under byGame.counting");
+
+    // 5. Unadapted third-party skin degrades cleanly to unsupported
+    const unadaptedSkin = { id: "plain-diy", name: "极简皮肤", source: "external", games: {} };
+    sprites.registerExternalSkins([unadaptedSkin]);
+    assert.equal(gameMod.isGameSupportedForSkin("counting", "plain-diy", unadaptedSkin), false);
+    sprites.unregisterExternalSkins();
+
+    // 6. External DIY skin pack supports counting with custom decoy accessory & reveal template
+    const diyCountSkin = {
+      id: "forest-folk",
+      name: "森林童话",
+      source: "external",
+      games: {
+        counting: {
+          supported: true,
+          title: "林间数羊眼力王",
+          decoyLabel: "伪装小狐狸",
+          decoySprite: "pet",
+          decoyAccessory: "disguise",
+          revealTemplate: "真羊 {trueCount} 只，另混入 {decoyCount} 只{decoyLabel}！",
+        },
+      },
+    };
+    sprites.registerExternalSkins([diyCountSkin]);
+    assert.equal(gameMod.isGameSupportedForSkin("counting", "forest-folk", diyCountSkin), true);
+    const cTheme = gameMod.getGameTheme("counting", "forest-folk", diyCountSkin);
+    assert.equal(cTheme.decoyAccessory, "disguise");
+    const cSess = gameMod.createCountingSession({
+      skinId: "forest-folk",
+      storage: memStorage,
+      initialForceWave: { forceTrueCount: 11, forceDecoyCount: 2 },
+    });
+    cSess._debugSkipToAnswering();
+    const cRev = cSess.submitAnswer(11);
+    assert.equal(cRev.grade, "perfect");
+    assert.equal(cRev.revealLine, `真羊 11 只，另混入 2 只${cTheme.decoyLabel}！`);
+    cSess.destroy();
+    assert.equal(cSess.getExtraSheepRenderItems().length, 0);
+    assert.equal(cSess.getState().currentWave, null);
+    sprites.unregisterExternalSkins();
+
+    // 7. Esc/destroy cleanup leaves zero residuals
+    sess.destroy();
+    assert.equal(sess.isActive(), false);
+    assert.equal(sess.getExtraSheepRenderItems().length, 0);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    sprites.unregisterExternalSkins();
+  }
+});
+
+test("R37: Pending reminder strip never overlaps latest message, hides immediately on locate click, handles tall review notes & supports session dismiss", () => {
+  const baseDir = path.dirname(fileURLToPath(import.meta.url));
+  const cssSrc = fs.readFileSync(path.resolve(baseDir, "../static/style.css"), "utf-8");
+
+  // 1. CSS layout guard: .pending-float-bar must be in-flow (no absolute overlay on .popover-body)
+  const floatRuleMatch = cssSrc.match(/\.pending-float-bar\s*\{[^}]*\}/);
+  assert.ok(floatRuleMatch, ".pending-float-bar rule must exist");
+  assert.equal(/position\s*:\s*absolute/i.test(floatRuleMatch[0]), false, ".pending-float-bar must NOT use position: absolute overlay");
+  assert.equal(/bottom\s*:\s*calc\(100%/i.test(floatRuleMatch[0]), false, ".pending-float-bar must NOT float upward over .popover-body");
+  assert.ok(cssSrc.includes(".pending-float-bar.is-review"), ".pending-float-bar.is-review muted styling must exist");
+  assert.ok(cssSrc.includes(".pending-float-close"), ".pending-float-close button styling must exist");
+
+  // 2. Full DOM interaction test: review note (--check) offscreen -> click locate -> immediate hide + tall message block:"end" + scrollend settle + close dismiss
+  const makeClassList = (init = []) => {
+    const set = new Set(init);
+    return {
+      add: (...cs) => cs.forEach((c) => set.add(c)),
+      remove: (...cs) => cs.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        if (force === undefined) { if (set.has(c)) { set.delete(c); return false; } set.add(c); return true; }
+        if (force) set.add(c); else set.delete(c);
+        return Boolean(force);
+      },
+      contains: (c) => set.has(c),
+    };
+  };
+  const makeEl = (tag, cls = "", id = "") => {
+    const listeners = new Map();
+    const classSet = new Set(cls ? cls.split(/\s+/).filter(Boolean) : []);
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      id,
+      get className() { return Array.from(classSet).join(" "); },
+      set className(v) {
+        classSet.clear();
+        String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c));
+      },
+      classList: {
+        add: (...cs) => cs.forEach((c) => classSet.add(c)),
+        remove: (...cs) => cs.forEach((c) => classSet.delete(c)),
+        toggle: (c, force) => {
+          if (force === undefined) { if (classSet.has(c)) { classSet.delete(c); return false; } classSet.add(c); return true; }
+          if (force) classSet.add(c); else classSet.delete(c);
+          return Boolean(force);
+        },
+        contains: (c) => classSet.has(c),
+      },
+      dataset: {},
+      style: {},
+      attributes: {},
+      children: [],
+      hidden: false,
+      disabled: false,
+      scrollTop: 0,
+      scrollHeight: 900,
+      clientHeight: 360,
+      _rect: { left: 100, top: 100, width: 420, height: 360, right: 520, bottom: 460 },
+      _scrollIntoViewCalls: [],
+      textContent: "",
+      parentNode: null,
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      appendChild(ch) {
+        if (ch && typeof ch === "object") { ch.parentNode = this; this.children.push(ch); }
+        return ch;
+      },
+      append(...xs) {
+        for (const x of xs) {
+          if (x && typeof x === "object") { x.parentNode = this; this.children.push(x); }
+        }
+      },
+      replaceChildren(...xs) {
+        this.children = [];
+        this.append(...xs);
+      },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch(ev, payload = {}) {
+        const event = {
+          type: ev,
+          target: node,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this.propagationStopped = true; },
+          ...payload,
+        };
+        for (const fn of listeners.get(ev) || []) fn(event);
+        return event;
+      },
+      closest(sel) {
+        let cur = this;
+        const clsName = sel.startsWith(".") ? sel.slice(1) : "";
+        while (cur) {
+          if (clsName && cur.classList && cur.classList.contains(clsName)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      getBoundingClientRect() { return this._rect; },
+      scrollIntoView(opts) { this._scrollIntoViewCalls.push(opts); },
+      scrollTo(opts) { if (opts && Number.isFinite(opts.top)) this.scrollTop = opts.top; },
+      querySelectorAll(sel) {
+        const out = [];
+        const match = (n) => {
+          if (!n || typeof n !== "object") return false;
+          if (sel.startsWith(".")) {
+            const parts = sel.split(".").filter(Boolean);
+            return parts.every((c) => n.classList && n.classList.contains(c));
+          }
+          return n.tagName === sel.toUpperCase();
+        };
+        const walk = (n) => {
+          for (const ch of n.children || []) {
+            if (match(ch)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    };
+    return node;
+  };
+  const walkText = (n) => {
+    if (!n) return "";
+    if (n.nodeType === 3) return n.textContent || "";
+    return (n.textContent || "") + (n.children || []).map(walkText).join("");
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const rootEl = makeEl("aside", "popover", "popover");
+  const titleEl = makeEl("div", "popover-title", "popover-title");
+  const subEl = makeEl("div", "popover-sub", "popover-sub");
+  const extraEl = makeEl("div", "popover-extra", "popover-extra");
+  const bodyEl = makeEl("div", "popover-body", "popover-body");
+  const footEl = makeEl("div", "popover-foot", "popover-foot");
+  const closeBtn = makeEl("button", "popover-close", "popover-close");
+  const byId = {
+    popover: rootEl, "popover-title": titleEl, "popover-sub": subEl,
+    "popover-extra": extraEl, "popover-body": bodyEl, "popover-foot": footEl, "popover-close": closeBtn,
+  };
+  globalThis.document = {
+    createElement: (t) => makeEl(t),
+    createElementNS: (_ns, t) => makeEl(t),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t || "") }),
+    createDocumentFragment: () => { const f = makeEl("#FRAGMENT"); f._isFrag = true; return f; },
+    getElementById: (id) => byId[id] || null,
+    addEventListener: () => {},
+    querySelector: () => null,
+    body: makeEl("body"),
+  };
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener: () => {} };
+  globalThis.requestAnimationFrame = () => 0;
+
+  try {
+    const now = Date.now();
+    const mem = new Map();
+    const live = store.createLiveStore({
+      storage: { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)) },
+    });
+    live.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+    live.state.superSnap = {
+      router: { alive: true, status: "idle" },
+      topics: [{ topic: "日常排查", root_id: "r8292", latest_at: new Date(now).toISOString() }],
+      pending: [
+        { id: "e901", kind: "check", topic: "日常排查", summary: "历史 MR 巡检结果汇总", options: [] },
+      ],
+      entries: [
+        { id: "e901", role: "collie", topic: "日常排查", at: new Date(now - 60_000).toISOString(), text: "历史 MR 巡检结果汇总（较长便签内容）", check: true },
+        { id: "e902", role: "collie", topic: "日常排查", at: new Date(now).toISOString(), text: "最新一条回复消息，必须完整可见零遮挡。" },
+      ],
+      workers: [],
+    };
+    live.recompute("init-r37");
+
+    const fakeActions = {
+      fetchTopicView: async () => null,
+      fetchEntryById: async () => ({ entry: null, entries: [] }),
+      dismissCard: async () => ({ ok: true }),
+      sendTopicReply: async () => ({ ok: true }),
+      pickDecision: async () => ({ ok: true }),
+      replyDecision: async () => ({ ok: true }),
+    };
+
+    const stage = makeEl("div", "stage", "stage");
+    stage._rect = { left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 };
+    rootEl.parentElement = stage;
+    const drw = drawer.createDrawer({
+      root: rootEl,
+      arrowEl: makeEl("div"),
+      titleEl,
+      subEl,
+      extraEl,
+      bodyEl,
+      footEl,
+      widenBtn: makeEl("button"),
+      closeBtn,
+      storage: { getItem: () => null, setItem() {} },
+      store: live,
+      actions: fakeActions,
+      toast: () => {},
+    });
+    drw.open("topic", "日常排查", { anchor: { x: 400, y: 300 } });
+
+    const floatBar = footEl.querySelector(".pending-float-bar");
+    const closeFloatBtn = footEl.querySelector(".pending-float-close");
+    assert.ok(floatBar && closeFloatBtn, "Independent pending strip & close button must render in footer");
+
+    const msg901 = bodyEl.querySelectorAll(".chat-msg").find((m) => m.dataset.entryId === "e901");
+    const decWrap901 = msg901.querySelector(".chat-msg-decision-wrap");
+    assert.ok(decWrap901 && walkText(decWrap901).includes("已阅收起"), "--check card must expose clear one-click 「✓ 已阅收起」 button");
+
+    // Case A: Target message is ALREADY inside viewport -> strip stays hidden
+    msg901._rect = { left: 100, top: 140, width: 400, height: 120, right: 500, bottom: 260 };
+    decWrap901._rect = { left: 100, top: 210, width: 400, height: 50, right: 500, bottom: 260 };
+    bodyEl.dispatch("scroll");
+    assert.equal(floatBar.hidden, true, "Strip must stay hidden when review note is already in viewport");
+
+    // Case B: Tall review note (> viewport height 360px) scrolled above viewport -> strip appears with muted review style & clear non-unread copy
+    msg901._rect = { left: 100, top: -520, width: 400, height: 480, right: 500, bottom: -40 };
+    decWrap901._rect = { left: 100, top: -90, width: 400, height: 50, right: 500, bottom: -40 };
+    bodyEl.dispatch("scroll");
+    assert.equal(floatBar.hidden, false, "Strip appears when review note scrolls above viewport");
+    assert.equal(floatBar.classList.contains("is-review"), true, "Review note strip uses subtle .is-review style");
+    assert.equal(walkText(floatBar), "未勾选便签（1 条）· ↑ 定位查看");
+
+    // Case C: Clicking locate IMMEDIATELY hides strip BEFORE smooth scroll finishes, and uses block:"end" for tall message!
+    floatBar.dispatch("click", { isTrusted: true });
+    assert.equal(floatBar.hidden, true, "Strip must hide IMMEDIATELY upon clicking locate");
+    assert.equal(msg901._scrollIntoViewCalls.length, 1);
+    assert.deepEqual(msg901._scrollIntoViewCalls[0], { behavior: "smooth", block: "end" });
+
+    // During smooth scroll flight, intermediate scroll events must NOT flicker strip back on
+    bodyEl.dispatch("scroll");
+    assert.equal(floatBar.hidden, true, "Strip must NOT flicker back during smooth scroll flight");
+
+    // Once scroll lands (target & decision controls now in viewport) and scrollend fires -> strip STAYS hidden!
+    msg901._rect = { left: 100, top: -20, width: 400, height: 480, right: 500, bottom: 460 };
+    decWrap901._rect = { left: 100, top: 400, width: 400, height: 50, right: 500, bottom: 450 };
+    bodyEl.dispatch("scrollend");
+    assert.equal(floatBar.hidden, true, "Strip must STAY hidden after scrollend lands on target message");
+
+    // Case D: User scrolls away again -> strip returns; clicking × dismisses it for current session
+    msg901._rect = { left: 100, top: -520, width: 400, height: 480, right: 500, bottom: -40 };
+    decWrap901._rect = { left: 100, top: -90, width: 400, height: 50, right: 500, bottom: -40 };
+    bodyEl.dispatch("scroll");
+    assert.equal(floatBar.hidden, false);
+    closeFloatBtn.dispatch("click", { isTrusted: true });
+    assert.equal(floatBar.hidden, true, "Clicking × hides strip immediately");
+    bodyEl.dispatch("scroll");
+    assert.equal(floatBar.hidden, true, "Dismissed strip stays hidden for that entry in current session");
+
+    drw.close();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test("PR9 review fixes: BUILTIN_GAMES_SUPPORTED counting, null-proto sheep positions, deduplicated Trough hide-cost, single-sprite Leapfrog & Counting, renderer drag/contextmenu", () => {
+  // 1. BUILTIN_GAMES_SUPPORTED includes counting for both pasture and shanshui
+  const pastureCfg = sprites.getSkinConfig("pasture");
+  const shanshuiCfg = sprites.getSkinConfig("shanshui");
+  assert.equal(pastureCfg.games.counting?.supported, true);
+  assert.equal(shanshuiCfg.games.counting?.supported, true);
+
+  // 2. normalizeCustomSheepPositions returns null-prototype object and drops prototype pollution keys
+  const normPos = store.normalizeCustomSheepPositions({
+    "话题A": { x: 800, y: 600 },
+    "__proto__": { x: 700, y: 550 },
+    "constructor": { x: 710, y: 560 },
+    "prototype": { x: 720, y: 570 },
+  });
+  assert.equal(Object.getPrototypeOf(normPos), null, "normalizeCustomSheepPositions must return Object.create(null)");
+  assert.deepEqual(normPos["话题A"], { x: 800, y: 600 });
+  assert.equal("constructor" in normPos, false);
+  assert.equal("prototype" in normPos, false);
+
+  // 3. Single-sprite external skin renders full image (5-arg drawImage) in Leapfrog.renderPlayer & Counting.renderExtraSheep
+  const prevSkins = sprites.getExternalSkins ? sprites.getExternalSkins() : [];
+  try {
+    sprites.registerExternalSkins([
+      {
+        id: "single-diy",
+        name: "单图测试皮肤",
+        shortName: "单图",
+        source: "external",
+        backdrops: { day: "./skins/single-diy/bg.png" },
+        pet: { sheetLayout: "single", sprite: "./skins/single-diy/pet.png", baseHeight: 120 },
+        games: {
+          leapfrog: { supported: true, title: "单图跳羊" },
+          counting: {
+            supported: true,
+            title: "单图数羊",
+            decoySprite: "pet",
+            sprites: { decoy: "./skins/single-diy/decoy.png" },
+          },
+        },
+      },
+    ]);
+
+    const singlePetImg = { naturalWidth: 300, naturalHeight: 400, width: 300, height: 400 };
+    const singleDecoyImg = { naturalWidth: 256, naturalHeight: 320, width: 256, height: 320 };
+    const drawCalls = [];
+    const mockCtx = {
+      save() {},
+      restore() {},
+      translate() {},
+      rotate() {},
+      scale() {},
+      beginPath() {},
+      ellipse() {},
+      arc() {},
+      arcTo() {},
+      moveTo() {},
+      lineTo() {},
+      quadraticCurveTo() {},
+      closePath() {},
+      fill() {},
+      stroke() {},
+      setLineDash() {},
+      fillRect() {},
+      strokeRect() {},
+      drawImage(...args) { drawCalls.push(args); },
+    };
+    const mockAssets = {
+      getBakedImage(key) {
+        if (key === "pet-single") return singlePetImg;
+        if (key === "game:counting:decoy") return singleDecoyImg;
+        return null;
+      },
+      getPetSheet() { return null; },
+      getSkinConfig: () => sprites.getSkinConfig("single-diy"),
+      getSkinId: () => "single-diy",
+    };
+
+    const lf = gameMod.createLeapfrogSession({ skinId: "single-diy" });
+    lf.renderPlayer(mockCtx, {
+      assets: mockAssets,
+      CreaturesMod: { drawContactShadow() {}, drawRouterPet() { return { topY: 100 }; } },
+      wState: { nightAlpha: 0 },
+      coat: "border-collie",
+      animClock: 1.2,
+    });
+    assert.ok(
+      drawCalls.some((a) => a[0] === singlePetImg && a.length === 5),
+      "Leapfrog.renderPlayer must draw single-sprite pet with full-image 5-arg drawImage"
+    );
+
+    drawCalls.length = 0;
+    const cnt = gameMod.createCountingSession({ skinId: "single-diy" });
+    cnt.renderExtraSheep(
+      mockCtx,
+      { id: "d1", isDecoy: true, x: 960, y: 680, vx: 180, vy: 0, dir: "SE", gaitPhase: 1.5, hopY: 0 },
+      {
+        assets: mockAssets,
+        CreaturesMod: { drawContactShadow() {}, drawRouterPet() { return { topY: 100 }; } },
+        wState: { nightAlpha: 0 },
+        animClock: 1.2,
+      }
+    );
+    assert.ok(
+      drawCalls.some((a) => a[0] === singleDecoyImg && a.length === 5),
+      "Counting.renderExtraSheep must draw single-sprite games.counting.sprites.decoy with full-image 5-arg drawImage"
+    );
+  } finally {
+    sprites.registerExternalSkins(prevSkins);
+  }
+
+  // 4. Verify renderer.js uses sheepDrag.key and guards contextmenu with isGameActive()
+  const staticDir = fileURLToPath(new URL("../static/", import.meta.url));
+  const rendererSrc = fs.readFileSync(path.join(staticDir, "renderer.js"), "utf8");
+  assert.ok(!rendererSrc.includes("sheepDrag.topicKey"), "renderer.js must not reference undefined sheepDrag.topicKey");
+  assert.ok(rendererSrc.includes("topicKey: sheepDrag.key"), "renderer.js lifted drag sheep must pass sheepDrag.key");
+  assert.match(rendererSrc, /canvas\.addEventListener\("contextmenu",\s*\(e\)\s*=>\s*\{\s*if\s*\(isGameActive\(\)\)\s*return;/);
+
+  // 5. Verify app.js tooltip mentions 数羊眼力王 and drawer.js has no duplicate quota-mask-btn
+  const appSrc = fs.readFileSync(path.join(staticDir, "app.js"), "utf8");
+  assert.ok(appSrc.includes("牧羊赶圈 / 跳山羊 / 草原数羊眼力王"), "syncGameButtonSupportUI tooltip must include counting game");
+  const drawerSrc = fs.readFileSync(path.join(staticDir, "drawer.js"), "utf8");
+  assert.ok(!drawerSrc.includes("quota-mask-btn"), "Trough popover must not render duplicate quota-mask-btn alongside #quota-toggle-hide-cost");
+});

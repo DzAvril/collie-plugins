@@ -89,8 +89,50 @@
     return fn();
   }
 
+  /**
+   * Build the exact POST /api/super/say payload for picking a --opt decision button
+   * (1:1 aligned with Collie native web/js/06-collie-asks-compose.js & superapi_chat.go).
+   */
+  function buildDecisionPickPayload(card, optionIndex, opts) {
+    const entryId = String((card && (card.entryId || card.id)) || "").trim();
+    if (!entryId) throw new Error("缺少待拍板消息 ID");
+    const text = card && Array.isArray(card.options) ? card.options[optionIndex] : "";
+    if (!text) throw new Error("无效选项");
+    const cfg = opts || {};
+    const body = {
+      re: entryId,
+      text,
+      pick: true,
+      client_msg_id: cfg.clientMsgId || newClientMsgId("pick"),
+    };
+    const topic = String(cfg.topic !== undefined ? cfg.topic : (card.topic || "")).trim();
+    if (topic) body.topic = topic;
+    return body;
+  }
+
+  /**
+   * Build the exact POST /api/super/say payload for inline 「补充一句」 custom decision reply
+   * (1:1 aligned with Collie native submitInlineDecision & superapi_chat.go: no pick:true, no invented note/comment fields).
+   */
+  function buildDecisionReplyPayload(card, text, opts) {
+    const entryId = String((card && (card.entryId || card.id)) || "").trim();
+    if (!entryId) throw new Error("缺少待拍板消息 ID");
+    const clean = String(text || "").trim();
+    if (!clean) throw new Error("请输入补充内容");
+    const cfg = opts || {};
+    const body = {
+      re: entryId,
+      text: clean,
+      in_place: cfg.inPlace !== undefined ? Boolean(cfg.inPlace) : true,
+      client_msg_id: cfg.clientMsgId || newClientMsgId("reply"),
+    };
+    const topic = String(cfg.topic !== undefined ? cfg.topic : (card.topic || "")).trim();
+    if (topic) body.topic = topic;
+    return body;
+  }
+
   /** Pick a --opt or switch decision card with pre-flight freshness verification & cross-tab lock. */
-  async function pickDecision(event, card, optionIndex) {
+  async function pickDecision(event, card, optionIndex, opts) {
     requireTrusted(event);
     return withLock(`collie-pasture-card-${card.id}`, async () => {
       const { data: snap } = await hubFetch("/super", { method: "GET" });
@@ -105,26 +147,19 @@
         if (res.status !== 202 || !res.data?.ok) throw new Error("恢复切换未确认，请刷新核对");
         return res.data;
       }
-      const text = card.options[optionIndex];
-      if (!text) throw new Error("无效选项");
+      const body = buildDecisionPickPayload(card, optionIndex, opts);
       const res = await hubFetch("/super/say", {
         method: "POST",
-        body: {
-          re: card.id,
-          text,
-          pick: true,
-          client_msg_id: newClientMsgId("pick"),
-        },
+        body,
       });
       return res.data;
     });
   }
 
-  /** Send an in-place custom reply to a pending card. */
-  async function replyDecision(event, card, text) {
+  /** Send an in-place 「补充一句」 custom reply to a pending card (native POST /api/super/say). */
+  async function replyDecision(event, card, text, opts) {
     requireTrusted(event);
-    const clean = String(text || "").trim();
-    if (!clean) throw new Error("请输入回复内容");
+    const body = buildDecisionReplyPayload(card, text, opts);
     return withLock(`collie-pasture-card-${card.id}`, async () => {
       const { data: snap } = await hubFetch("/super", { method: "GET" });
       if (!cardStillMatches(card, snap)) {
@@ -132,12 +167,7 @@
       }
       const res = await hubFetch("/super/say", {
         method: "POST",
-        body: {
-          re: card.id,
-          text: clean,
-          in_place: true,
-          client_msg_id: newClientMsgId("reply"),
-        },
+        body,
       });
       return res.data;
     });
@@ -529,38 +559,53 @@
   }
 
   /**
-   * Manually send a direct message to a paired peer via Collie native POST /api/super/peers/{id}/send.
-   * Strictly requires a trusted human UI event (event.isTrusted === true).
-   * Never auto-sends, never auto-replies, and never shares local topics or conversations.
+   * Format a manual peer DM request matching Collie native web/js/08-peers.js composeToPeer().
+   * Collie Hub enforces an always-on deferred approval token on POST /api/super/peers/{id}/send,
+   * so human-initiated peer messages go through POST /api/super/say for Collie's native
+   * --opt confirmation card flow rather than bypassing Hub approval checks.
    */
-  async function sendPeerMessage(event, peerId, text, opts) {
-    requireTrusted(event);
+  function buildPeerSayText(peerId, text, opts) {
     const cleanId = String(peerId || "").trim();
     if (!cleanId) throw new Error("缺少狗友 ID");
     const cleanText = String(text || "").trim();
     if (!cleanText) throw new Error("请输入私信内容");
     if (cleanText.length > 16000) throw new Error("私信正文超过 16 KB 限制");
     const cfg = opts || {};
-    const allowedKinds = new Set(["ask", "assist", "fyi", "reply", "ack"]);
-    const rawKind = String(cfg.kind || "fyi").trim().toLowerCase();
-    const kind = allowedKinds.has(rawKind) ? rawKind : "fyi";
+    const cleanName = String(cfg.peerName || "").trim();
+    const targetLabel = (cleanName && cleanName !== cleanId)
+      ? `「${cleanName}」（peer_id: ${cleanId}）`
+      : `「${cleanName || cleanId}」`;
+    return `给${targetLabel}发消息：${cleanText}`;
+  }
+
+  /**
+   * Manually initiate a direct message to a paired peer via Collie's native human chat endpoint
+   * (POST /api/super/say), matching Collie Web UI's composeToPeer -> approval card flow.
+   * Strictly requires a trusted human UI event (event.isTrusted === true).
+   * Never auto-sends, never auto-replies, and never bypasses Hub external approval guardrails.
+   */
+  async function sendPeerMessage(event, peerId, text, opts) {
+    requireTrusted(event);
+    const cleanId = String(peerId || "").trim();
+    const cleanText = String(text || "").trim();
+    const sayText = buildPeerSayText(cleanId, cleanText, opts);
+    const cfg = opts || {};
     const body = {
-      kind,
-      body: cleanText,
-      confirm: true,
+      text: sayText,
+      client_msg_id: cfg.clientMsgId || newClientMsgId("peer_dm"),
     };
-    if (cfg.subject && String(cfg.subject).trim()) body.subject = String(cfg.subject).trim();
-    if (cfg.inReplyTo && String(cfg.inReplyTo).trim()) body.in_reply_to = String(cfg.inReplyTo).trim();
-    if (cfg.approvalToken && String(cfg.approvalToken).trim()) {
-      body.approval_token = String(cfg.approvalToken).trim();
-    }
     return withLock(`collie-pasture-peer-send-${cleanId}`, async () => {
-      const res = await hubFetch(`/super/peers/${encodeURIComponent(cleanId)}/send`, {
+      const res = await hubFetch("/super/say", {
         method: "POST",
         body,
         timeoutMs: 18000,
       });
-      return res.data;
+      return {
+        ...(res.data && typeof res.data === "object" ? res.data : {}),
+        mode: "collie_approval",
+        peer_id: cleanId,
+        body: cleanText,
+      };
     });
   }
 
@@ -568,6 +613,9 @@
     SEL_QUOTE_MAX_RUNES,
     cleanSelectionQuoteText,
     buildSayPayload,
+    buildDecisionPickPayload,
+    buildDecisionReplyPayload,
+    buildPeerSayText,
     explainHttpError,
     formatMessageWithFiles,
     uploadFile,

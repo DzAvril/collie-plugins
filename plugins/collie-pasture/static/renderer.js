@@ -111,7 +111,97 @@
     return Boolean(hasDrag && mouseEvent && typeof mouseEvent.buttons === "number" && (mouseEvent.buttons & 1) === 0);
   }
 
-  function createRenderer({ canvas, minimapCanvas, minimapWrap, onHover, onClick, onDoubleClick, onStats, onWeatherChange, onCelebrate, onDropTopicToBarn }) {
+  /**
+   * Compute non-overlapping corner badge descriptors for a Topic Sheep (pill corner or hidden-label head anchor).
+   * - Pending/approval items render as a crisp `!` badge in the exact same style & prime top-right slot as unread badges.
+   * - When both pending (`!`) and unread messages exist, `!` keeps the prime top-right slot and unread sits neatly to its left with a 3px gap.
+   */
+  function computeTopicCornerBadges({ anchorX, anchorY, hasPending, unreadCount, pal } = {}) {
+    const badges = [];
+    const pending = Boolean(hasPending);
+    const unread = Math.max(0, Math.floor(Number(unreadCount || 0)));
+    if (!pending && unread === 0) return badges;
+
+    const stroke = (pal && pal.badgeStroke) || "#ffffff";
+    const pendingFill = (pal && (pal.pendingBadgeBg || pal.amber)) || "#e37e22";
+    const unreadFill = (pal && pal.unreadBadgeBg) || "#e5484d";
+    const PENDING_R = 8;
+    const GAP = 3;
+
+    if (unread > 0) {
+      const isSingle = unread === 1;
+      const label = isSingle ? "" : (unread > 9 ? "9+" : String(unread));
+      const uw = isSingle ? 10.8 : (label.length > 1 ? 20 : 16);
+      const uh = isSingle ? 10.8 : 16;
+      const ux = pending ? (anchorX - PENDING_R - GAP - uw / 2) : anchorX;
+      badges.push({
+        kind: "unread",
+        shape: isSingle ? "circle" : "pill",
+        x: ux,
+        y: anchorY,
+        r: isSingle ? 5.4 : 8,
+        w: uw,
+        h: uh,
+        fill: unreadFill,
+        stroke,
+        textColor: "#ffffff",
+        text: label,
+      });
+    }
+
+    if (pending) {
+      badges.push({
+        kind: "pending",
+        shape: "circle",
+        x: anchorX,
+        y: anchorY,
+        r: PENDING_R,
+        w: PENDING_R * 2,
+        h: PENDING_R * 2,
+        fill: pendingFill,
+        stroke,
+        textColor: "#ffffff",
+        text: "!",
+      });
+    }
+
+    return badges;
+  }
+
+  function drawTopicCornerBadges(targetCtx, opts) {
+    const badges = computeTopicCornerBadges(opts);
+    if (!badges.length) return badges;
+    for (let i = 0; i < badges.length; i++) {
+      const b = badges[i];
+      targetCtx.save();
+      targetCtx.fillStyle = b.fill;
+      targetCtx.strokeStyle = b.stroke;
+      targetCtx.lineWidth = 1.8;
+      if (b.shape === "circle") {
+        targetCtx.beginPath();
+        targetCtx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+        targetCtx.fill();
+        targetCtx.stroke();
+      } else {
+        roundRect(targetCtx, b.x - b.w / 2, b.y - b.h / 2, b.w, b.h, b.r);
+        targetCtx.fill();
+        targetCtx.stroke();
+      }
+      if (b.text) {
+        targetCtx.fillStyle = b.textColor;
+        targetCtx.font = b.kind === "pending"
+          ? `800 11px ${FONT_MONO}`
+          : `700 10px ${FONT_MONO}`;
+        targetCtx.textAlign = "center";
+        targetCtx.textBaseline = "middle";
+        targetCtx.fillText(b.text, b.x, b.y + 0.5);
+      }
+      targetCtx.restore();
+    }
+    return badges;
+  }
+
+  function createRenderer({ canvas, minimapCanvas, minimapWrap, onHover, onClick, onDoubleClick, onStats, onWeatherChange, onCelebrate, onDropTopicToBarn, onMoveTopicSheep, onResetTopicSheepPosition }) {
     const ctx = canvas.getContext("2d");
     const miniCtx = minimapCanvas ? minimapCanvas.getContext("2d") : null;
 
@@ -126,8 +216,28 @@
 
     let theme = "light";
     let coat = "border-collie";
+    let skinId = SpritesMod && typeof SpritesMod.resolveSkinId === "function"
+      ? SpritesMod.resolveSkinId(global.ColliePastureAppearance ? global.ColliePastureAppearance.getState().skin : "pasture")
+      : "pasture";
     let effectsEnabled = true;
+    let reducedMotion = false;
     let labelsHidden = false;
+    let gameBridge = null;
+    function isGameActive() {
+      return Boolean(gameBridge && typeof gameBridge.isActive === "function" && gameBridge.isActive());
+    }
+    function isGamePlaying() {
+      return Boolean(gameBridge && typeof gameBridge.isPlaying === "function" && gameBridge.isPlaying());
+    }
+    function isGameOverlay() {
+      return Boolean(isGameActive() && typeof gameBridge.getMode === "function" && gameBridge.getMode() === "overlay");
+    }
+    function isGameSandbox() {
+      return Boolean(isGameActive() && !isGameOverlay());
+    }
+    function isWindAnimActive() {
+      return Boolean(effectsEnabled && !reducedMotion);
+    }
     let model = null;
     let layout = null;
     let viewMode = "topic";
@@ -225,6 +335,9 @@
     let lastFrameAt = 0;
     let animClock = 0;
     let windmillAngle = 0.35;
+    let grassSwayPhase = 0;
+    let treeSwayPhase = 0;
+    let lastWindVelocity = 0;
     let highFpsUntil = 0;
     let currentTier = "0fps";
     let lastReportedZoom = -1;
@@ -236,6 +349,8 @@
 
     const WORLD_CACHE_W = 1344;
     const WORLD_CACHE_H = 756;
+    const SKY_OCCLUSION_MASK_H = 280; // Native height of backdrop-fg-mask-*.webp (280/756 = 400/1080 world height)
+    const SKY_OCCLUSION_WORLD_H = 400;
     const worldBackdropCache = typeof document !== "undefined" ? document.createElement("canvas") : null;
     const worldBackdropCacheCtx = worldBackdropCache ? worldBackdropCache.getContext("2d") : null;
     if (worldBackdropCache) {
@@ -243,6 +358,15 @@
       worldBackdropCache.height = WORLD_CACHE_H;
     }
     let worldBackdropCacheKey = "";
+
+    // Pixel-accurate mountain/tree/windmill foreground matte (weather-tinted, rebuilt only when backdrop cache rebuilds!)
+    const skyFgCache = typeof document !== "undefined" ? document.createElement("canvas") : null;
+    const skyFgCacheCtx = skyFgCache ? skyFgCache.getContext("2d") : null;
+    if (skyFgCache) {
+      skyFgCache.width = WORLD_CACHE_W;
+      skyFgCache.height = SKY_OCCLUSION_MASK_H;
+    }
+    let skyFgCacheReady = false;
 
     const backdropCache = typeof document !== "undefined" ? document.createElement("canvas") : null;
     const backdropCacheCtx = backdropCache ? backdropCache.getContext("2d") : null;
@@ -311,18 +435,753 @@
       [1, "rgba(248, 192, 148, 0)"],
     ]);
 
+    // Pre-baked hand-painted grass & wildflower tuft sprites (0 per-frame path/gradient cost!)
+    function makeGrassTuftSprite(variant, isNight) {
+      if (typeof document === "undefined") return null;
+      const c = document.createElement("canvas");
+      c.width = 76;
+      c.height = 58;
+      const g = c.getContext("2d");
+      const baseCol = isNight ? "#244236" : "#4b7434";
+      const midCol = isNight ? "#335a47" : "#6b9944";
+      const tipCol = isNight ? "#4b775d" : "#96be56";
+      const blades = [
+        [-18, -28, -26, -14, 2.2, baseCol],
+        [-11, -38, -17, -18, 2.5, midCol],
+        [-4,  -44, -8,  -22, 2.6, tipCol],
+        [3,   -42, 6,   -20, 2.5, midCol],
+        [11,  -36, 16,  -16, 2.3, tipCol],
+        [18,  -26, 24,  -12, 2.0, baseCol],
+        [0,   -32, -2,  -16, 2.1, baseCol],
+      ];
+      g.lineCap = "round";
+      for (let i = 0; i < blades.length; i++) {
+        const b = blades[i];
+        g.strokeStyle = b[5];
+        g.lineWidth = b[4];
+        g.beginPath();
+        g.moveTo(38 + b[0] * 0.32, 56);
+        g.quadraticCurveTo(38 + b[2], 56 + b[3], 38 + b[0], 56 + b[1]);
+        g.stroke();
+      }
+      if (variant > 0) {
+        const petalCol = variant === 1
+          ? (isNight ? "#cad8d4" : "#fffbf0")
+          : variant === 2
+            ? (isNight ? "#b6aa62" : "#f4d458")
+            : (isNight ? "#8f8eb8" : "#b9a6dc");
+        const coreCol = isNight ? "#9d9258" : "#e3a634";
+        const flowers = variant === 1
+          ? [[-9, -41, 3.1], [10, -35, 2.7]]
+          : variant === 2
+            ? [[-5, -43, 3.0], [14, -33, 2.6]]
+            : [[-12, -37, 2.8], [5, -41, 2.9]];
+        for (let i = 0; i < flowers.length; i++) {
+          const f = flowers[i];
+          g.fillStyle = petalCol;
+          g.beginPath();
+          g.arc(38 + f[0], 56 + f[1], f[2], 0, Math.PI * 2);
+          g.fill();
+          g.fillStyle = coreCol;
+          g.beginPath();
+          g.arc(38 + f[0], 56 + f[1], f[2] * 0.42, 0, Math.PI * 2);
+          g.fill();
+        }
+      }
+      return c;
+    }
+    const grassSpritesDay = [0, 1, 2, 3].map((v) => makeGrassTuftSprite(v, false));
+    const grassSpritesNight = [0, 1, 2, 3].map((v) => makeGrassTuftSprite(v, true));
+
+    // Pre-baked calligraphic Chinese ink-wash reed / wild-orchid grass tufts for shanshui skin
+    function makeShanshuiGrassSprite(variant, isNight) {
+      if (typeof document === "undefined") return null;
+      const c = document.createElement("canvas");
+      c.width = 76;
+      c.height = 58;
+      const g = c.getContext("2d");
+      const inkCol = isNight ? "rgba(38, 64, 58, 0.72)" : "rgba(74, 96, 66, 0.62)";
+      const midCol = isNight ? "rgba(54, 88, 76, 0.68)" : "rgba(104, 128, 84, 0.60)";
+      const washCol = isNight ? "rgba(74, 110, 96, 0.64)" : "rgba(132, 152, 98, 0.56)";
+      const blades = [
+        [-16, -20, -22, -9,  1.5, inkCol],
+        [-9,  -31, -13, -15, 1.7, midCol],
+        [-2,  -37, -5,  -19, 1.8, washCol],
+        [5,   -33, 9,   -17, 1.6, midCol],
+        [13,  -26, 18,  -12, 1.5, washCol],
+        [1,   -24, 0,   -12, 1.4, inkCol],
+      ];
+      g.lineCap = "round";
+      for (let i = 0; i < blades.length; i++) {
+        const b = blades[i];
+        g.strokeStyle = b[5];
+        g.lineWidth = b[4];
+        g.beginPath();
+        g.moveTo(38 + b[0] * 0.30, 56);
+        g.quadraticCurveTo(38 + b[2], 56 + b[3], 38 + b[0], 56 + b[1]);
+        g.stroke();
+      }
+      if (variant > 0) {
+        const dotCol = variant === 1
+          ? (isNight ? "rgba(214, 218, 206, 0.62)" : "rgba(248, 242, 224, 0.78)")
+          : variant === 2
+            ? (isNight ? "rgba(182, 168, 118, 0.58)" : "rgba(210, 180, 102, 0.72)")
+            : (isNight ? "rgba(128, 152, 164, 0.58)" : "rgba(148, 170, 180, 0.68)");
+        const pts = [[-7, -32, 2.0], [8, -28, 1.8]];
+        g.fillStyle = dotCol;
+        for (let i = 0; i < pts.length; i++) {
+          g.beginPath();
+          g.arc(38 + pts[i][0], 56 + pts[i][1], pts[i][2], 0, Math.PI * 2);
+          g.fill();
+        }
+      }
+      return c;
+    }
+    const shanshuiGrassDay = [0, 1, 2, 3].map((v) => makeShanshuiGrassSprite(v, false));
+    const shanshuiGrassNight = [0, 1, 2, 3].map((v) => makeShanshuiGrassSprite(v, true));
+
+    // Pre-baked harmonious 2D cel-shaded cartoon meadow grass & daisy tufts for cartoon-style skins
+    function makeCartoonGrassSprite(variant, isNight) {
+      if (typeof document === "undefined") return null;
+      const c = document.createElement("canvas");
+      c.width = 76;
+      c.height = 58;
+      const g = c.getContext("2d");
+      const c1 = isNight ? "rgba(44, 102, 84, 0.72)" : "rgba(86, 168, 56, 0.76)";
+      const c2 = isNight ? "rgba(58, 124, 98, 0.70)" : "rgba(116, 198, 66, 0.76)";
+      const c3 = isNight ? "rgba(76, 146, 114, 0.68)" : "rgba(148, 218, 82, 0.74)";
+      const blades = [
+        [-15, -19, -20, -9,  2.0, c1],
+        [-8,  -27, -12, -14, 2.2, c2],
+        [-1,  -32, -3,  -17, 2.3, c3],
+        [6,   -28, 10,  -15, 2.1, c2],
+        [14,  -21, 18,  -10, 1.9, c1],
+      ];
+      g.lineCap = "round";
+      for (let i = 0; i < blades.length; i++) {
+        const b = blades[i];
+        g.strokeStyle = b[5];
+        g.lineWidth = b[4];
+        g.beginPath();
+        g.moveTo(38 + b[0] * 0.28, 56);
+        g.quadraticCurveTo(38 + b[2], 56 + b[3], 38 + b[0], 56 + b[1]);
+        g.stroke();
+      }
+      if (variant > 0) {
+        const petal = variant === 1 ? (isNight ? "rgba(216, 233, 255, 0.78)" : "rgba(255, 255, 255, 0.90)")
+          : variant === 2 ? (isNight ? "rgba(232, 207, 114, 0.76)" : "rgba(255, 224, 86, 0.90)")
+          : (isNight ? "rgba(240, 166, 196, 0.72)" : "rgba(255, 164, 196, 0.86)");
+        const fx = variant === 2 ? 45 : 31;
+        const fy = variant === 2 ? 29 : 26;
+        g.fillStyle = petal;
+        for (let p = 0; p < 5; p++) {
+          const a = (p / 5) * Math.PI * 2;
+          g.beginPath();
+          g.arc(fx + Math.cos(a) * 2.6, fy + Math.sin(a) * 2.6, 1.8, 0, Math.PI * 2);
+          g.fill();
+        }
+        g.fillStyle = isNight ? "rgba(229, 184, 66, 0.82)" : "rgba(255, 190, 46, 0.92)";
+        g.beginPath();
+        g.arc(fx, fy, 1.7, 0, Math.PI * 2);
+        g.fill();
+      }
+      return c;
+    }
+    const cartoonGrassDay = [0, 1, 2, 3].map((v) => makeCartoonGrassSprite(v, false));
+    const cartoonGrassNight = [0, 1, 2, 3].map((v) => makeCartoonGrassSprite(v, true));
+
+    // Deterministic grass/wildflower tuft placement (clear of dirt road, barn, and trough; rich phase stagger)
+    const GRASS_TUFTS = [
+      // Mid-hillside & upper meadow (drawn beneath sheep)
+      { x: 1060, y: 492, scale: 0.56, kind: 1, phase: 0.4, freqMul: 0.94, leanMul: 0.85 },
+      { x: 1188, y: 520, scale: 0.60, kind: 2, phase: 1.5, freqMul: 1.06, leanMul: 0.90 },
+      { x: 1412, y: 556, scale: 0.64, kind: 0, phase: 2.7, freqMul: 0.90, leanMul: 0.92 },
+      { x: 965,  y: 618, scale: 0.68, kind: 3, phase: 3.8, freqMul: 1.08, leanMul: 0.95 },
+      { x: 1290, y: 632, scale: 0.72, kind: 1, phase: 5.0, freqMul: 0.96, leanMul: 0.96 },
+      { x: 1485, y: 696, scale: 0.76, kind: 0, phase: 1.1, freqMul: 1.04, leanMul: 1.00 },
+      { x: 640,  y: 742, scale: 0.78, kind: 2, phase: 2.3, freqMul: 0.92, leanMul: 1.00 },
+      { x: 1140, y: 760, scale: 0.82, kind: 1, phase: 3.6, freqMul: 1.10, leanMul: 1.02 },
+      { x: 890,  y: 816, scale: 0.86, kind: 0, phase: 4.9, freqMul: 0.95, leanMul: 1.04 },
+      { x: 1365, y: 830, scale: 0.88, kind: 3, phase: 0.8, freqMul: 1.05, leanMul: 1.05 },
+      { x: 1580, y: 806, scale: 0.86, kind: 1, phase: 2.0, freqMul: 0.98, leanMul: 1.04 },
+      { x: 470,  y: 896, scale: 0.92, kind: 2, phase: 3.1, freqMul: 1.07, leanMul: 1.06 },
+      { x: 755,  y: 904, scale: 0.94, kind: 1, phase: 4.4, freqMul: 0.91, leanMul: 1.08 },
+      { x: 1035, y: 898, scale: 0.94, kind: 0, phase: 5.6, freqMul: 1.03, leanMul: 1.08 },
+      { x: 1265, y: 912, scale: 0.96, kind: 2, phase: 1.3, freqMul: 0.97, leanMul: 1.10 },
+      { x: 1505, y: 918, scale: 0.98, kind: 3, phase: 2.6, freqMul: 1.09, leanMul: 1.10 },
+      // Foreground bottom edge (y >= 955, drawn after sheep for lush 2.5D foreground depth)
+      { x: 112,  y: 1032, scale: 1.24, kind: 1, phase: 0.2, freqMul: 1.02, leanMul: 1.16 },
+      { x: 248,  y: 1054, scale: 1.28, kind: 2, phase: 1.4, freqMul: 0.93, leanMul: 1.18 },
+      { x: 392,  y: 1044, scale: 1.18, kind: 0, phase: 2.8, freqMul: 1.08, leanMul: 1.15 },
+      { x: 545,  y: 1062, scale: 1.26, kind: 3, phase: 4.0, freqMul: 0.96, leanMul: 1.18 },
+      { x: 695,  y: 1048, scale: 1.16, kind: 1, phase: 5.2, freqMul: 1.05, leanMul: 1.14 },
+      { x: 865,  y: 1066, scale: 1.24, kind: 0, phase: 0.9, freqMul: 0.92, leanMul: 1.18 },
+      { x: 1018, y: 1052, scale: 1.20, kind: 2, phase: 2.1, freqMul: 1.09, leanMul: 1.16 },
+      { x: 1185, y: 1064, scale: 1.26, kind: 1, phase: 3.4, freqMul: 0.95, leanMul: 1.18 },
+      { x: 1348, y: 1056, scale: 1.22, kind: 3, phase: 4.7, freqMul: 1.04, leanMul: 1.16 },
+      { x: 1510, y: 1062, scale: 1.28, kind: 1, phase: 5.9, freqMul: 0.97, leanMul: 1.20 },
+      { x: 1665, y: 1048, scale: 1.22, kind: 2, phase: 1.6, freqMul: 1.06, leanMul: 1.16 },
+      { x: 1815, y: 1058, scale: 1.26, kind: 0, phase: 2.9, freqMul: 0.94, leanMul: 1.18 },
+    ];
+
+    // Pre-baked root-anchored feathered tree canopy patches (extracted once from backdrop-day/night)
+    const TREE_CANOPIES = [
+      { id: "left-top-bough",  x: 18,   y: 0,   w: 460, h: 210, pivotX: 110,  pivotY: 205,  phase: 0.4, freqMul: 0.92, ampMul: 1.05 },
+      { id: "left-bush",       x: 0,    y: 245, w: 215, h: 355, pivotX: 78,   pivotY: 590,  phase: 1.7, freqMul: 1.12, ampMul: 1.10 },
+      { id: "left-pine",       x: 155,  y: 120, w: 145, h: 290, pivotX: 228,  pivotY: 405,  phase: 2.9, freqMul: 0.85, ampMul: 0.78 },
+      { id: "mid-oak",         x: 615,  y: 240, w: 170, h: 215, pivotX: 695,  pivotY: 450,  phase: 4.1, freqMul: 0.96, ampMul: 0.84 },
+      { id: "right-oak",       x: 1455, y: 125, w: 295, h: 320, pivotX: 1605, pivotY: 440,  phase: 0.9, freqMul: 0.88, ampMul: 1.00 },
+      { id: "right-top-bough", x: 1510, y: 0,   w: 410, h: 240, pivotX: 1855, pivotY: 235,  phase: 2.3, freqMul: 0.95, ampMul: 1.05 },
+      { id: "right-fg-shrub",  x: 1680, y: 825, w: 240, h: 255, pivotX: 1815, pivotY: 1075, phase: 3.5, freqMul: 1.18, ampMul: 1.15 },
+    ];
+    let treeCanopySpritesDay = null;
+    let treeCanopySpritesNight = null;
+    let treeCanopyDayRev = -1;
+    let treeCanopyNightRev = -1;
+
+    function buildTreeCanopySprites(bgImg) {
+      if (typeof document === "undefined" || !bgImg || !bgImg.naturalWidth) return null;
+      const sxScale = bgImg.naturalWidth / LayoutMod.WORLD_W;
+      const syScale = bgImg.naturalHeight / LayoutMod.WORLD_H;
+      const list = [];
+      for (let i = 0; i < TREE_CANOPIES.length; i++) {
+        const c = TREE_CANOPIES[i];
+        const off = document.createElement("canvas");
+        off.width = c.w;
+        off.height = c.h;
+        const octx = off.getContext("2d");
+        octx.drawImage(
+          bgImg,
+          c.x * sxScale,
+          c.y * syScale,
+          c.w * sxScale,
+          c.h * syScale,
+          0,
+          0,
+          c.w,
+          c.h
+        );
+        // Soft elliptical radial feather mask so moving canopy blends seamlessly into painted backdrop
+        octx.globalCompositeOperation = "destination-in";
+        octx.save();
+        octx.translate(c.w * 0.5, c.h * 0.5);
+        octx.scale(1, c.h / c.w);
+        const rad = c.w * 0.5;
+        const mask = octx.createRadialGradient(0, 0, rad * 0.38, 0, 0, rad);
+        mask.addColorStop(0, "rgba(0,0,0,0.92)");
+        mask.addColorStop(0.66, "rgba(0,0,0,0.62)");
+        mask.addColorStop(1, "rgba(0,0,0,0)");
+        octx.fillStyle = mask;
+        octx.fillRect(-rad, -rad, rad * 2, rad * 2);
+        octx.restore();
+        octx.globalCompositeOperation = "source-over";
+        list.push(off);
+      }
+      return list;
+    }
+
+    function ensureTreeCanopySprites(isNight) {
+      const bgImg = assets.getImage(isNight ? "backdrop-night" : "backdrop-day");
+      if (!bgImg) return null;
+      if (isNight) {
+        if (!treeCanopySpritesNight || treeCanopyNightRev !== backdropImgRev) {
+          treeCanopySpritesNight = buildTreeCanopySprites(bgImg);
+          treeCanopyNightRev = backdropImgRev;
+        }
+        return treeCanopySpritesNight;
+      }
+      if (!treeCanopySpritesDay || treeCanopyDayRev !== backdropImgRev) {
+        treeCanopySpritesDay = buildTreeCanopySprites(bgImg);
+        treeCanopyDayRev = backdropImgRev;
+      }
+      return treeCanopySpritesDay;
+    }
+
+    // Pre-baked multi-variant painterly watercolor cloud sprites (4 organic shapes x 6 weather/time palettes)
+    // Lazy-cached once per palette mode: zero hard outlines, zero overlapping dark rings, zero per-frame gradients!
+    const CLOUD_PALETTES = {
+      day:      { rim: [255, 253, 245], body: [244, 247, 244], shade: [194, 212, 224] },
+      dawn:     { rim: [255, 238, 224], body: [248, 212, 198], shade: [180, 178, 206] },
+      dusk:     { rim: [255, 226, 178], body: [246, 188, 148], shade: [164, 140, 168] },
+      overcast: { rim: [232, 238, 244], body: [198, 208, 218], shade: [152, 166, 182] },
+      storm:    { rim: [192, 204, 216], body: [138, 152, 168], shade: [94, 108, 126] },
+      night:    { rim: [188, 214, 244], body: [112, 146, 188], shade: [58, 86, 126] },
+    };
+    const CLOUD_SHAPES = [
+      // Variant 0: Asymmetric sunlit meadow cumulus (taller left-center crown, soft trailing right tail)
+      {
+        base: [
+          [92, 82, 68, 22], [164, 80, 96, 26], [238, 84, 72, 20], [134, 74, 76, 24], [202, 76, 70, 22],
+        ],
+        body: [
+          [78, 76, 52, 24], [122, 58, 62, 34], [156, 46, 54, 34], [198, 58, 56, 30],
+          [242, 70, 50, 22], [282, 80, 38, 16], [104, 72, 46, 22], [178, 68, 66, 24],
+        ],
+        rim: [
+          [116, 48, 42, 22], [150, 36, 44, 24], [188, 48, 38, 20], [82, 64, 32, 16], [228, 60, 32, 15],
+        ],
+      },
+      // Variant 1: Broad horizon cumulus bank (sits naturally behind distant mountain ridges)
+      {
+        base: [
+          [82, 86, 68, 20], [154, 84, 92, 24], [228, 84, 92, 24], [292, 88, 58, 18], [188, 78, 118, 22],
+        ],
+        body: [
+          [74, 78, 48, 22], [116, 66, 54, 28], [164, 58, 62, 30], [216, 62, 58, 28],
+          [264, 68, 52, 24], [304, 80, 36, 16], [142, 74, 64, 22], [238, 74, 60, 22],
+        ],
+        rim: [
+          [110, 58, 36, 18], [158, 48, 44, 21], [210, 52, 40, 19], [256, 58, 34, 16],
+        ],
+      },
+      // Variant 2: High-altitude stretched watercolor cirrus/altostratus veil
+      {
+        base: [
+          [96, 74, 76, 14], [180, 72, 108, 16], [264, 76, 72, 13],
+        ],
+        body: [
+          [70, 72, 56, 13], [126, 64, 68, 17], [184, 60, 74, 18], [240, 66, 66, 16], [294, 74, 48, 12],
+        ],
+        rim: [
+          [120, 58, 48, 12], [176, 52, 54, 14], [230, 58, 46, 12],
+        ],
+      },
+      // Variant 3: Soft compact billowing puff cluster (asymmetric right-rising peak)
+      {
+        base: [
+          [104, 84, 62, 20], [176, 82, 84, 24], [244, 84, 64, 20], [192, 74, 72, 22],
+        ],
+        body: [
+          [92, 76, 46, 20], [138, 66, 52, 28], [184, 54, 58, 32], [224, 46, 52, 32],
+          [262, 66, 46, 24], [160, 72, 58, 22], [214, 68, 54, 24],
+        ],
+        rim: [
+          [134, 56, 34, 18], [178, 44, 40, 22], [218, 36, 38, 22], [252, 56, 30, 16],
+        ],
+      },
+    ];
+    const cloudSpriteBank = new Map();
+
+    const INK_CLOUD_PALETTES = {
+      day:      { rim: [255, 254, 249], body: [249, 247, 239], shade: [132, 158, 162] },
+      dawn:     { rim: [255, 242, 228], body: [244, 218, 202], shade: [148, 154, 172] },
+      dusk:     { rim: [254, 230, 192], body: [236, 194, 158], shade: [136, 126, 144] },
+      overcast: { rim: [236, 236, 230], body: [186, 194, 196], shade: [118, 134, 142] },
+      storm:    { rim: [184, 192, 198], body: [118, 134, 146], shade: [70, 86, 102] },
+      night:    { rim: [194, 216, 236], body: [110, 140, 172], shade: [52, 74, 104] },
+    };
+    // Elongated poetic horizontal scroll-painting mist ribbons for shanshui skin
+    const INK_CLOUD_SHAPES = [
+      {
+        base: [[82, 74, 80, 16], [176, 76, 118, 18], [268, 78, 78, 15]],
+        body: [[66, 68, 62, 14], [132, 60, 82, 20], [202, 56, 86, 20], [274, 66, 68, 15], [312, 74, 44, 11]],
+        rim:  [[124, 54, 54, 12], [192, 50, 62, 13], [254, 58, 48, 11]],
+      },
+      {
+        base: [[96, 80, 92, 15], [196, 80, 126, 17], [286, 82, 68, 13]],
+        body: [[84, 74, 68, 14], [156, 66, 88, 18], [234, 68, 86, 17], [294, 74, 54, 12]],
+        rim:  [[148, 60, 62, 11], [224, 62, 58, 11]],
+      },
+      {
+        base: [[90, 68, 86, 11], [186, 66, 122, 12], [278, 70, 76, 10]],
+        body: [[68, 64, 64, 10], [142, 58, 88, 13], [220, 60, 90, 13], [292, 66, 56, 9]],
+        rim:  [[136, 54, 58, 9], [212, 54, 60, 9]],
+      },
+      {
+        base: [[102, 78, 76, 16], [190, 74, 102, 19], [264, 78, 72, 15]],
+        body: [[88, 72, 58, 15], [152, 62, 74, 19], [218, 54, 76, 21], [278, 68, 56, 14]],
+        rim:  [[146, 56, 48, 12], [212, 48, 54, 13], [264, 60, 42, 10]],
+      },
+    ];
+
+    function makePainterlyCloudSprite(mode, variantIdx, style) {
+      if (typeof document === "undefined") return null;
+      const isInk = style === "ink";
+      const shapes = isInk ? INK_CLOUD_SHAPES : CLOUD_SHAPES;
+      const palettes = isInk ? INK_CLOUD_PALETTES : CLOUD_PALETTES;
+      const vIdx = ((variantIdx || 0) % shapes.length + shapes.length) % shapes.length;
+      const pal = palettes[mode] || palettes.day;
+      const shape = shapes[vIdx];
+      const c = document.createElement("canvas");
+      c.width = 360;
+      c.height = 124;
+      const g = c.getContext("2d");
+
+      const drawWashPuff = (px, py, rx, ry, rgb, peakA) => {
+        g.save();
+        g.translate(px, py);
+        g.scale(1, ry / rx);
+        const grad = g.createRadialGradient(0, 0, rx * 0.05, 0, 0, rx);
+        grad.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${peakA.toFixed(3)})`);
+        grad.addColorStop(0.42, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${(peakA * 0.72).toFixed(3)})`);
+        grad.addColorStop(0.75, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${(peakA * 0.24).toFixed(3)})`);
+        grad.addColorStop(1, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0)`);
+        g.fillStyle = grad;
+        g.beginPath();
+        g.arc(0, 0, rx, 0, Math.PI * 2);
+        g.fill();
+        g.restore();
+      };
+
+      // Pass 1: Soft cool underside wash (gentle volume, zero dark outline)
+      for (let i = 0; i < shape.base.length; i++) {
+        const [px, py, rx, ry] = shape.base[i];
+        drawWashPuff(px + 2, py + 5, rx * 1.12, ry * 1.08, pal.shade, isInk ? 0.36 : 0.26);
+      }
+      // Pass 2: Luminous midtone body lobes
+      for (let i = 0; i < shape.body.length; i++) {
+        const [px, py, rx, ry] = shape.body[i];
+        drawWashPuff(px, py, rx, ry, pal.body, isInk ? 0.44 : 0.42);
+      }
+      // Pass 3: Directional upper-left sunlit / moonlit crown highlights
+      for (let i = 0; i < shape.rim.length; i++) {
+        const [px, py, rx, ry] = shape.rim[i];
+        drawWashPuff(px - 3, py - 2, rx, ry, pal.rim, isInk ? 0.56 : 0.46);
+      }
+      // Pass 4: Atmospheric horizon base melt (softly dissolves bottom edge into sky haze)
+      g.save();
+      g.globalCompositeOperation = "destination-out";
+      const fadeG = g.createLinearGradient(0, 86, 0, 122);
+      fadeG.addColorStop(0, "rgba(0,0,0,0)");
+      fadeG.addColorStop(0.65, "rgba(0,0,0,0.45)");
+      fadeG.addColorStop(1, "rgba(0,0,0,0.96)");
+      g.fillStyle = fadeG;
+      g.fillRect(0, 86, c.width, 38);
+      g.restore();
+
+      return c;
+    }
+
+    const CARTOON_CLOUD_PALETTES = {
+      day:      { body: "#ffffff", shade: "#d8f0ff", stroke: "rgba(92, 166, 218, 0.56)" },
+      dawn:     { body: "#fff4eb", shade: "#ffd5c4", stroke: "rgba(182, 128, 134, 0.48)" },
+      dusk:     { body: "#ffedd6", shade: "#f4bd96", stroke: "rgba(176, 114, 96, 0.48)" },
+      overcast: { body: "#eef3f8", shade: "#c5d4e2", stroke: "rgba(116, 138, 162, 0.50)" },
+      storm:    { body: "#c4d0dc", shade: "#8b9db0", stroke: "rgba(74, 90, 110, 0.52)" },
+      night:    { body: "rgba(164, 198, 236, 0.88)", shade: "rgba(102, 136, 184, 0.85)", stroke: "rgba(74, 108, 158, 0.45)" },
+    };
+    const CARTOON_CLOUD_SHAPES = [
+      // Plump fluffy 2D cel-shaded anime cumulus cloud variants
+      [
+        [98, 76, 42, 26], [148, 60, 50, 34], [208, 58, 52, 36], [262, 74, 42, 26],
+        [178, 78, 86, 22],
+      ],
+      [
+        [106, 78, 38, 24], [156, 56, 54, 38], [218, 64, 46, 30], [266, 78, 36, 22],
+        [182, 80, 82, 20],
+      ],
+      [
+        [114, 76, 34, 22], [164, 62, 46, 30], [214, 58, 44, 30], [254, 74, 34, 22],
+        [184, 78, 72, 18],
+      ],
+      [
+        [92, 78, 38, 22], [142, 66, 46, 28], [198, 56, 52, 34], [252, 68, 44, 26], [286, 78, 30, 18],
+        [188, 80, 96, 19],
+      ],
+    ];
+
+    function makeCartoonCloudSprite(mode, variantIdx) {
+      if (typeof document === "undefined") return null;
+      const pal = CARTOON_CLOUD_PALETTES[mode] || CARTOON_CLOUD_PALETTES.day;
+      const vIdx = ((variantIdx || 0) % CARTOON_CLOUD_SHAPES.length + CARTOON_CLOUD_SHAPES.length) % CARTOON_CLOUD_SHAPES.length;
+      const puffs = CARTOON_CLOUD_SHAPES[vIdx];
+      const c = document.createElement("canvas");
+      c.width = 360;
+      c.height = 124;
+      const g = c.getContext("2d");
+
+      // Pass 1: Crisp soft cartoon outer outline silhouette (stroke expanded around union of puffs)
+      g.fillStyle = pal.stroke;
+      for (let i = 0; i < puffs.length; i++) {
+        const [px, py, rx, ry] = puffs[i];
+        g.beginPath();
+        g.ellipse(px, py, rx + 2.4, ry + 2.4, 0, 0, Math.PI * 2);
+        g.fill();
+      }
+      // Pass 2: Cel-shaded cool sky-blue underside shadow fill
+      g.fillStyle = pal.shade;
+      for (let i = 0; i < puffs.length; i++) {
+        const [px, py, rx, ry] = puffs[i];
+        g.beginPath();
+        g.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
+        g.fill();
+      }
+      // Pass 3: Bright crisp sunlit cloud body offset slightly up-left for clean 2-tone cel shading
+      g.fillStyle = pal.body;
+      for (let i = 0; i < puffs.length; i++) {
+        const [px, py, rx, ry] = puffs[i];
+        g.beginPath();
+        g.ellipse(px - 2, py - 5, rx * 0.94, ry * 0.86, 0, 0, Math.PI * 2);
+        g.fill();
+      }
+      // Flatten cartoon cloud bottom softly along horizon base
+      g.save();
+      g.globalCompositeOperation = "destination-out";
+      const cutG = g.createLinearGradient(0, 92, 0, 108);
+      cutG.addColorStop(0, "rgba(0,0,0,0)");
+      cutG.addColorStop(0.55, "rgba(0,0,0,0.65)");
+      cutG.addColorStop(1, "rgba(0,0,0,1)");
+      g.fillStyle = cutG;
+      g.fillRect(0, 92, c.width, 32);
+      g.restore();
+
+      return c;
+    }
+
+    function getCloudSpriteSet(mode, style) {
+      const m = CLOUD_PALETTES[mode] ? mode : "day";
+      const st = style === "ink" ? "ink" : (style === "cartoon" ? "cartoon" : "watercolor");
+      const key = `${st}|${m}`;
+      let set = cloudSpriteBank.get(key);
+      if (!set) {
+        if (st === "cartoon") {
+          set = CARTOON_CLOUD_SHAPES.map((_, idx) => makeCartoonCloudSprite(m, idx));
+        } else {
+          const shapes = st === "ink" ? INK_CLOUD_SHAPES : CLOUD_SHAPES;
+          set = shapes.map((_, idx) => makePainterlyCloudSprite(m, idx, st));
+        }
+        cloudSpriteBank.set(key, set);
+      }
+      return set;
+    }
+
+    function resolveCloudPaletteMode(wState) {
+      if (wState.condition === "rain" || wState.condition === "thunderstorm") return "storm";
+      if (wState.nightAlpha > 0.5) return "night";
+      if (wState.condition === "overcast") return "overcast";
+      if (wState.period === "dawn") return "dawn";
+      if (wState.period === "dusk") return "dusk";
+      return "day";
+    }
+
+    // Pre-baked fine-brushstroke watercolor leafy bough sprigs (zero cartoon blobs; matches hand-painted backdrop!)
+    function makeTreeBoughSprite(variant, isNight) {
+      if (typeof document === "undefined") return null;
+      const c = document.createElement("canvas");
+      c.width = 164;
+      c.height = 114;
+      const g = c.getContext("2d");
+      const cols = isNight
+        ? ["#182f28", "#224136", "#2f5647", "#3f6c5a", "#52826f"]
+        : ["#395426", "#4c6d31", "#65893d", "#80a24a", "#9cb959"];
+      const twigCol = isNight ? "rgba(38, 34, 28, 0.72)" : "rgba(86, 64, 42, 0.72)";
+
+      // Deterministic pseudo-random helper so foliage brushwork is natural & repeatable
+      let seed = (variant + 1) * 9301 + (isNight ? 49297 : 233);
+      const rand = () => {
+        seed = (seed * 16807) % 2147483647;
+        return (seed - 1) / 2147483646;
+      };
+
+      // Delicate tapering branch twig
+      g.strokeStyle = twigCol;
+      g.lineWidth = 2.4;
+      g.lineCap = "round";
+      g.beginPath();
+      if (variant === 0) {
+        g.moveTo(22, 16);
+        g.quadraticCurveTo(72, 26, 134, 62);
+        g.moveTo(64, 30);
+        g.quadraticCurveTo(92, 54, 118, 76);
+      } else if (variant === 1) {
+        g.moveTo(142, 16);
+        g.quadraticCurveTo(92, 26, 30, 62);
+        g.moveTo(100, 30);
+        g.quadraticCurveTo(72, 54, 46, 76);
+      } else {
+        g.moveTo(82, 102);
+        g.quadraticCurveTo(79, 68, 82, 30);
+        g.moveTo(81, 74);
+        g.quadraticCurveTo(58, 56, 42, 48);
+        g.moveTo(81, 68);
+        g.quadraticCurveTo(106, 52, 122, 44);
+      }
+      g.stroke();
+
+      // Anchor sub-clusters along twigs, filled with fine individual leaf brushstrokes
+      const hubs = variant === 0
+        ? [[48, 28, 22], [78, 40, 26], [112, 54, 24], [134, 66, 18], [86, 60, 20], [112, 74, 18]]
+        : variant === 1
+          ? [[116, 28, 22], [86, 40, 26], [52, 54, 24], [30, 66, 18], [78, 60, 20], [52, 74, 18]]
+          : [[82, 34, 24], [56, 48, 22], [108, 46, 22], [82, 56, 24], [44, 62, 18], [120, 60, 18]];
+
+      // Pass 1: soft shadowed depth leaves
+      for (let h = 0; h < hubs.length; h++) {
+        const [hx, hy, hr] = hubs[h];
+        for (let k = 0; k < 14; k++) {
+          const ang = rand() * Math.PI * 2;
+          const dist = Math.pow(rand(), 0.65) * hr;
+          const lx = hx + Math.cos(ang) * dist;
+          const ly = hy + Math.sin(ang) * dist * 0.78;
+          const rx = 5.0 + rand() * 5.2;
+          const ry = 2.6 + rand() * 2.5;
+          const rot = (rand() - 0.5) * 1.4;
+          const colIdx = ly < hy - 4 ? (2 + Math.floor(rand() * 3)) : Math.floor(rand() * 3);
+          g.fillStyle = cols[colIdx];
+          g.globalAlpha = 0.68 + rand() * 0.28;
+          g.beginPath();
+          g.ellipse(lx, ly, rx, ry, rot, 0, Math.PI * 2);
+          g.fill();
+        }
+      }
+      g.globalAlpha = 1;
+      return c;
+    }
+    const treeBoughsDay = [0, 1, 2].map((v) => makeTreeBoughSprite(v, false));
+    const treeBoughsNight = [0, 1, 2].map((v) => makeTreeBoughSprite(v, true));
+
+    // Pre-baked Chinese calligraphic pine-needle fans & bamboo leaf sprays for shanshui skin
+    function makeShanshuiBoughSprite(variant, isNight) {
+      if (typeof document === "undefined") return null;
+      const c = document.createElement("canvas");
+      c.width = 164;
+      c.height = 114;
+      const g = c.getContext("2d");
+      const cols = isNight
+        ? ["#162b27", "#203d36", "#2c5147", "#3d6659", "#4f7a6c"]
+        : ["#2e4535", "#3f5b43", "#527051", "#68855f", "#7d996d"];
+      const branchCol = isNight ? "rgba(32, 34, 32, 0.78)" : "rgba(62, 54, 44, 0.78)";
+
+      let seed = (variant + 7) * 7919 + (isNight ? 31337 : 101);
+      const rand = () => {
+        seed = (seed * 16807) % 2147483647;
+        return (seed - 1) / 2147483646;
+      };
+
+      g.strokeStyle = branchCol;
+      g.lineCap = "round";
+
+      if (variant === 2) {
+        // Slender upright Chinese bamboo culms + calligraphic pointed bamboo leaf sprays (墨竹)
+        g.lineWidth = 2.0;
+        g.beginPath();
+        g.moveTo(82, 106); g.quadraticCurveTo(79, 68, 84, 24);
+        g.moveTo(74, 104); g.quadraticCurveTo(64, 70, 56, 36);
+        g.moveTo(90, 102); g.quadraticCurveTo(102, 72, 114, 42);
+        g.stroke();
+
+        const clusters = [[82, 30], [60, 44], [108, 46], [76, 56], [96, 62], [50, 62]];
+        for (let ci = 0; ci < clusters.length; ci++) {
+          const [cx, cy] = clusters[ci];
+          for (let k = 0; k < 5; k++) {
+            const ang = -2.4 + k * 0.52 + (rand() - 0.5) * 0.25;
+            const len = 14 + rand() * 11;
+            const wid = 2.3 + rand() * 1.1;
+            g.save();
+            g.translate(cx, cy);
+            g.rotate(ang);
+            g.fillStyle = cols[Math.floor(rand() * cols.length)];
+            g.globalAlpha = 0.72 + rand() * 0.24;
+            g.beginPath();
+            g.moveTo(0, 0);
+            g.quadraticCurveTo(len * 0.45, -wid, len, 0);
+            g.quadraticCurveTo(len * 0.45, wid, 0, 0);
+            g.closePath();
+            g.fill();
+            g.restore();
+          }
+        }
+      } else {
+        // Gnarled Chinese pine bough + radiating pine needle fan clusters (苍松)
+        g.lineWidth = 2.6;
+        g.beginPath();
+        if (variant === 0) {
+          g.moveTo(18, 18); g.quadraticCurveTo(68, 30, 132, 54);
+          g.moveTo(64, 32); g.quadraticCurveTo(96, 52, 122, 72);
+        } else {
+          g.moveTo(146, 18); g.quadraticCurveTo(96, 30, 32, 54);
+          g.moveTo(100, 32); g.quadraticCurveTo(68, 52, 42, 72);
+        }
+        g.stroke();
+
+        const fans = variant === 0
+          ? [[52, 28, 22], [84, 38, 25], [116, 48, 22], [92, 56, 20], [122, 68, 18]]
+          : [[112, 28, 22], [80, 38, 25], [48, 48, 22], [72, 56, 20], [42, 68, 18]];
+        for (let fi = 0; fi < fans.length; fi++) {
+          const [fx, fy, fr] = fans[fi];
+          for (let n = 0; n < 13; n++) {
+            const ang = -Math.PI * 0.92 + (n / 12) * Math.PI * 0.84 + (rand() - 0.5) * 0.08;
+            const len = fr * (0.72 + rand() * 0.42);
+            g.strokeStyle = cols[Math.floor(rand() * cols.length)];
+            g.globalAlpha = 0.72 + rand() * 0.25;
+            g.lineWidth = 1.5;
+            g.beginPath();
+            g.moveTo(fx, fy);
+            g.lineTo(fx + Math.cos(ang) * len, fy + Math.sin(ang) * len * 0.72);
+            g.stroke();
+          }
+        }
+      }
+      g.globalAlpha = 1;
+      return c;
+    }
+    const shanshuiBoughsDay = [0, 1, 2].map((v) => makeShanshuiBoughSprite(v, false));
+    const shanshuiBoughsNight = [0, 1, 2].map((v) => makeShanshuiBoughSprite(v, true));
+
+    // Silhouette-aligned Chinese pine & bamboo boughs matching shanshui backdrop framing
+    const SHANSHUI_TREE_BOUGHS = [
+      // Top-left gnarled pine overhanging boughs
+      { x: 108, y: 12,  scale: 1.18, variant: 0, pivotOx: 18,  pivotOy: 18,  phase: 0.3, freqMul: 0.90, ampMul: 1.10 },
+      { x: 256, y: 14,  scale: 1.08, variant: 0, pivotOx: 18,  pivotOy: 18,  phase: 1.5, freqMul: 1.02, ampMul: 1.18 },
+      { x: 382, y: 24,  scale: 0.92, variant: 0, pivotOx: 18,  pivotOy: 18,  phase: 2.7, freqMul: 1.12, ampMul: 1.22 },
+      // Bamboo grove swaying right behind scholar's pavilion (x~670..755, y~240..390)
+      { x: 678, y: 365, scale: 0.92, variant: 2, pivotOx: 82,  pivotOy: 106, phase: 0.9, freqMul: 1.18, ampMul: 1.24 },
+      { x: 740, y: 382, scale: 0.86, variant: 2, pivotOx: 82,  pivotOy: 106, phase: 2.3, freqMul: 1.24, ampMul: 1.28 },
+      // Left edge bamboo/shrub
+      { x: 96,  y: 386, scale: 0.88, variant: 2, pivotOx: 82,  pivotOy: 106, phase: 1.6, freqMul: 1.10, ampMul: 1.06 },
+      // Top-right overhanging pine boughs
+      { x: 1682, y: 16, scale: 1.14, variant: 1, pivotOx: 146, pivotOy: 18,  phase: 1.8, freqMul: 1.00, ampMul: 1.16 },
+      { x: 1812, y: 44, scale: 1.18, variant: 1, pivotOx: 146, pivotOy: 18,  phase: 3.1, freqMul: 0.92, ampMul: 1.12 },
+      // Bottom-right ink bamboo/shrub fronds
+      { x: 1806, y: 956, scale: 1.00, variant: 2, pivotOx: 82, pivotOy: 106, phase: 4.5, freqMul: 1.18, ampMul: 1.18 },
+    ];
+
+    // Silhouette-aligned leafy tree boughs (root/branch-anchored so tips visibly sway against sky & edges!)
+    const TREE_BOUGHS = [
+      // Top-left oak overhanging boughs (variant 0: pivot at top-left (22, 16))
+      { x: 112, y: 12,  scale: 1.22, variant: 0, pivotOx: 22,  pivotOy: 16,  phase: 0.3, freqMul: 0.92, ampMul: 1.15 },
+      { x: 256, y: 4,   scale: 1.14, variant: 0, pivotOx: 22,  pivotOy: 16,  phase: 1.5, freqMul: 1.06, ampMul: 1.22 },
+      { x: 382, y: -4,  scale: 0.96, variant: 0, pivotOx: 22,  pivotOy: 16,  phase: 2.7, freqMul: 1.14, ampMul: 1.28 },
+      // Left sapling / bush crown sprigs (variant 2: pivot at bottom-center (82, 102))
+      { x: 92,  y: 355, scale: 0.95, variant: 2, pivotOx: 82,  pivotOy: 102, phase: 0.9, freqMul: 1.08, ampMul: 1.05 },
+      { x: 152, y: 448, scale: 0.84, variant: 2, pivotOx: 82,  pivotOy: 102, phase: 2.2, freqMul: 1.18, ampMul: 1.12 },
+      // Mid-left oak behind barn
+      { x: 696, y: 318, scale: 0.82, variant: 2, pivotOx: 82,  pivotOy: 102, phase: 3.9, freqMul: 0.95, ampMul: 0.92 },
+      // Right large oak crown outer silhouette boughs (high contrast against sky!)
+      { x: 1538, y: 235, scale: 0.96, variant: 2, pivotOx: 82,  pivotOy: 102, phase: 1.1, freqMul: 0.90, ampMul: 1.08 },
+      { x: 1618, y: 196, scale: 1.08, variant: 2, pivotOx: 82,  pivotOy: 102, phase: 2.4, freqMul: 0.98, ampMul: 1.16 },
+      { x: 1694, y: 256, scale: 0.94, variant: 2, pivotOx: 82,  pivotOy: 102, phase: 3.7, freqMul: 1.05, ampMul: 1.12 },
+      // Top-right overhanging boughs (variant 1: pivot at top-right (142, 16))
+      { x: 1678, y: 10,  scale: 1.16, variant: 1, pivotOx: 142, pivotOy: 16,  phase: 1.8, freqMul: 1.04, ampMul: 1.22 },
+      { x: 1812, y: 42,  scale: 1.22, variant: 1, pivotOx: 142, pivotOy: 16,  phase: 3.1, freqMul: 0.94, ampMul: 1.15 },
+      // Bottom-right foreground shrub fronds
+      { x: 1806, y: 952, scale: 1.05, variant: 2, pivotOx: 82,  pivotOy: 102, phase: 4.5, freqMul: 1.16, ampMul: 1.18 },
+    ];
+
     // Atmospheric sky & weather layer state (deterministic, zero per-frame allocations)
     let cloudDriftClock = 0;
+    let lastCloudDir = 1;
+    let lastFirstCloudX = 0;
+    let lastVisibleCloudCount = 0;
+    let lastTreeSampleAngleDeg = 0;
+    let lastVisibleTreeBoughCount = 0;
     let lightningFlash = 0;
     let lightningNextAt = 4.5;
+    // Multi-depth parallax sky clouds: far horizon banks tuck naturally BEHIND distant mountain ridges,
+    // while upper cumulus & wispy veils glide calmly across the open sky and behind oak/pine silhouettes.
     const SKY_CLOUDS = [
-      { x: 180,  y: 78,  w: 230, h: 48, speed: 7.5,  minCover: 0.18, alpha: 0.48 },
-      { x: 640,  y: 112, w: 280, h: 56, speed: 5.8,  minCover: 0.22, alpha: 0.52 },
-      { x: 1160, y: 70,  w: 250, h: 52, speed: 8.4,  minCover: 0.18, alpha: 0.46 },
-      { x: 1620, y: 128, w: 300, h: 60, speed: 6.4,  minCover: 0.32, alpha: 0.56 },
-      { x: 420,  y: 158, w: 340, h: 64, speed: 9.2,  minCover: 0.52, alpha: 0.62 },
-      { x: 960,  y: 146, w: 370, h: 68, speed: 7.0,  minCover: 0.62, alpha: 0.66 },
-      { x: 1460, y: 174, w: 350, h: 66, speed: 8.1,  minCover: 0.72, alpha: 0.68 },
+      // Far horizon ridge banks (low altitude, slow atmospheric parallax, bottom tucked behind mountains)
+      { x: 540,  y: 256, w: 460, h: 146, speed: 7.4,  minCover: 0.08, alpha: 0.76, variant: 1 },
+      { x: 1220, y: 244, w: 440, h: 138, speed: 6.8,  minCover: 0.12, alpha: 0.72, variant: 3 },
+      { x: 1860, y: 264, w: 480, h: 148, speed: 7.9,  minCover: 0.34, alpha: 0.78, variant: 1 },
+      // Mid-sky billowing cumulus
+      { x: 340,  y: 158, w: 360, h: 126, speed: 11.4, minCover: 0.10, alpha: 0.80, variant: 0 },
+      { x: 1080, y: 128, w: 390, h: 134, speed: 10.2, minCover: 0.14, alpha: 0.82, variant: 3 },
+      { x: 1680, y: 166, w: 370, h: 124, speed: 12.1, minCover: 0.38, alpha: 0.80, variant: 0 },
+      // High-altitude airy watercolor wisps & overcast fill
+      { x: 760,  y: 78,  w: 360, h: 92,  speed: 14.8, minCover: 0.18, alpha: 0.62, variant: 2 },
+      { x: 1480, y: 88,  w: 380, h: 96,  speed: 13.6, minCover: 0.48, alpha: 0.66, variant: 2 },
+      { x: 140,  y: 104, w: 410, h: 132, speed: 12.8, minCover: 0.62, alpha: 0.78, variant: 1 },
     ];
     const NIGHT_STARS = [
       [118, 46, 1.3, 0.4], [244, 82, 1.1, 1.6], [342, 34, 1.5, 2.8], [478, 66, 1.0, 0.9],
@@ -436,6 +1295,7 @@
       worldBackdropCacheKey = "";
       backdropCacheKey = "";
       minimapBgKey = "";
+      skyFgCacheReady = false;
       backdropCacheInvalidations++;
     }
 
@@ -485,12 +1345,50 @@
     }
 
     const assets = SpritesMod.createAssetBank((key) => {
-      if (key === "backdrop-day" || key === "backdrop-night") {
+      if (
+        key === "__skin__" ||
+        key === "backdrop-day" ||
+        key === "backdrop-night" ||
+        key === "backdrop-fg-mask-day" ||
+        key === "backdrop-fg-mask-night"
+      ) {
         backdropImgRev++;
         invalidateBackdropCache();
       }
       renderOnce();
-    });
+    }, skinId);
+
+    function getSkinScene() {
+      const cfg = (assets && typeof assets.getSkinConfig === "function")
+        ? assets.getSkinConfig()
+        : (SpritesMod && typeof SpritesMod.getSkinConfig === "function" ? SpritesMod.getSkinConfig(skinId) : null);
+      return (cfg && cfg.scene) || null;
+    }
+
+    function setSkin(nextSkinId, opts) {
+      const resolved = SpritesMod && typeof SpritesMod.resolveSkinId === "function"
+        ? SpritesMod.resolveSkinId(nextSkinId)
+        : (nextSkinId || "pasture");
+      const force = Boolean(opts && opts.force);
+      if (!force && resolved === skinId) return skinId;
+      skinId = resolved;
+      plaqueCache.clear();
+      pillCache.clear();
+      bubbleCache.clear();
+      treeCanopySpritesDay = null;
+      treeCanopySpritesNight = null;
+      treeCanopyDayRev = -1;
+      treeCanopyNightRev = -1;
+      if (assets && typeof assets.setSkin === "function") {
+        assets.setSkin(skinId, { force });
+      }
+      backdropImgRev++;
+      invalidateBackdropCache();
+      // Force an immediate synchronous paint (even during 0fps input pause or eco mode) for zero-lag hot-swap!
+      drawFrame();
+      if (!isInputPaused()) renderOnce();
+      return skinId;
+    }
 
     function bumpHighFps(ms) {
       highFpsUntil = Math.max(highFpsUntil, performance.now() + (ms || 1100));
@@ -731,12 +1629,30 @@
       const val = Boolean(next);
       if (effectsEnabled === val) return effectsEnabled;
       effectsEnabled = val;
-      if (!effectsEnabled) {
+      if (!isWindAnimActive()) {
         for (let i = 0; i < MAX_PARTICLES; i++) particles[i].active = false;
       }
       invalidateBackdropCache();
       renderOnce();
       return effectsEnabled;
+    }
+
+    function setReducedMotion(next) {
+      const val = Boolean(next);
+      if (reducedMotion === val) return reducedMotion;
+      reducedMotion = val;
+      if (!isWindAnimActive()) {
+        for (let i = 0; i < MAX_PARTICLES; i++) particles[i].active = false;
+      }
+      invalidateBackdropCache();
+      renderOnce();
+      return reducedMotion;
+    }
+
+    function setWindOverride(kmh, opts) {
+      weather.setWindOverride(kmh);
+      applyAtmosphereChange(Boolean(opts && opts.snap));
+      return weather.getWindOverride();
     }
 
     function setLabelsHidden(next) {
@@ -843,18 +1759,32 @@
         }
       }
 
-      if (modeChanged && layout && Array.isArray(layout.sheepNodes)) {
-        // When switching Topic <-> Machine view, re-anchor sheep cleanly to their new camp positions so each camp is immediately crisp
+      if (layout && Array.isArray(layout.sheepNodes)) {
         for (const sn of layout.sheepNodes) {
           const m = sheepMotion.get(sn.key);
-          if (m) {
-            m.x = sn.x;
-            m.y = sn.y;
-            m.tx = sn.x;
-            m.ty = sn.y;
+          if (!m) continue;
+          const prevCustom = Boolean(m._customPlaced);
+          const nextCustom = Boolean(sn.customPlaced);
+          const customMoved = nextCustom && (
+            Math.abs((m._customX ?? sn.homeX) - sn.homeX) > 0.5 ||
+            Math.abs((m._customY ?? sn.homeY) - sn.homeY) > 0.5
+          );
+          if (modeChanged || (prevCustom !== nextCustom) || customMoved) {
+            if (modeChanged || nextCustom || sn.state === "scheduled") {
+              m.x = sn.homeX;
+              m.y = sn.homeY;
+            }
+            m.tx = sn.homeX;
+            m.ty = sn.homeY;
+            m.vx = 0;
+            m.vy = 0;
+            bumpHighFps(900);
           }
+          m._customPlaced = nextCustom;
+          m._customX = nextCustom ? sn.homeX : null;
+          m._customY = nextCustom ? sn.homeY : null;
         }
-        bumpHighFps(1100);
+        if (modeChanged) bumpHighFps(1100);
       }
       if (onWeatherChange) onWeatherChange(weather.step(0.016, getWeatherContext()));
       if (isInputPaused()) {
@@ -916,10 +1846,11 @@
     }
 
     function needsContinuousAnim() {
+      if (isGamePlaying()) return true;
       const ws = weather.getState();
       if (ws.transitioning) return true;
-      if (!effectsEnabled) {
-        // Eco mode: 0fps when no entity is actively moving (preserves core Collie <-> Sheep choreography!)
+      if (!isWindAnimActive()) {
+        // Eco mode / prefers-reduced-motion: 0fps when no entity is actively moving (preserves core Collie <-> Sheep choreography!)
         if (workingSheepNodes.length > 0 || collie.moving || collieRouterTopicKey || collieBriefEvent) return true;
         if (layout && layout.sheepNodes.some((sn) => sn.topic && sn.topic.routerBusy)) return true;
         if (whistleRally && whistleRally.active) return true;
@@ -928,6 +1859,7 @@
         return false;
       }
       if (ws.ambientAnimated) return true;
+      if (Number(ws.windmillSpeedMul || 0) > 0.04 || Number(ws.grassAmp || 0) > 0.08) return true;
       if (!model) return false;
       if (layout && layout.sheepNodes && layout.sheepNodes.length > 0) return true;
       if (layout && layout.peerNodes && layout.peerNodes.some((p) => p.online)) return true;
@@ -943,26 +1875,31 @@
       const ry = sn.roamRy || 42;
       const ws = weather.getState();
       const isRain = ws.resolved === "rain" || ws.resolved === "thunderstorm" || ws.condition === "rain" || ws.condition === "thunderstorm";
-      const baseX = isRain ? (sn.homeX + (1520 - sn.homeX) * 0.14) : sn.homeX;
+      const baseX = (isRain && !sn.customPlaced) ? (sn.homeX + (1520 - sn.homeX) * 0.14) : sn.homeX;
       const baseY = sn.homeY;
-      // Pick a genuinely distinct 2D point while staying inside the sheep's depth band
+      // Pick a genuinely distinct 2D point while staying inside the sheep's depth band (or around its custom-placed home spot)
       for (let attempt = 0; attempt < 5; attempt++) {
         const ang = Math.random() * Math.PI * 2;
         const rad = 0.45 + Math.random() * 0.55;
+        let tx = baseX + Math.cos(ang) * rx * rad;
         let ty = baseY + Math.sin(ang) * ry * rad;
-        if (sn.depthBand) ty = clamp(ty, sn.depthBand[0], sn.depthBand[1]);
-        const cand = LayoutMod.resolveCollision(
-          baseX + Math.cos(ang) * rx * rad,
-          ty,
-          36
-        );
-        if (Math.hypot(cand.x - m.x, cand.y - m.y) > 28) return cand;
+        if (sn.depthBand && !sn.customPlaced) ty = clamp(ty, sn.depthBand[0], sn.depthBand[1]);
+        const cand = sn.customPlaced && typeof LayoutMod.clampTopicDropPosition === "function"
+          ? LayoutMod.clampTopicDropPosition(tx, ty)
+          : LayoutMod.resolveCollision(tx, ty, 36);
+        if (Math.hypot(cand.x - m.x, cand.y - m.y) > 22) return cand;
       }
-      return LayoutMod.resolveCollision(baseX, baseY, 36);
+      return sn.customPlaced && typeof LayoutMod.clampTopicDropPosition === "function"
+        ? LayoutMod.clampTopicDropPosition(baseX, baseY)
+        : LayoutMod.resolveCollision(baseX, baseY, 36);
     }
 
     function updateSimulation(dt) {
+      const wasTransitioning = weather.getState().transitioning;
       const wState = weather.step(dt, getWeatherContext());
+      if (wasTransitioning && !wState.transitioning && onWeatherChange) {
+        onWeatherChange(wState);
+      }
       camera.step(dt);
 
       // Advance Whistle Rally timer & petting hop arcs
@@ -996,11 +1933,17 @@
         if (animClock >= bv.until) entityBubbles.delete(bk);
       }
 
-      // Windmill blade rotation & cloud drift linked to WeatherEngine windSpeed (paused in Eco Mode)
-      if (effectsEnabled) {
-        const baseSpeed = (model?.counts?.timers > 0) ? 0.62 : 0.16;
-        windmillAngle = (windmillAngle + dt * baseSpeed * wState.windmillSpeedMul) % (Math.PI * 2);
-        cloudDriftClock += dt * Math.max(0.35, Number(wState.cloudDriftMul || wState.windSpeed || 1));
+      // Unified Wind Coupling: phase-continuous windmill, grass/flowers, trees & cloud drift (cleanly paused in Eco Mode / reduced motion)
+      if (isWindAnimActive()) {
+        const baseSpeed = (model?.counts?.timers > 0) ? 0.56 : 0.42;
+        const wmVel = baseSpeed * Math.max(0, Number(wState.windmillSpeedMul || 0));
+        lastWindVelocity = wmVel;
+        windmillAngle = (windmillAngle + dt * wmVel) % (Math.PI * 2);
+        grassSwayPhase = (grassSwayPhase + dt * Math.max(0.35, Number(wState.grassFreq || 0.85)) * 1.45) % (Math.PI * 200);
+        treeSwayPhase = (treeSwayPhase + dt * Math.max(0.45, Number(wState.treeFreq || 0.75)) * 1.55) % (Math.PI * 200);
+        const isStormDir = wState.condition === "rain" || wState.condition === "thunderstorm" || wState.condition === "snow";
+        lastCloudDir = isStormDir ? -1 : 1;
+        cloudDriftClock += dt * lastCloudDir * Math.max(0.30, Number(wState.cloudDriftMul || wState.windSpeed || 1));
 
         // Restrained occasional distant sky flash during thunderstorm
         if (wState.lightningEnabled) {
@@ -1015,7 +1958,32 @@
           lightningFlash = Math.max(0, lightningFlash - dt * 4.0);
         }
       } else {
+        lastWindVelocity = 0;
         lightningFlash = 0;
+      }
+
+      // Game Mode pure-frontend isolation: step game simulation without mutating real collie/sheep/peer states
+      if (isGameActive()) {
+        const liveSheep = (isGameOverlay() && layout && Array.isArray(layout.sheepNodes))
+          ? layout.sheepNodes.map((sn) => {
+              const m = sheepMotion.get(sn.key) || sn;
+              return {
+                key: sn.key,
+                title: sn.title,
+                x: m.x,
+                y: m.y,
+                dir: m.dir || sn.dir || "SE",
+                behavior: m.behavior || "graze",
+                phase: Number.isFinite(m.phase) ? m.phase : sn.phase,
+                scale: LayoutMod.depthScale(m.y),
+                state: sn.state,
+              };
+            })
+          : null;
+        if (typeof gameBridge.step === "function") {
+          gameBridge.step(dt, { weather: wState, animClock, effectsEnabled, liveSheep });
+        }
+        return;
       }
 
       // Update Collie ↔ Sheep live business choreography (priority: routerBusy > start/complete > attention > idle patrol/home)
@@ -1077,8 +2045,8 @@
               collie.followTopicKey = pick.topicKey;
               collie.followSide = collie.x <= tm.x ? -1 : 1;
             }
-            // Stand beside sheep (extra clearance for attention sheep so overhead ! flag stays 100% unobstructed!)
-            const beside = pickStandBeside(tm.x, tm.y, targetSn?.scale || 0.9, pick.mode === "attention" ? 112 : 100);
+            // Stand beside sheep with comfortable clearance so the overhead pill and `!` badge stay unobstructed
+            const beside = pickStandBeside(tm.x, tm.y, targetSn?.scale || 0.9, pick.mode === "attention" ? 108 : 100);
             collie.tx = beside.x;
             collie.ty = beside.y;
             targetVx = Number(tm.vx || 0);
@@ -1141,7 +2109,7 @@
 
         // Update 4-state sheep behavior (distinct visual role + minimal CPU):
         //  - scheduled: STRICTLY curled-up sleeping in place (nap, 0 movement, 0 gait, never sleepwalks!)
-        //  - attention: stationary alert at home spot facing Collie & waving amber flag
+        //  - attention: stationary alert at home spot facing Collie with `!` corner badge
         //  - idle: stationary peaceful grazing in place (gentle head-nod chew, no wandering!)
         //  - working: lively 4-direction roaming across sunlit meadow!
         const isRallying = Boolean(whistleRally && whistleRally.active);
@@ -1202,7 +2170,7 @@
               m.behavior = sn.state === "attention" ? "attention" : "idle";
             }
           } else if (sn.state === "attention") {
-            // Stand alertly at home spot, turning front-3/4 toward Collie & raising amber flag!
+            // Stand alertly at home spot, turning front-3/4 toward Collie (pending `!` badge sits on pill corner)
             const dxH = sn.homeX - m.x;
             const dyH = sn.homeY - m.y;
             if (Math.hypot(dxH, dyH) > 8) {
@@ -1401,8 +2369,8 @@
         }
       }
 
-      // Living Weather Ecosystem Particles (disabled in Eco Mode; strictly capped <= 40 active eco particles, zero GC)
-      if (!effectsEnabled) {
+      // Living Weather Ecosystem Particles (disabled in Eco Mode / reduced motion; strictly capped <= 40 active eco particles, zero GC)
+      if (!isWindAnimActive()) {
         for (let i = 0; i < MAX_PARTICLES; i++) particles[i].active = false;
         return;
       }
@@ -1599,6 +2567,35 @@
         }
       }
 
+      // Sparse wind-blown leaves / grass wisps ONLY during strong wind (windKmh >= 20, strictly capped <= 6!)
+      const leafRate = Number(wState.leafRate || 0);
+      if (leafRate > 0.05 && ecoCount < CreaturesMod.MAX_ECO_PARTICLES) {
+        const maxLeaves = Math.min(6, Math.max(1, Math.round(leafRate * 6)));
+        if (countKind("leaf") < maxLeaves && Math.random() < dt * (0.65 + leafRate * 1.4)) {
+          const isStormDir = wState.condition === "rain" || wState.condition === "thunderstorm" || wState.condition === "snow";
+          const dir = isStormDir ? -1 : 1;
+          const isNightLeaf = wState.nightAlpha > 0.5;
+          const isBambooLeaf = getSkinScene()?.leafStyle === "bamboo";
+          const leafColors = isBambooLeaf
+            ? (isNightLeaf
+              ? ["rgba(62, 102, 88, 0.78)", "rgba(84, 124, 108, 0.72)"]
+              : ["rgba(62, 96, 68, 0.84)", "rgba(92, 122, 82, 0.78)", "rgba(138, 126, 78, 0.74)"])
+            : (isNightLeaf
+              ? ["rgba(84, 128, 96, 0.72)", "rgba(104, 146, 110, 0.66)"]
+              : ["rgba(116, 156, 68, 0.80)", "rgba(154, 178, 76, 0.74)", "rgba(182, 152, 74, 0.72)"]);
+          spawnParticle(
+            "leaf",
+            dir > 0 ? (-20 + Math.random() * 240) : (LayoutMod.WORLD_W - 240 + Math.random() * 260),
+            110 + Math.random() * 520,
+            dir * (88 + Math.random() * 72) * Math.max(1, wState.windSpeed * 0.72),
+            18 + Math.random() * 24,
+            5.2 + Math.random() * 3.2,
+            leafColors[Math.floor(Math.random() * leafColors.length)],
+            (isBambooLeaf ? 5.2 : 3.6) + Math.random() * 1.6
+          );
+        }
+      }
+
       // Advance fixed particle pool
       for (let i = 0; i < MAX_PARTICLES; i++) {
         const p = particles[i];
@@ -1641,6 +2638,10 @@
           p.y += p.vy * dt;
           p.vx *= Math.pow(0.90, dt * 6);
           p.vy += 12 * dt; // gentle float up then slow hover
+        } else if (p.kind === "leaf") {
+          p.x += (p.vx + Math.sin(animClock * 2.6 + p.phase) * 28) * dt;
+          p.y += (p.vy + Math.cos(animClock * 3.2 + p.phase) * 18) * dt;
+          if (p.x < -140 || p.x > LayoutMod.WORLD_W + 140 || p.y > 1070) p.active = false;
         } else {
           p.x += p.vx * dt;
           p.y += (p.vy + Math.sin(animClock * 1.2 + p.phase) * 8) * dt;
@@ -1736,7 +2737,34 @@
       const naBucket = Math.round(clamp(wState.nightAlpha, 0, 1) * 100);
       const fgBucket = Math.round(clamp(wState.fogAlpha || 0, 0, 1) * 50);
       const frBucket = Math.round(clamp(wState.frostAlpha || 0, 0, 1) * 50);
-      return `${naBucket}|${wState.resolved}|${wState.period || "day"}|${wState.condition || "clear"}|${fgBucket}|${frBucket}|${backdropImgRev}|${effectsEnabled ? 1 : 0}`;
+      return `${skinId}|${naBucket}|${wState.resolved}|${wState.period || "day"}|${wState.condition || "clear"}|${fgBucket}|${frBucket}|${backdropImgRev}|${effectsEnabled ? 1 : 0}`;
+    }
+
+    function rebuildSkyForegroundCache(wState) {
+      if (!skyFgCache || !skyFgCacheCtx || !worldBackdropCache) {
+        skyFgCacheReady = false;
+        return false;
+      }
+      const isNight = wState.nightAlpha > 0.5;
+      const maskImg = assets.getImage(isNight ? "backdrop-fg-mask-night" : "backdrop-fg-mask-day")
+        || assets.getImage(isNight ? "backdrop-fg-mask-day" : "backdrop-fg-mask-night");
+      if (!maskImg) {
+        skyFgCacheReady = false;
+        return false;
+      }
+      skyFgCacheCtx.setTransform(1, 0, 0, 1, 0, 0);
+      skyFgCacheCtx.globalCompositeOperation = "source-over";
+      skyFgCacheCtx.clearRect(0, 0, WORLD_CACHE_W, SKY_OCCLUSION_MASK_H);
+      skyFgCacheCtx.drawImage(
+        worldBackdropCache,
+        0, 0, WORLD_CACHE_W, SKY_OCCLUSION_MASK_H,
+        0, 0, WORLD_CACHE_W, SKY_OCCLUSION_MASK_H
+      );
+      skyFgCacheCtx.globalCompositeOperation = "destination-in";
+      skyFgCacheCtx.drawImage(maskImg, 0, 0, WORLD_CACHE_W, SKY_OCCLUSION_MASK_H);
+      skyFgCacheCtx.globalCompositeOperation = "source-over";
+      skyFgCacheReady = true;
+      return true;
     }
 
     function ensureWorldBackdropCache(wState) {
@@ -1751,6 +2779,7 @@
       drawBackdropLayer(worldBackdropCacheCtx, wState);
       drawWeatherLayer(worldBackdropCacheCtx, wState);
       worldBackdropCacheKey = nextKey;
+      rebuildSkyForegroundCache(wState);
       return true;
     }
 
@@ -1766,7 +2795,10 @@
         backdropCache.height = canvas.height;
       }
       backdropCacheCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      backdropCacheCtx.fillStyle = wState.nightAlpha > 0.5 ? "#0d1620" : "#5c7d4d";
+      const scBg = getSkinScene();
+      backdropCacheCtx.fillStyle = wState.nightAlpha > 0.5
+        ? ((scBg && scBg.nightBgFallback) || "#0d1620")
+        : ((scBg && scBg.dayBgFallback) || "#5c7d4d");
       backdropCacheCtx.fillRect(0, 0, viewW, viewH);
       backdropCacheCtx.save();
       camera.applyTransform(backdropCacheCtx);
@@ -1910,7 +2942,31 @@
     }
 
     /* ---------------- Layer 3: Aligned Landmarks ---------------- */
+    function drawWindmillBlades(wState) {
+      const wm = layout.windmill;
+      const wmOverride = getSkinScene()?.windmillHub;
+      const hubX = wmOverride ? wmOverride.hubX : wm.hubX;
+      const hubY = wmOverride ? wmOverride.hubY : wm.hubY;
+      const bSize = wmOverride ? wmOverride.bladeSize : wm.bladeSize;
+      const isNightWm = wState.nightAlpha > 0.5;
+      const bladesImg = isNightWm && typeof assets.getBakedImage === "function"
+        ? assets.getBakedImage("windmill-blades", "brightness(0.72) saturate(0.84)", false)
+        : assets.getImage("windmill-blades");
+      if (bladesImg) {
+        ctx.save();
+        ctx.translate(hubX, hubY);
+        ctx.rotate(windmillAngle);
+        ctx.globalAlpha = isNightWm ? 0.92 : 1.0;
+        ctx.drawImage(bladesImg, -bSize / 2, -bSize / 2, bSize, bSize);
+        ctx.restore();
+      }
+    }
+
     function drawLandmarksLayer(pal, wState) {
+      if (isGameSandbox()) {
+        drawWindmillBlades(wState);
+        return;
+      }
       const store = global.ColliePastureStore;
       const nowPerf = performance.now();
 
@@ -1951,7 +3007,9 @@
         ctx.arc(cx0 + 13, cy0 + 17, 4, 0, Math.PI * 2);
         ctx.fill();
 
-        const siloMain = tok && tok.todayTokens ? `粮仓 · 今日 ${store.formatTokenShort(tok.todayTokens)}` : "粮仓 · Token 产量";
+        const lbls = getSkinScene()?.labels;
+        const siloTag = (lbls && lbls.siloCard) || "粮仓";
+        const siloMain = tok && tok.todayTokens ? `${siloTag} · 今日 ${store.formatTokenShort(tok.todayTokens)}` : `${siloTag} · Token 产量`;
         const siloSub = tok && tok.weekTokens ? `7d ${store.formatTokenShort(tok.weekTokens)}${tok.peakWindow ? " · 峰 " + tok.peakWindow : ""}` : "点击查看 24h 火力与复盘";
         ctx.fillStyle = pal.plaqueText;
         ctx.font = `700 13px ${FONT_SANS}`;
@@ -2039,8 +3097,11 @@
         const p5 = q?.available && q.w5h ? clamp(Number(q.w5h.remaining_pct || 0), 0, 100) : null;
         const p7 = q?.available && q.w7d ? clamp(Number(q.w7d.remaining_pct || 0), 0, 100) : null;
         const hasBars = Boolean(q?.available && (p5 !== null || p7 !== null));
-        const cardW = 232;
-        const cardH = hasBars ? (isLowQuota ? 78 : 64) : 40;
+        const costDisp = q?.costDisplay && q.costDisplay.visible ? q.costDisplay : null;
+        const hasCostLine = Boolean(costDisp);
+        const cardW = 256;
+        const baseH = hasBars ? (isLowQuota ? 78 : 64) : 40;
+        const cardH = baseH + (hasCostLine ? 19 : 0);
         const px0 = clamp(tr.badgeX - cardW / 2, 16, LayoutMod.WORLD_W - cardW - 16);
         const py0 = tr.y - cardH - 8;
 
@@ -2057,19 +3118,30 @@
         ctx.arc(px0 + 13, py0 + 18, 4, 0, Math.PI * 2);
         ctx.fill();
 
+        const provTag = q?.available && q.primaryShortName ? q.primaryShortName : "";
+        const troughTag = (getSkinScene()?.labels?.troughCard) || "狗粮";
         const qText = q?.available
-          ? `狗粮 · 5h ${p5 !== null ? Math.round(p5) + "%" : "--"} · 7d ${p7 !== null ? Math.round(p7) + "%" : "--"}`
-          : "狗粮 · 额度未接";
+          ? `${provTag ? provTag + " · " : troughTag + " · "}5h ${p5 !== null ? Math.round(p5) + "%" : "--"} · 7d ${p7 !== null ? Math.round(p7) + "%" : "--"}`
+          : `${troughTag} · 额度未接`;
         ctx.fillStyle = pal.plaqueText;
-        ctx.font = `700 12.5px ${FONT_SANS}`;
+        ctx.font = `700 12px ${FONT_SANS}`;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(qText, px0 + 23, py0 + 18);
+        const maxTitleW = cardW - 56;
+        let drawnTitle = qText;
+        if (ctx.measureText(drawnTitle).width > maxTitleW) {
+          while (drawnTitle.length > 6 && ctx.measureText(drawnTitle + "…").width > maxTitleW) {
+            drawnTitle = drawnTitle.slice(0, -1);
+          }
+          drawnTitle += "…";
+        }
+        ctx.fillText(drawnTitle, px0 + 23, py0 + 18);
 
+        let nextRowY = py0 + 42;
         if (hasBars) {
           const barColorFor = (pct) => (pct < 20 ? "#de544c" : pct < 50 ? "#e39a2a" : "#3ea36a");
           const halfW = (cardW - 30) / 2;
-          const barRowY = py0 + 42;
+          const barRowY = nextRowY;
           const drawMiniBar = (bx, label, pct) => {
             ctx.fillStyle = pal.plaqueSub;
             ctx.font = `700 10px ${FONT_MONO}`;
@@ -2091,12 +3163,24 @@
           };
           drawMiniBar(px0 + 12, "5h", p5);
           drawMiniBar(px0 + 18 + halfW, "7d", p7);
+          nextRowY = py0 + 62;
           if (isLowQuota) {
             ctx.fillStyle = pal.danger;
             ctx.font = `600 10.5px ${FONT_SANS}`;
             ctx.textAlign = "left";
-            ctx.fillText("余量偏低，请注意补充", px0 + 12, py0 + 64);
+            ctx.fillText("余量偏低，请注意补充", px0 + 12, nextRowY);
+            nextRowY += 16;
           }
+        }
+        if (hasCostLine) {
+          const costLine = costDisp.hidden
+            ? "费用 · 已隐藏"
+            : `费用 · ${costDisp.text}`;
+          ctx.fillStyle = pal.plaqueSub;
+          ctx.font = `600 10.5px ${FONT_MONO}`;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText(costLine, px0 + 12, hasBars ? nextRowY + 2 : py0 + 42);
         }
         ctx.restore();
 
@@ -2108,13 +3192,19 @@
 
       // 3. Windmill Tower + Exact-Hub Rotating Blades (pure scenic decoration: no plaque, no hover ring, no click/tooltip!)
       const wm = layout.windmill;
-      const bladesImg = assets.getImage("windmill-blades");
+      const wmOverride = getSkinScene()?.windmillHub;
+      const hubX = wmOverride ? wmOverride.hubX : wm.hubX;
+      const hubY = wmOverride ? wmOverride.hubY : wm.hubY;
+      const bSize = wmOverride ? wmOverride.bladeSize : wm.bladeSize;
+      const isNightWm = wState.nightAlpha > 0.5;
+      const bladesImg = isNightWm && typeof assets.getBakedImage === "function"
+        ? assets.getBakedImage("windmill-blades", "brightness(0.72) saturate(0.84)", false)
+        : assets.getImage("windmill-blades");
       if (bladesImg) {
-        const bSize = wm.bladeSize;
         ctx.save();
-        ctx.translate(wm.hubX, wm.hubY);
+        ctx.translate(hubX, hubY);
         ctx.rotate(windmillAngle);
-        ctx.globalAlpha = wState.nightAlpha > 0.5 ? 0.88 : 1.0;
+        ctx.globalAlpha = isNightWm ? 0.92 : 1.0;
         ctx.drawImage(bladesImg, -bSize / 2, -bSize / 2, bSize, bSize);
         ctx.restore();
       }
@@ -2162,18 +3252,24 @@
             showClock: false,
             isSelected: false,
             isHovered: false,
+            topicKey: `barn-preview-${i}`,
           });
         }
       }
-      drawWorldPlaque(
-        barn.roofSignX,
-        barn.roofSignY,
-        isDragActive ? (isDragOverBarn ? "✓ 松手收进羊圈" : "拖到这里收进羊圈") : `羊圈 · ${barnCount}`,
-        isDragActive ? `当前已收纳 ${barnCount} 个话题` : null,
-        isDragActive ? pal.amber : (barnCount > 0 ? pal.ok : pal.plaqueSub),
-        pal,
-        { fontSize: 13, subSize: 11, highlight: barnHover || isDragActive }
-      );
+      const barnLbls = getSkinScene()?.labels;
+      const barnName = (barnLbls && barnLbls.barn) || "羊圈";
+      const hideBarnSignForHerding = isGameOverlay() && typeof gameBridge?.renderBackground === "function";
+      if (!hideBarnSignForHerding) {
+        drawWorldPlaque(
+          barn.roofSignX,
+          barn.roofSignY,
+          isDragActive ? (isDragOverBarn ? ((barnLbls && barnLbls.barnDropHover) || "✓ 松手收进羊圈") : ((barnLbls && barnLbls.barnDropHint) || "拖到这里收进羊圈")) : `${barnName} · ${barnCount}`,
+          isDragActive ? `当前已收纳 ${barnCount} 个话题` : null,
+          isDragActive ? pal.amber : (barnCount > 0 ? pal.ok : pal.plaqueSub),
+          pal,
+          { fontSize: 13, subSize: 11, highlight: barnHover || isDragActive }
+        );
+      }
     }
 
     /* ---------------- Layer 4 Helpers: Grounded Entities ---------------- */
@@ -2267,7 +3363,10 @@
       const isAttn = mb.attentionCount > 0;
       const isReview = !isAttn && mb.reviewCount > 0;
       const spriteKey = isAttn ? "mailbox-up" : "mailbox-down";
-      const img = assets.getImage(spriteKey);
+      const isNightMb = weather.getState().nightAlpha > 0.5;
+      const img = isNightMb && typeof assets.getBakedImage === "function"
+        ? assets.getBakedImage(spriteKey, "none", true)
+        : assets.getImage(spriteKey);
       const meta = SpritesMod.SPRITE_META[spriteKey];
       const sc = LayoutMod.depthScale(mb.footY);
       const h = meta.baseHeight * sc;
@@ -2335,10 +3434,11 @@
 
       const mbHover = hoveredTarget && hoveredTarget.kind === "mailbox";
       if (mbHover || isAttn) {
+        const mbLabel = (getSkinScene()?.labels?.mailbox) || "路边信箱";
         const mbPlaque = drawWorldPlaque(
           mb.footX,
           mb.footY + 18,
-          isAttn ? `待拍板 · ${mb.attentionCount}` : isReview ? `待阅 · ${mb.reviewCount}` : "路边信箱",
+          isAttn ? `待拍板 · ${mb.attentionCount}` : isReview ? `待阅 · ${mb.reviewCount}` : mbLabel,
           null,
           isAttn ? pal.amber : isReview ? pal.sched : pal.plaqueSub,
           pal,
@@ -2513,18 +3613,28 @@
      * - 4-direction articulated quadruped gait + grounded dual contact shadow + ankle grass
      * - Cached overhead concise Topic Title pill + compact ×N badge (parallel Agents or multiple timers)
      */
-    function drawSheepEntity(sn, pal) {
+    function drawSheepEntity(sn, pal, gameOv) {
       const topic = sn.topic;
-      const m = sheepMotion.get(sn.key) || {
+      const baseM = sheepMotion.get(sn.key) || {
         x: sn.x, y: sn.y, dir: sn.dir || "SE", gaitPhase: sn.phase, behavior: sn.state === "scheduled" ? "nap" : sn.state === "idle" ? "lie" : sn.state === "attention" ? "attention" : "trot", phase: sn.phase,
       };
+      const m = gameOv
+        ? {
+            x: Number.isFinite(gameOv.x) ? gameOv.x : baseM.x,
+            y: Number.isFinite(gameOv.y) ? gameOv.y : baseM.y,
+            dir: gameOv.dir || baseM.dir,
+            gaitPhase: Number.isFinite(gameOv.gaitPhase) ? gameOv.gaitPhase : baseM.gaitPhase,
+            behavior: gameOv.pose || baseM.behavior,
+            phase: baseM.phase,
+          }
+        : baseM;
       const matched = matchesTopicFilter(topic);
       const sc = LayoutMod.depthScale(m.y);
       const wState = weather.getState();
 
-      const isBeingDragged = Boolean(sheepDrag && sheepDrag.active && sheepDrag.key === sn.key);
+      const isBeingDragged = !gameOv && Boolean(sheepDrag && sheepDrag.active && sheepDrag.key === sn.key);
       const isSelected = selectedTarget && (selectedTarget.kind === "topic" || selectedTarget.kind === "pen") && selectedTarget.id === sn.key;
-      const isHovered = !isBeingDragged && hoveredTarget && hoveredTarget.kind === "topic" && hoveredTarget.id === sn.key;
+      const isHovered = !gameOv && !isBeingDragged && hoveredTarget && hoveredTarget.kind === "topic" && hoveredTarget.id === sn.key;
       const sheepAlpha = computeSheepRenderAlpha({ isBeingDragged, matched });
       lastRenderedSheepStates.set(sn.key, {
         key: sn.key,
@@ -2535,7 +3645,7 @@
         isBeingDragged,
       });
 
-      const hopY = getHopOffset(sn.key);
+      const hopY = (gameOv && Number.isFinite(gameOv.hopY)) ? gameOv.hopY : getHopOffset(sn.key);
       let geom = { topY: m.y - 80 * sc, width: 88 * sc, height: 84 * sc };
       let showPill = false;
       let pillX = m.x - 54;
@@ -2545,6 +3655,32 @@
       ctx.save();
       try {
         ctx.globalAlpha = sheepAlpha;
+
+        // Subtle game-mode ground aura for agile (golden) or sleeping nap (cool blue) real topic sheep
+        if (gameOv) {
+          if (gameOv.kind === "agile") {
+            ctx.save();
+            ctx.strokeStyle = "rgba(245, 168, 36, 0.76)";
+            ctx.fillStyle = "rgba(255, 204, 72, 0.16)";
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.ellipse(m.x, m.y, 34 * sc, 11 * sc, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          } else if (gameOv.asleep) {
+            ctx.save();
+            ctx.strokeStyle = "rgba(96, 152, 204, 0.65)";
+            ctx.fillStyle = "rgba(116, 174, 224, 0.14)";
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([4, 4]);
+            ctx.beginPath();
+            ctx.ellipse(m.x, m.y, 35 * sc, 11 * sc, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
 
         // Warm spotlight ring when matching an active HUD search query or 4-state filter pill!
         if (effectsEnabled && (searchQuery || filterState) && matched && CreaturesMod) {
@@ -2582,7 +3718,7 @@
           y: m.y + hopY,
           scale: sc,
           dir: m.dir,
-          pose: sn.state === "scheduled" ? "nap" : m.behavior,
+          pose: gameOv ? m.behavior : (sn.state === "scheduled" ? "nap" : m.behavior),
           gaitFrame: m.gaitPhase,
           clock: animClock,
           phase: m.phase,
@@ -2593,6 +3729,7 @@
           isSelected,
           isHovered: effectsEnabled && isHovered,
           selectRingColor: pal.selectRing,
+          topicKey: sn.key,
         });
 
         // Working activity micro-bubble (animated 3-dot pulse floating softly beside working sheep)
@@ -2659,19 +3796,24 @@
         pillX = m.x - pillW / 2;
         pillY = geom.topY - pillH - 8 * sc;
 
-        const bubble = entityBubbles.get(sn.key);
+        const bubble = (gameOv && gameOv.callout)
+          ? { text: gameOv.callout, accent: gameOv.calloutColor || pal.amber, until: animClock + 1 }
+          : entityBubbles.get(sn.key);
         showPill = !labelsHidden || isHovered || isSelected || Boolean(searchQuery && matched);
         const unreadCnt = Number(topic.unreadCount || 0);
+        const hasPending = sn.state === "attention" || Number(topic.attentionTotal || 0) > 0;
         const pillPriority = (isHovered || isSelected || Boolean(searchQuery && matched))
           ? 100
-          : (sn.state === "attention" || sn.state === "working" || unreadCnt > 0)
-            ? 85
-            : sn.state === "scheduled"
-              ? 50
-              : 20;
+          : hasPending
+            ? 90
+            : (sn.state === "working" || unreadCnt > 0)
+              ? 85
+              : sn.state === "scheduled"
+                ? 50
+                : 20;
         const pillAlpha = !matched
           ? 0.24
-          : (isDenseMeadow && sn.state === "idle" && !isHovered && !isSelected && unreadCnt === 0)
+          : (isDenseMeadow && sn.state === "idle" && !isHovered && !isSelected && unreadCnt === 0 && !hasPending)
             ? 0.88
             : 1;
         if (!isBeingDragged && showPill) {
@@ -2692,36 +3834,20 @@
             stateDotColor,
             alpha: pillAlpha,
             unreadCount: unreadCnt,
+            hasPending,
             sprite,
             bubble: (bubble && animClock < bubble.until) ? bubble : null,
           });
         } else if (!isBeingDragged && !showPill) {
-          // Labels hidden: preserve compact unread red badge above the sheep's head so new updates are never missed!
-          if (unreadCnt > 0) {
-            const ux = m.x + 20 * sc;
-            const uy = geom.topY + 2 * sc;
-            ctx.save();
-            ctx.fillStyle = "#e5484d";
-            ctx.strokeStyle = "#ffffff";
-            ctx.lineWidth = 1.8;
-            if (unreadCnt === 1) {
-              ctx.beginPath();
-              ctx.arc(ux, uy, 5.4, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.stroke();
-            } else {
-              const uLabel = unreadCnt > 9 ? "9+" : String(unreadCnt);
-              const uw = uLabel.length > 1 ? 20 : 16;
-              roundRect(ctx, ux - uw / 2, uy - 8, uw, 16, 8);
-              ctx.fill();
-              ctx.stroke();
-              ctx.fillStyle = "#ffffff";
-              ctx.font = `700 10px ${FONT_MONO}`;
-              ctx.textAlign = "center";
-              ctx.textBaseline = "middle";
-              ctx.fillText(uLabel, ux, uy + 0.5);
-            }
-            ctx.restore();
+          // Labels hidden: preserve compact pending `!` & unread badges above the sheep's head so alerts are never missed!
+          if (hasPending || unreadCnt > 0) {
+            drawTopicCornerBadges(ctx, {
+              anchorX: m.x + 20 * sc,
+              anchorY: geom.topY + 2 * sc,
+              hasPending,
+              unreadCount: unreadCnt,
+              pal,
+            });
           }
           if (bubble && animClock < bubble.until) {
             drawSpeechBubble(m.x, geom.topY - 8 * sc, bubble.text, bubble.accent, pal);
@@ -2990,32 +4116,14 @@
               p.h + pPad * 2
             );
           }
-          if (p.kind === "topic" && p.unreadCount > 0) {
-            const bx = p.x + p.w - 3;
-            const by = p.y + 1;
-            ctx.save();
-            ctx.fillStyle = "#e5484d";
-            ctx.strokeStyle = "#ffffff";
-            ctx.lineWidth = 1.8;
-            if (p.unreadCount === 1) {
-              ctx.beginPath();
-              ctx.arc(bx, by, 5.4, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.stroke();
-            } else {
-              const label = p.unreadCount > 9 ? "9+" : String(p.unreadCount);
-              const bw = label.length > 1 ? 20 : 16;
-              const bh = 16;
-              roundRect(ctx, bx - bw / 2, by - bh / 2, bw, bh, 8);
-              ctx.fill();
-              ctx.stroke();
-              ctx.fillStyle = "#ffffff";
-              ctx.font = `700 10px ${FONT_MONO}`;
-              ctx.textAlign = "center";
-              ctx.textBaseline = "middle";
-              ctx.fillText(label, bx, by + 0.5);
-            }
-            ctx.restore();
+          if (p.kind === "topic" && (p.hasPending || p.unreadCount > 0)) {
+            drawTopicCornerBadges(ctx, {
+              anchorX: p.x + p.w - 3,
+              anchorY: p.y + 1,
+              hasPending: p.hasPending,
+              unreadCount: p.unreadCount,
+              pal,
+            });
           }
           if (p.bubble) {
             drawSpeechBubble(p.centerX, p.y - 8, p.bubble.text, p.bubble.accent, pal);
@@ -3053,8 +4161,9 @@
           }
         }
         if (mAlpha > 0.03 && moonGlowSprite) {
-          const mx = 1234;
-          const my = 108;
+          const moonPos = getSkinScene()?.moon || { x: 1234, y: 108 };
+          const mx = moonPos.x;
+          const my = moonPos.y;
           const breath = effectsEnabled ? (0.88 + 0.12 * Math.sin(animClock * 0.9)) : 0.92;
           ctx.globalCompositeOperation = "screen";
           ctx.globalAlpha = clamp(mAlpha * 0.36 * breath, 0, 0.42);
@@ -3064,35 +4173,61 @@
         ctx.restore();
       }
 
-      // 2. Soft watercolor-feathered drifting cloud wisps (zero hard ellipse borders!) modulated by cloudCover & real wind speed
-      const cover = Number(wState.cloudCover || 0);
-      if (effectsEnabled && cover > 0.22 && softMistSprite) {
-        const isDarkCloud = wState.condition === "rain" || wState.condition === "thunderstorm" || wState.condition === "overcast" || wState.nightAlpha > 0.5;
-        const isWarmCloud = !isDarkCloud && (wState.period === "dawn" || wState.period === "dusk");
-        const cloudSpr = isDarkCloud ? (darkCloudSprite || softMistSprite) : isWarmCloud ? (warmCloudSprite || softMistSprite) : softMistSprite;
-        const span = W + 560;
+      // 2. Multi-variant painterly/ink-wash drifting clouds placed STRICTLY BETWEEN the clean sky and the
+      //    pixel-accurate mountain/tree/windmill foreground occlusion matte (tucked behind distant ridges!).
+      //    In Eco Mode / reduced-motion, cloudDriftClock pauses cleanly while clouds remain softly parked.
+      const cover = Math.max(0.18, Number(wState.cloudCover || 0));
+      lastVisibleCloudCount = 0;
+      const cloudMode = resolveCloudPaletteMode(wState);
+      const cloudStyle = getSkinScene()?.cloudStyle || "watercolor";
+      const cloudSet = getCloudSpriteSet(cloudMode, cloudStyle);
+      if (cloudSet && cloudSet.length) {
+        const minSkyX = -260;
+        const maxSkyX = W + 260;
+        const span = maxSkyX - minSkyX;
+        const baseOpacity = cloudMode === "night"
+          ? 0.72
+          : cloudMode === "storm"
+            ? 0.84
+            : cloudMode === "overcast"
+              ? 0.86
+              : cloudMode === "dawn" || cloudMode === "dusk"
+                ? 0.80
+                : 0.86;
         ctx.save();
         for (let i = 0; i < SKY_CLOUDS.length; i++) {
           const cl = SKY_CLOUDS[i];
           if (cover < cl.minCover) continue;
-          const density = clamp((cover - cl.minCover + 0.24) / 0.56, 0.20, 1.0);
-          const cx = ((cl.x + cloudDriftClock * cl.speed) % span) - 280;
+          const spr = cloudSet[cl.variant % cloudSet.length] || softMistSprite;
+          if (!spr) continue;
+          const density = clamp((cover - cl.minCover + 0.36) / 0.54, 0.45, 1.0);
+          const offset = ((cl.x - minSkyX) + cloudDriftClock * cl.speed) % span;
+          const cx = minSkyX + (offset < 0 ? offset + span : offset);
           const cy = cl.y;
-          ctx.globalAlpha = clamp(cl.alpha * density * (isDarkCloud ? 0.85 : 0.65), 0, 0.64);
-          ctx.drawImage(cloudSpr, cx - cl.w * 0.72, cy - cl.h * 0.95, cl.w * 1.44, cl.h * 1.9);
-          ctx.drawImage(cloudSpr, cx - cl.w * 0.92, cy - cl.h * 0.55, cl.w * 0.95, cl.h * 1.35);
-          ctx.drawImage(cloudSpr, cx + cl.w * 0.05, cy - cl.h * 0.58, cl.w * 0.98, cl.h * 1.42);
+          if (lastVisibleCloudCount === 0) lastFirstCloudX = Number(cx.toFixed(2));
+          lastVisibleCloudCount++;
+          ctx.globalAlpha = clamp(cl.alpha * density * baseOpacity, 0.14, 0.90);
+          ctx.drawImage(spr, cx - cl.w * 0.5, cy - cl.h * 0.5, cl.w, cl.h);
         }
         ctx.restore();
       }
 
-      // 3. Restrained thunderstorm occasional sky flash (gentle cool-white upper sky pulse)
-      if (effectsEnabled && lightningFlash > 0.02) {
+      // 3. Restrained thunderstorm occasional sky flash (gentle cool-white upper sky pulse, behind mountains)
+      if (isWindAnimActive() && lightningFlash > 0.02) {
         const pulse = lightningFlash > 0.55 ? lightningFlash : lightningFlash * 0.55;
         ctx.save();
         ctx.fillStyle = `rgba(224, 238, 255, ${(clamp(pulse * 0.24, 0, 0.24)).toFixed(3)})`;
-        ctx.fillRect(0, 0, W, 420);
+        ctx.fillRect(0, 0, W, SKY_OCCLUSION_WORLD_H);
         ctx.restore();
+      }
+
+      // 4. Pixel-accurate foreground occlusion pass: distant mountain ridges, pine trees, oak canopies,
+      //    barn silo & windmill tower composite cleanly IN FRONT OF the clouds & lightning (single blit!).
+      if (!skyFgCacheReady) {
+        ensureWorldBackdropCache(wState);
+      }
+      if (skyFgCacheReady && skyFgCache) {
+        ctx.drawImage(skyFgCache, 0, 0, W, SKY_OCCLUSION_WORLD_H);
       }
     }
 
@@ -3104,7 +4239,7 @@
       ctx.save();
       for (let i = 0; i < FOG_BANDS.length; i++) {
         const fb = FOG_BANDS[i];
-        const drift = effectsEnabled ? cloudDriftClock * fb.speed : 0;
+        const drift = isWindAnimActive() ? cloudDriftClock * fb.speed : 0;
         const cx = ((fb.x + drift) % span) - 460;
         ctx.globalAlpha = clamp(fAlpha * fb.alpha, 0, 0.42);
         ctx.drawImage(softMistSprite, cx - fb.rx, fb.y - fb.ry, fb.rx * 2, fb.ry * 2);
@@ -3115,10 +4250,11 @@
     function drawNightLanternGlows(wState) {
       const lAlpha = Math.max(Number(wState.lanternAlpha || 0), wState.nightAlpha > 0.35 ? wState.nightAlpha : 0);
       if (!effectsEnabled || lAlpha < 0.12 || !lanternGlowSprite) return;
+      const lanterns = getSkinScene()?.lanterns || NIGHT_LANTERNS;
       ctx.save();
       ctx.globalCompositeOperation = "screen";
-      for (let i = 0; i < NIGHT_LANTERNS.length; i++) {
-        const l = NIGHT_LANTERNS[i];
+      for (let i = 0; i < lanterns.length; i++) {
+        const l = lanterns[i];
         const breath = 0.78 + 0.22 * Math.sin(animClock * 1.9 + l.phase);
         ctx.globalAlpha = clamp(lAlpha * 0.46 * breath, 0, 0.50);
         const rad = l.r * (0.94 + 0.08 * breath);
@@ -3127,8 +4263,120 @@
       ctx.restore();
     }
 
+    function drawWindTreesLayer(wState) {
+      lastVisibleTreeBoughCount = 0;
+      lastTreeSampleAngleDeg = 0;
+      if (!isWindAnimActive()) return;
+      const tAmp = Number(wState.treeAmp || 0);
+      const tLean = Number(wState.treeLean || 0);
+      if (tAmp < 0.015 && tLean < 0.015) return;
+      const isNight = wState.nightAlpha > 0.5;
+      const foliageStyle = getSkinScene()?.foliageStyle || "meadow";
+      if (foliageStyle === "none") return;
+      const isShanshui = foliageStyle === "shanshui";
+      const dir = (wState.condition === "rain" || wState.condition === "thunderstorm" || wState.condition === "snow") ? -1 : 1;
+
+      // 1. Subtle feathered backdrop canopy breathing behind outer leafy/pine boughs
+      const sprites = ensureTreeCanopySprites(isNight);
+      if (sprites && sprites.length) {
+        ctx.save();
+        for (let i = 0; i < TREE_CANOPIES.length; i++) {
+          const c = TREE_CANOPIES[i];
+          const spr = sprites[i];
+          if (!spr) continue;
+          const sway = Math.sin(treeSwayPhase * c.freqMul + c.phase) * 0.78 + Math.sin(treeSwayPhase * 0.55 + c.phase * 1.7) * 0.22;
+          const shearX = clamp(dir * (tLean * 0.16 + tAmp * 0.145 * sway) * c.ampMul, -0.24, 0.24);
+          ctx.save();
+          ctx.translate(c.pivotX, c.pivotY);
+          if (typeof ctx.transform === "function") ctx.transform(1, 0, shearX, 1, 0, 0);
+          else ctx.rotate(shearX * 0.45);
+          ctx.drawImage(spr, c.x - c.pivotX, c.y - c.pivotY, c.w, c.h);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
+      // 2. High-contrast pre-baked fine-brushstroke bough silhouettes (oak in pasture, pine & bamboo in shanshui)
+      const boughSprites = isShanshui
+        ? (isNight ? shanshuiBoughsNight : shanshuiBoughsDay)
+        : (isNight ? treeBoughsNight : treeBoughsDay);
+      const boughList = isShanshui ? SHANSHUI_TREE_BOUGHS : TREE_BOUGHS;
+      if (boughSprites && boughSprites.length) {
+        ctx.save();
+        ctx.globalAlpha = isNight ? 0.78 : (isShanshui ? 0.76 : 0.80);
+        for (let i = 0; i < boughList.length; i++) {
+          const b = boughList[i];
+          const spr = boughSprites[b.variant] || boughSprites[0];
+          if (!spr) continue;
+          const gust = Math.sin(treeSwayPhase * 0.68 - dir * b.x * 0.0028 + b.phase * 0.7);
+          const sway = Math.sin(treeSwayPhase * b.freqMul + b.phase) * 0.78 + gust * 0.22;
+          const rotRad = clamp(dir * (tLean * 0.12 + tAmp * 0.15 * sway) * b.ampMul, -0.32, 0.32);
+          const shearX = clamp(dir * (tLean * 0.14 + tAmp * 0.13 * sway) * b.ampMul, -0.25, 0.25);
+          if (i === 0) lastTreeSampleAngleDeg = Number((rotRad * 180 / Math.PI).toFixed(2));
+          lastVisibleTreeBoughCount++;
+          const w = spr.width * b.scale;
+          const h = spr.height * b.scale;
+          const ox = b.pivotOx * b.scale;
+          const oy = b.pivotOy * b.scale;
+          ctx.save();
+          ctx.translate(b.x, b.y);
+          ctx.rotate(rotRad);
+          if (typeof ctx.transform === "function") ctx.transform(1, 0, shearX, 1, 0, 0);
+          ctx.drawImage(spr, -ox, -oy, w, h);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+    }
+
+    function drawWindGrassLayer(wState, foregroundOnly) {
+      if (!isWindAnimActive()) return;
+      const gAmp = Number(wState.grassAmp || 0);
+      const gLean = Number(wState.grassLean || 0);
+      if (gAmp < 0.02 && gLean < 0.01) return;
+      const foliageStyle = getSkinScene()?.foliageStyle || "meadow";
+      if (foliageStyle === "none") return;
+      const isShanshui = foliageStyle === "shanshui";
+      const isCartoon = foliageStyle === "cartoon";
+      const sprites = isShanshui
+        ? (wState.nightAlpha > 0.5 ? shanshuiGrassNight : shanshuiGrassDay)
+        : isCartoon
+          ? (wState.nightAlpha > 0.5 ? cartoonGrassNight : cartoonGrassDay)
+          : (wState.nightAlpha > 0.5 ? grassSpritesNight : grassSpritesDay);
+      const dir = (wState.condition === "rain" || wState.condition === "thunderstorm" || wState.condition === "snow") ? -1 : 1;
+      ctx.save();
+      ctx.globalAlpha = isShanshui
+        ? (wState.nightAlpha > 0.5 ? 0.52 : 0.60)
+        : isCartoon
+          ? (wState.nightAlpha > 0.5 ? 0.58 : 0.68)
+          : (wState.nightAlpha > 0.5 ? 0.78 : 0.84);
+      for (let i = 0; i < GRASS_TUFTS.length; i++) {
+        const t = GRASS_TUFTS[i];
+        const isFg = t.y >= 950;
+        if (foregroundOnly !== isFg) continue;
+        const spr = sprites[t.kind] || sprites[0];
+        if (!spr) continue;
+        const w = spr.width * t.scale;
+        const h = spr.height * t.scale;
+        const gustWave = Math.sin(grassSwayPhase * 0.72 - dir * t.x * 0.0042 + t.phase * 0.6);
+        const sway = Math.sin(grassSwayPhase * t.freqMul + t.phase);
+        const shearX = clamp(
+          dir * (gLean * 0.24 * t.leanMul + gAmp * (0.16 * sway + 0.055 * gustWave) * t.leanMul),
+          -0.42,
+          0.42
+        );
+        ctx.save();
+        ctx.translate(t.x, t.y);
+        if (typeof ctx.transform === "function") ctx.transform(1, 0, shearX, 1, 0, 0);
+        else ctx.rotate(shearX * 0.5);
+        ctx.drawImage(spr, -w * 0.5, -h, w, h);
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
     function drawParticlesLayer() {
-      if (!effectsEnabled) return;
+      if (!isWindAnimActive()) return;
       for (let i = 0; i < MAX_PARTICLES; i++) {
         const p = particles[i];
         if (!p.active) continue;
@@ -3189,6 +4437,25 @@
           ctx.beginPath();
           ctx.ellipse(p.x, p.y, p.r * 1.1, p.r * 0.65, p.phase, 0, Math.PI * 2);
           ctx.fill();
+        } else if (p.kind === "leaf") {
+          ctx.globalAlpha = 0.86 * fade;
+          ctx.fillStyle = p.color;
+          ctx.translate(p.x, p.y);
+          ctx.rotate(animClock * 3.4 + p.phase);
+          if (getSkinScene()?.leafStyle === "bamboo") {
+            const len = p.r * 2.2;
+            const wid = p.r * 0.42;
+            ctx.beginPath();
+            ctx.moveTo(-len * 0.5, 0);
+            ctx.quadraticCurveTo(0, -wid, len * 0.5, 0);
+            ctx.quadraticCurveTo(0, wid, -len * 0.5, 0);
+            ctx.closePath();
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.ellipse(0, 0, p.r * 1.45, p.r * 0.62, 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
         } else if (p.kind === "heart" && CreaturesMod) {
           CreaturesMod.drawHeartGlyph(ctx, p.x, p.y, p.r * (0.85 + 0.25 * Math.sin(t * Math.PI)), p.color, 0.92 * fade);
         } else if (p.kind === "star" && CreaturesMod) {
@@ -3225,7 +4492,10 @@
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       } else {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.fillStyle = wState.nightAlpha > 0.5 ? "#0d1620" : "#5c7d4d";
+        const scBg = getSkinScene();
+        ctx.fillStyle = wState.nightAlpha > 0.5
+          ? ((scBg && scBg.nightBgFallback) || "#0d1620")
+          : ((scBg && scBg.dayBgFallback) || "#5c7d4d");
         ctx.fillRect(0, 0, viewW, viewH);
       }
 
@@ -3257,8 +4527,21 @@
 
         // Layer 3: Aligned Landmarks (Barn/Silo, Trough, Windmill Blades, Sheepfold) + Warm Lantern Glows
         drawNightLanternGlows(wState);
+        drawWindTreesLayer(wState);
         drawLandmarksLayer(pal, wState);
+        drawWindGrassLayer(wState, false);
 
+        if (isGameSandbox()) {
+          // Isolated Sandbox Game Layer (hides real topic sheep, pills, mailbox & popovers; zero real-data intrusion)
+          lastRenderedPillRects = [];
+          if (typeof gameBridge.render === "function") {
+            gameBridge.render(ctx, { assets, CreaturesMod, LayoutMod, pal, wState, coat, animClock, effectsEnabled });
+          }
+          drawWindGrassLayer(wState, true);
+          drawParticlesLayer();
+        } else {
+        const overlayMode = isGameOverlay();
+        const gameRenderEnv = overlayMode ? { assets, CreaturesMod, LayoutMod, pal, wState, coat, animClock, effectsEnabled } : null;
         // Machine-distribution view: organic dashed camp turf boundaries drawn UNDER sheep (plaques drawn ON TOP in Layer 4b!)
         if (viewMode === "machine" && layout.islands && layout.islands.length) {
           for (let i = 0; i < layout.islands.length; i++) {
@@ -3284,12 +4567,19 @@
         }
 
         // Layer 4: Y-Depth Sorted Ground Entities (Mailbox, Topic Sheep, Collie, Visitor Peer Dogs)
+        if (overlayMode && typeof gameBridge.renderBackground === "function") {
+          gameBridge.renderBackground(ctx, gameRenderEnv);
+        }
         ctx.globalAlpha = 1;
         renderEntities.push({ kind: 0, y: layout.mailbox.footY, ref: layout.mailbox });
         for (let i = 0; i < layout.sheepNodes.length; i++) {
           const sn = layout.sheepNodes[i];
           const m = sheepMotion.get(sn.key);
-          renderEntities.push({ kind: 1, y: m ? m.y : sn.y, ref: sn });
+          const gameOv = (overlayMode && typeof gameBridge.getSheepOverride === "function")
+            ? gameBridge.getSheepOverride(sn.key)
+            : null;
+          if (gameOv && gameOv.hidden) continue;
+          renderEntities.push({ kind: 1, y: (gameOv && Number.isFinite(gameOv.y)) ? gameOv.y : (m ? m.y : sn.y), ref: sn, gameOv });
         }
         if (Array.isArray(layout.peerNodes)) {
           for (let i = 0; i < layout.peerNodes.length; i++) {
@@ -3298,14 +4588,34 @@
             renderEntities.push({ kind: 3, y: pm ? pm.y : pn.y, ref: pn });
           }
         }
-        renderEntities.push({ kind: 2, y: collie.y, ref: null });
+        if (overlayMode && typeof gameBridge.getExtraSheepRenderItems === "function") {
+          const extras = gameBridge.getExtraSheepRenderItems();
+          if (Array.isArray(extras)) {
+            for (let i = 0; i < extras.length; i++) {
+              renderEntities.push({ kind: 5, y: extras[i].y, ref: extras[i] });
+            }
+          }
+        }
+        if (overlayMode && typeof gameBridge.renderPracticeSheepIfNeeded === "function") {
+          gameBridge.renderPracticeSheepIfNeeded(ctx, gameRenderEnv);
+        }
+        const gamePlayerY = (overlayMode && typeof gameBridge.getPlayerRenderY === "function")
+          ? gameBridge.getPlayerRenderY()
+          : null;
+        if (overlayMode && Number.isFinite(gamePlayerY)) {
+          renderEntities.push({ kind: 4, y: gamePlayerY, ref: null });
+        } else {
+          renderEntities.push({ kind: 2, y: collie.y, ref: null });
+        }
 
         renderEntities.sort((a, b) => a.y - b.y);
         for (let i = 0; i < renderEntities.length; i++) {
           const e = renderEntities[i];
-          if (e.kind === 1) drawSheepEntity(e.ref, pal);
+          if (e.kind === 1) drawSheepEntity(e.ref, pal, e.gameOv);
           else if (e.kind === 0) drawMailboxEntity(e.ref, pal);
           else if (e.kind === 3) drawPeerEntity(e.ref, pal);
+          else if (e.kind === 4 && typeof gameBridge.renderPlayer === "function") gameBridge.renderPlayer(ctx, gameRenderEnv);
+          else if (e.kind === 5 && typeof gameBridge.renderExtraSheep === "function") gameBridge.renderExtraSheep(ctx, e.ref, gameRenderEnv);
           else drawCollieEntity(pal);
         }
 
@@ -3342,20 +4652,39 @@
           });
         }
 
+        // Foreground wind-coupled grass & wildflowers (below sheep drop bounds for 2.5D depth)
+        drawWindGrassLayer(wState, true);
+
         // Layer 4b: Anti-overlap Topic Name pills + Collie pill + Speech bubbles (0 pill clipping!)
         drawResolvedPillsPass(pal);
 
-        // Layer 4c: Lifted Sheep during Drag-to-Barn interaction
+        // Layer 4c: Lifted Sheep during Drag (always top z-order; supports both Barn drop & Meadow repositioning!)
         if (sheepDrag && sheepDrag.active && CreaturesMod) {
-          const dsc = clamp(LayoutMod.depthScale(sheepDrag.currY) * 1.08, 0.78, 1.15);
+          const canPlaceOnMeadow = !sheepDrag.overBarn && viewMode === "topic";
+          const drawX = canPlaceOnMeadow && Number.isFinite(sheepDrag.previewX) ? sheepDrag.previewX : sheepDrag.currX;
+          const drawY = canPlaceOnMeadow && Number.isFinite(sheepDrag.previewY) ? sheepDrag.previewY : sheepDrag.currY;
+          const dsc = clamp(LayoutMod.depthScale(drawY) * 1.08, 0.56, 1.16);
           const wStateNow = weather.getState();
+          // Ground landing guide ring on valid grass target when moving sheep on the meadow
+          if (canPlaceOnMeadow) {
+            ctx.save();
+            ctx.strokeStyle = pal.ok;
+            ctx.fillStyle = wStateNow.nightAlpha > 0.5 ? "rgba(86, 200, 134, 0.16)" : "rgba(58, 160, 98, 0.16)";
+            ctx.lineWidth = 2;
+            ctx.setLineDash([5, 4]);
+            ctx.beginPath();
+            ctx.ellipse(drawX, drawY + 8 * dsc, 36 * dsc, 13 * dsc, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          }
           // Offset drop shadow below lifted hooves
-          CreaturesMod.drawContactShadow(ctx, sheepDrag.currX, sheepDrag.currY + 12 * dsc, 34 * dsc, 10 * dsc, wStateNow.nightAlpha);
+          CreaturesMod.drawContactShadow(ctx, drawX, drawY + 12 * dsc, 34 * dsc, 10 * dsc, wStateNow.nightAlpha);
           const liftGeom = CreaturesMod.drawTopicSheep(ctx, {
-            x: sheepDrag.currX,
-            y: sheepDrag.currY - 14 * dsc,
+            x: drawX,
+            y: drawY - 14 * dsc,
             scale: dsc,
-            dir: sheepDrag.currX > sheepDrag.startWorldX ? "SE" : "SW",
+            dir: drawX >= sheepDrag.startWorldX ? "SE" : "SW",
             pose: "walk",
             gaitFrame: (animClock * 9.0) % 4,
             clock: animClock,
@@ -3366,11 +4695,16 @@
             showClock: false,
             isSelected: true,
             isHovered: false,
-            selectRingColor: sheepDrag.overBarn ? pal.amber : pal.selectRing,
+            selectRingColor: sheepDrag.overBarn ? pal.amber : pal.ok,
+            topicKey: sheepDrag.key,
           });
-          const hintTxt = sheepDrag.overBarn ? "松手收进羊圈" : CreaturesMod.truncateTopicLabel(sheepDrag.title, 10);
+          const hintTxt = sheepDrag.overBarn
+            ? "松手收进羊圈"
+            : canPlaceOnMeadow
+              ? `松手安放 · ${CreaturesMod.truncateTopicLabel(sheepDrag.title, 8)}`
+              : CreaturesMod.truncateTopicLabel(sheepDrag.title, 10);
           drawSpeechBubble(
-            sheepDrag.currX,
+            drawX,
             liftGeom.topY - 8,
             hintTxt,
             sheepDrag.overBarn ? pal.amber : pal.ok,
@@ -3378,8 +4712,12 @@
           );
         }
 
-        // Layer 5: Fixed Object-Pool Particles
+        // Layer 5: Fixed Object-Pool Particles (+ Overlay Game foreground sparkles & score popups)
         drawParticlesLayer();
+        if (overlayMode && typeof gameBridge.renderForeground === "function") {
+          gameBridge.renderForeground(ctx, gameRenderEnv);
+        }
+        }
       } finally {
         ctx.restore();
         ctx.globalAlpha = 1;
@@ -3392,7 +4730,7 @@
 
     function ensureMinimapBgCache(isNight, mw, mh) {
       if (!minimapBgCache || !minimapBgCtx) return false;
-      const key = `${isNight ? "n" : "d"}|${dpr}|${backdropImgRev}`;
+      const key = `${skinId}|${isNight ? "n" : "d"}|${dpr}|${backdropImgRev}`;
       if (minimapBgKey === key) return true;
       const pw = Math.round(mw * dpr);
       const ph = Math.round(mh * dpr);
@@ -3414,6 +4752,10 @@
 
     function drawMinimap(wState, pal) {
       if (!minimapWrap || !miniCtx || !layout) return;
+      if (isGameSandbox()) {
+        if (minimapWrap.classList.contains("visible")) minimapWrap.classList.remove("visible");
+        return;
+      }
       const worldRect = camera.getViewportWorldRect();
       const zoomedIn = worldRect.w < layout.width * 0.92 || worldRect.h < layout.height * 0.92;
       if (minimapWrap.classList.contains("visible") !== zoomedIn) {
@@ -3502,7 +4844,8 @@
         return;
       }
 
-      const isHigh = now < highFpsUntil || !camera.isSettled() || weather.getState().transitioning;
+      const gamePlaying = isGamePlaying();
+      const isHigh = gamePlaying || now < highFpsUntil || !camera.isSettled() || weather.getState().transitioning;
       const hasAnim = needsContinuousAnim();
 
       if (!isHigh && !hasAnim) {
@@ -3514,7 +4857,9 @@
         return;
       }
 
-      const targetInterval = isHigh ? 16 : (effectsEnabled ? 45 : 83); // 60fps interactive vs 22fps full vs 12fps Eco Mode
+      const targetInterval = gamePlaying
+        ? (effectsEnabled ? 16 : 33)
+        : (isHigh ? 16 : (effectsEnabled ? 45 : 83)); // 60fps interactive (30fps eco game) vs 22fps full vs 12fps Eco Mode
       if (now - lastFrameAt >= targetInterval - 2) {
         const dt = Math.min(0.1, Math.max(0.008, (now - lastFrameAt) / 1000));
         lastFrameAt = now;
@@ -3525,7 +4870,9 @@
         drawFrame();
         const t2 = performance.now();
         recordFrameTiming(t1 - t0, t2 - t1);
-        currentTier = isHigh ? "60fps" : (effectsEnabled ? "22fps" : "12fps (节能)");
+        currentTier = gamePlaying
+          ? (effectsEnabled ? "60fps (游戏)" : "30fps (节能游戏)")
+          : (isHigh ? "60fps" : (effectsEnabled ? "22fps" : "12fps (节能)"));
         reportStats(camera.state.scale, currentTier);
       }
       rafId = requestAnimationFrame(tick);
@@ -3560,25 +4907,39 @@
       return hadDrag;
     }
 
-    // Pointer Events (Sheep Drag-to-Barn >8px threshold vs Click vs Camera Pan)
+    // Pointer Events (Sheep Drag-to-Barn >8px threshold vs Click vs Camera Pan; isolated routing in Game Mode)
     canvas.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
       const w = camera.screenToWorld(sx, sy);
+      if (isGameActive()) {
+        if (typeof gameBridge.handlePointer === "function") {
+          gameBridge.handlePointer("down", w.x, w.y, e);
+        }
+        return;
+      }
       const hit = hitTest(w.x, w.y);
       if (hit && hit.kind === "topic" && !(hit.data && hit.data.isFreePasture)) {
         const m = sheepMotion.get(hit.id);
+        const initX = m ? m.x : w.x;
+        const initY = m ? m.y : w.y;
+        const initClamped = typeof LayoutMod.clampTopicDropPosition === "function"
+          ? LayoutMod.clampTopicDropPosition(initX, initY)
+          : { x: initX, y: initY, scale: LayoutMod.depthScale(initY) };
         sheepDrag = {
           key: hit.id,
           title: (hit.data && hit.data.title) || hit.id,
           startClientX: e.clientX,
           startClientY: e.clientY,
-          startWorldX: m ? m.x : w.x,
-          startWorldY: m ? m.y : w.y,
+          startWorldX: initX,
+          startWorldY: initY,
           currX: w.x,
           currY: w.y,
+          previewX: initClamped.x,
+          previewY: initClamped.y,
+          previewScale: initClamped.scale,
           active: false,
           overBarn: false,
         };
@@ -3594,6 +4955,20 @@
     });
 
     global.addEventListener("mousemove", (e) => {
+      if (isGameActive()) {
+        if (e.target === canvas) {
+          const rect = canvas.getBoundingClientRect();
+          const sx = e.clientX - rect.left;
+          const sy = e.clientY - rect.top;
+          if (sx >= 0 && sy >= 0 && sx <= viewW && sy <= viewH) {
+            const w = camera.screenToWorld(sx, sy);
+            if (typeof gameBridge.handlePointer === "function") {
+              gameBridge.handlePointer("move", w.x, w.y, e);
+            }
+          }
+        }
+        return;
+      }
       if (!dragging && !sheepDrag && e.target !== canvas) return;
       // Guard against lost mouseup (e.g. pointer released outside browser window/iframe): cancel immediately!
       if (shouldCancelDragOnMouseMove(Boolean(sheepDrag || dragging), e)) {
@@ -3615,6 +4990,12 @@
           sheepDrag.currX = w.x;
           sheepDrag.currY = w.y;
           sheepDrag.overBarn = LayoutMod.isPointInBarnDropZone(w.x, w.y, layout.barn);
+          const clamped = typeof LayoutMod.clampTopicDropPosition === "function"
+            ? LayoutMod.clampTopicDropPosition(w.x, w.y)
+            : { x: w.x, y: w.y, scale: LayoutMod.depthScale(w.y) };
+          sheepDrag.previewX = clamped.x;
+          sheepDrag.previewY = clamped.y;
+          sheepDrag.previewScale = clamped.scale;
           bumpHighFps(400);
           renderOnce();
         }
@@ -3647,6 +5028,14 @@
     });
 
     global.addEventListener("mouseup", (e) => {
+      if (isGameActive()) {
+        if (typeof gameBridge.handlePointer === "function") {
+          const rect = canvas.getBoundingClientRect();
+          const w = camera.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+          gameBridge.handlePointer("up", w.x, w.y, e);
+        }
+        return;
+      }
       if (sheepDrag) {
         const drag = sheepDrag;
         sheepDrag = null;
@@ -3654,6 +5043,32 @@
         if (drag.active) {
           if (drag.overBarn && typeof onDropTopicToBarn === "function") {
             onDropTopicToBarn(drag.key, drag.title);
+          } else if (viewMode === "topic" && typeof onMoveTopicSheep === "function") {
+            const placed = typeof LayoutMod.clampTopicDropPosition === "function"
+              ? LayoutMod.clampTopicDropPosition(drag.currX, drag.currY)
+              : { x: drag.currX, y: drag.currY, scale: LayoutMod.depthScale(drag.currY) };
+            const m = sheepMotion.get(drag.key);
+            if (m) {
+              m.x = placed.x;
+              m.y = placed.y;
+              m.tx = placed.x;
+              m.ty = placed.y;
+              m.vx = 0;
+              m.vy = 0;
+              m.pauseTimer = 1.6;
+              m._customPlaced = true;
+              m._customX = placed.x;
+              m._customY = placed.y;
+            }
+            entityHops.set(drag.key, { elapsed: 0, duration: 0.34, height: 12 });
+            if (effectsEnabled) {
+              for (let k = 0; k < 5; k++) {
+                const ang = (k / 5) * Math.PI * 2;
+                spawnParticle("dust", placed.x + Math.cos(ang) * 14, placed.y + 4, Math.cos(ang) * 20, -10 - Math.random() * 8, 0.55, "rgba(216, 206, 174, 0.55)", 2.2 * placed.scale);
+              }
+            }
+            bumpHighFps(700);
+            onMoveTopicSheep(drag.key, placed, drag.title);
           } else {
             entityHops.set(drag.key, { elapsed: 0, duration: 0.32, height: 10 });
           }
@@ -3750,11 +5165,76 @@
       }
     });
 
+    canvas.addEventListener("contextmenu", (e) => {
+      if (isGameActive()) return;
+      if (viewMode !== "topic" || typeof onResetTopicSheepPosition !== "function") return;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const w = camera.screenToWorld(sx, sy);
+      const hit = hitTest(w.x, w.y);
+      if (hit && hit.kind === "topic" && layout && Array.isArray(layout.sheepNodes)) {
+        const sn = layout.sheepNodes.find((n) => n.key === hit.id);
+        if (sn && sn.customPlaced) {
+          e.preventDefault();
+          entityHops.set(hit.id, { elapsed: 0, duration: 0.32, height: 10 });
+          bumpHighFps(700);
+          onResetTopicSheepPosition(hit.id, (hit.data && hit.data.title) || hit.id);
+        }
+      }
+    });
+
     canvas.addEventListener("mouseleave", () => {
+      if (isGameActive()) {
+        if (typeof gameBridge.handlePointer === "function") {
+          gameBridge.handlePointer("leave", 0, 0, null);
+        }
+        return;
+      }
       hoveredTarget = null;
       if (onHover) onHover(null, 0, 0);
       renderOnce();
     });
+
+    // Touch controls for Game Mode (drag to steer, tap to bark/pounce)
+    let gameTouchStartAt = 0;
+    let gameTouchStartPt = null;
+    canvas.addEventListener("touchstart", (e) => {
+      if (!isGameActive() || !e.touches || !e.touches.length) return;
+      e.preventDefault();
+      const t = e.touches[0];
+      const rect = canvas.getBoundingClientRect();
+      const w = camera.screenToWorld(t.clientX - rect.left, t.clientY - rect.top);
+      gameTouchStartAt = performance.now();
+      gameTouchStartPt = { x: t.clientX, y: t.clientY, wx: w.x, wy: w.y };
+      if (typeof gameBridge.handlePointer === "function") {
+        gameBridge.handlePointer("move", w.x, w.y, e);
+      }
+    }, { passive: false });
+    canvas.addEventListener("touchmove", (e) => {
+      if (!isGameActive() || !e.touches || !e.touches.length) return;
+      e.preventDefault();
+      const t = e.touches[0];
+      const rect = canvas.getBoundingClientRect();
+      const w = camera.screenToWorld(t.clientX - rect.left, t.clientY - rect.top);
+      if (typeof gameBridge.handlePointer === "function") {
+        gameBridge.handlePointer("move", w.x, w.y, e);
+      }
+    }, { passive: false });
+    canvas.addEventListener("touchend", (e) => {
+      if (!isGameActive()) return;
+      e.preventDefault();
+      const elapsedTap = performance.now() - gameTouchStartAt;
+      const t = (e.changedTouches && e.changedTouches[0]) || null;
+      if (t && gameTouchStartPt && elapsedTap < 280 && Math.hypot(t.clientX - gameTouchStartPt.x, t.clientY - gameTouchStartPt.y) < 18) {
+        if (typeof gameBridge.handlePointer === "function") {
+          gameBridge.handlePointer("down", gameTouchStartPt.wx, gameTouchStartPt.wy, e);
+        }
+      } else if (typeof gameBridge.handlePointer === "function") {
+        gameBridge.handlePointer("leave", 0, 0, e);
+      }
+      gameTouchStartPt = null;
+    }, { passive: false });
 
     canvas.addEventListener("dragstart", (e) => {
       e.preventDefault();
@@ -3775,6 +5255,7 @@
 
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
+      if (isGameActive()) return;
       const rect = canvas.getBoundingClientRect();
       const factor = e.deltaY < 0 ? 1.13 : 0.88;
       zoomBy(factor, e.clientX - rect.left, e.clientY - rect.top);
@@ -3886,7 +5367,11 @@
 
       // Subtle, tasteful bottom-right storybook stamp: "Collie Pasture · YYYY-MM-DD"
       const dt = dateObj instanceof Date ? dateObj : new Date();
-      const stamp = `Collie Pasture · ${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+      const brandLabel = (getSkinScene()?.labels?.postcardBrand) || "";
+      const dateStr = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+      const stamp = brandLabel && brandLabel !== "Collie Pasture"
+        ? `${brandLabel} · ${dateStr}`
+        : `Collie Pasture · ${dateStr}`;
       const isNight = weather.getState().nightAlpha > 0.5;
       const fontPx = Math.max(14, Math.round(13 * dpr));
       octx.save();
@@ -3913,11 +5398,59 @@
       return off.toDataURL("image/png");
     }
 
+    function setGameBridge(nextBridge) {
+      gameBridge = nextBridge || null;
+      if (isGameActive()) {
+        cancelDrag();
+        hoveredTarget = null;
+        canvas.classList.remove("pointer", "dragging");
+        canvas.classList.add("game-mode");
+        bumpHighFps(600);
+        schedule();
+      } else {
+        canvas.classList.remove("game-mode");
+      }
+      renderOnce();
+    }
+
+    function getCameraSnapshot() {
+      return {
+        scale: camera.state.scale,
+        tx: camera.state.tx,
+        ty: camera.state.ty,
+        targetScale: camera.state.targetScale,
+        targetTx: camera.state.targetTx,
+        targetTy: camera.state.targetTy,
+      };
+    }
+
+    function restoreCameraSnapshot(snap) {
+      if (!snap || typeof snap !== "object") return false;
+      if (Number.isFinite(snap.scale)) camera.state.scale = snap.scale;
+      if (Number.isFinite(snap.tx)) camera.state.tx = snap.tx;
+      if (Number.isFinite(snap.ty)) camera.state.ty = snap.ty;
+      if (Number.isFinite(snap.targetScale)) camera.state.targetScale = snap.targetScale;
+      if (Number.isFinite(snap.targetTx)) camera.state.targetTx = snap.targetTx;
+      if (Number.isFinite(snap.targetTy)) camera.state.targetTy = snap.targetTy;
+      invalidateBackdropCache();
+      renderOnce();
+      return true;
+    }
+
     return {
       camera,
       weather,
+      setGameBridge,
+      isGameActive,
+      getCameraSnapshot,
+      restoreCameraSnapshot,
       setAppearance,
+      setSkin,
+      getSkin: () => skinId,
       setEffectsEnabled,
+      setReducedMotion,
+      isReducedMotion: () => reducedMotion,
+      isWindAnimActive,
       setLabelsHidden,
       getPinnedOverlays: () => ({ ...pinnedOverlays }),
       setOverlayPinned,
@@ -3928,6 +5461,7 @@
       setEnvironmentData,
       setAutoEnvironment,
       setWeatherPreview,
+      setWindOverride,
       getWeatherState,
       setData,
       setFilter,
@@ -3974,6 +5508,24 @@
           bottom: Math.max(tl.y, br.y),
         };
       },
+      getLiveSheepSnapshot: () => (
+        layout && Array.isArray(layout.sheepNodes)
+          ? layout.sheepNodes.map((sn) => {
+              const m = sheepMotion.get(sn.key) || sn;
+              return {
+                key: sn.key,
+                title: sn.title,
+                x: m.x,
+                y: m.y,
+                dir: m.dir || sn.dir || "SE",
+                behavior: m.behavior || "graze",
+                phase: Number.isFinite(m.phase) ? m.phase : sn.phase,
+                scale: LayoutMod.depthScale(m.y),
+                state: sn.state,
+              };
+            })
+          : []
+      ),
       getCreatureStates: () => ({
         collie: { x: collie.x, y: collie.y, dir: collie.dir, moving: collie.moving, gaitPhase: collie.gaitPhase, mode: collieMode },
         sheep: Array.from(sheepMotion.entries()).map(([k, v]) => {
@@ -3997,9 +5549,30 @@
       getPerfStats: () => ({
         dpr,
         maxDpr: MAX_DPR,
+        skin: skinId,
         canvasW: canvas.width,
         canvasH: canvas.height,
         effectsEnabled,
+        reducedMotion,
+        windAnimActive: isWindAnimActive(),
+        windKmh: weather.getState().windKmh,
+        windTier: weather.getState().windTier,
+        windmillSpeedMul: weather.getState().windmillSpeedMul,
+        windmillAngle: Number(windmillAngle.toFixed(4)),
+        windmillVelocity: Number(lastWindVelocity.toFixed(4)),
+        grassAmp: weather.getState().grassAmp,
+        grassLean: weather.getState().grassLean,
+        grassFreq: weather.getState().grassFreq,
+        treeAmp: weather.getState().treeAmp,
+        treeLean: weather.getState().treeLean,
+        treeFreq: weather.getState().treeFreq,
+        treeSampleAngleDeg: lastTreeSampleAngleDeg,
+        visibleTreeBoughCount: lastVisibleTreeBoughCount,
+        cloudDriftClock: Number(cloudDriftClock.toFixed(3)),
+        firstCloudX: lastFirstCloudX,
+        visibleCloudCount: lastVisibleCloudCount,
+        skyFgCacheReady,
+        activeLeafCount: particles.filter((p) => p.active && p.kind === "leaf").length,
         backdropCacheBuilds,
         backdropCacheHits,
         backdropCacheInvalidations,
@@ -4044,6 +5617,7 @@
     computeSheepRenderAlpha,
     shouldCancelDragOnMouseMove,
     clampBubbleX,
+    computeTopicCornerBadges,
     createRenderer,
   });
 
