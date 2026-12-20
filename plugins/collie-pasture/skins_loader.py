@@ -9,8 +9,8 @@ Security guarantees:
   - Strictly validates skin IDs and prevents shadowing built-in skins ("pasture", "shanshui").
   - Strictly enforces realpath confinement inside skins_dir and skin_dir (blocks "..",
     encoded separators, null bytes, and symlink escapes).
-  - Enforces strict extension whitelist for external skin assets (images only; never serves
-    skin.json, .js, .html, .py, etc.).
+  - Enforces strict extension whitelist for external skin assets (images and audio only;
+    never serves skin.json, .js, .html, .py, etc.).
   - Sanitizes all CSS custom properties, filters, and text fields against injection.
 """
 
@@ -33,12 +33,13 @@ SKIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$", re.ASCII)
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_ASSET_BYTES = 10 * 1024 * 1024
 MAX_SKIN_COUNT = 64
-MAX_CHARACTERS = 32
+MAX_CHARACTERS = 128
+MAX_PET_VARIANTS = 16
 MAX_CALLOUTS = 24
 MAX_VERDICTS = 12
 MAX_PRACTICE_SHEEP = 8
 
-ALLOWED_ASSET_MIME: dict[str, str] = {
+ALLOWED_IMAGE_MIME: dict[str, str] = {
     ".webp": "image/webp",
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -46,6 +47,36 @@ ALLOWED_ASSET_MIME: dict[str, str] = {
     ".gif": "image/gif",
     ".svg": "image/svg+xml",
 }
+
+ALLOWED_AUDIO_MIME: dict[str, str] = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+}
+
+ALLOWED_ASSET_MIME: dict[str, str] = {
+    **ALLOWED_IMAGE_MIME,
+    **ALLOWED_AUDIO_MIME,
+}
+
+ALLOWED_AUDIO_PRESETS: frozenset[str] = frozenset({
+    "shanshui",
+    "arcade8bit",
+    "xianxia",
+    "moba",
+    "cartoon",
+})
+
+ALLOWED_AUDIO_FILE_KEYS: frozenset[str] = frozenset({
+    "hero",
+    "sheep",
+    "jump",
+    "score",
+    "tumble",
+    "alert",
+    "whistle",
+})
 
 ALLOWED_CSS_VARS: frozenset[str] = frozenset({
     "--bg",
@@ -110,6 +141,28 @@ ALLOWED_SCENE_LABEL_KEYS: frozenset[str] = frozenset({
     "mailboxTooltip",
     "pending",
     "postcardBrand",
+    "scene",
+    "meadow",
+    "topicUnit",
+    "topicCounter",
+    "sheepUnit",
+    "sheepLabel",
+    "sheepCounter",
+    "hero",
+    "rally",
+})
+
+ALLOWED_BUBBLE_KEYS: frozenset[str] = frozenset({
+    "sheep",
+    "idle",
+    "poke",
+    "working",
+    "graze",
+    "rest",
+    "done",
+    "attention",
+    "rally",
+    "hero",
 })
 
 ALLOWED_COAT_IDS: frozenset[str] = frozenset({
@@ -150,6 +203,81 @@ BUILTIN_SKIN_SUMMARIES: tuple[dict[str, Any], ...] = (
         "author": "collie-pasture",
         "version": "1.0.0",
         "source": "builtin",
+        "audio": {
+            "preset": "shanshui",
+        },
+        "pet": {
+            "sheetLayout": "sheet-2x4",
+            "variants": [
+                {
+                    "id": "collie",
+                    "name": "水墨牧犬",
+                    "icon": "犬",
+                    "iconType": "text",
+                    "sprite": "./assets/skins/shanshui/sprites/collie-sheet.webp",
+                    "sleepSprite": "./assets/skins/shanshui/sprites/collie-sleep.webp",
+                    "sheetLayout": "sheet-2x4",
+                    "baseHeight": 132,
+                    "sleepHeight": 74,
+                    "playerLabel": "水墨牧犬",
+                    "actionCallout": "轻吠引路，墨客归院！",
+                    "jumpCallouts": ["踏云一跃！", "身轻如燕~", "潇洒越羊！", "凌波微步！"],
+                    "tumbleCallouts": ["失足扑地矣！", "眼冒金星~", "哎呀绊了一跤！", "晕头转向~"],
+                },
+                {
+                    "id": "crane",
+                    "name": "丹顶仙鹤",
+                    "icon": "鹤",
+                    "iconType": "text",
+                    "sprite": "./assets/skins/shanshui/sprites/pet-crane.webp",
+                    "sheetLayout": "single",
+                    "baseHeight": 146,
+                    "playerLabel": "丹顶仙鹤",
+                    "actionCallout": "清唳一声，诸君入画！",
+                    "jumpCallouts": ["振翅凌云！", "鹤影翩跹~", "御风越岭！", "扶摇直上！"],
+                    "tumbleCallouts": ["羽翼微乱！", "哎呀落羽飘飘~", "险些踩滑苔石！", "仙鹤打了个趔趄~"],
+                },
+                {
+                    "id": "swordsman",
+                    "name": "青衫剑客",
+                    "icon": "剑",
+                    "iconType": "text",
+                    "sprite": "./assets/skins/shanshui/sprites/pet-swordsman.webp",
+                    "sheetLayout": "single",
+                    "baseHeight": 142,
+                    "playerLabel": "青衫剑客",
+                    "actionCallout": "青衫仗剑，诸位请随行！",
+                    "jumpCallouts": ["御剑踏青云！", "剑气凌空~", "轻功草上飞！", "一剑霜寒越平川！"],
+                    "tumbleCallouts": ["哎呀！剑鞘绊住衣摆！", "青衫沾了半身露水…", "少侠轻功岔了半口气~", "莫笑！石阶青苔太滑！"],
+                },
+                {
+                    "id": "angler",
+                    "name": "蓑笠隐士",
+                    "icon": "笠",
+                    "iconType": "text",
+                    "sprite": "./assets/skins/shanshui/sprites/pet-angler.webp",
+                    "sheetLayout": "single",
+                    "baseHeight": 138,
+                    "playerLabel": "蓑笠垂钓隐士",
+                    "actionCallout": "独钓寒江，闲看云起~",
+                    "jumpCallouts": ["一苇渡江！", "蓑衣拂风起~", "竹竿点水轻跃！", "闲云野鹤般自在！"],
+                    "tumbleCallouts": ["哎哟！斗笠歪了半寸！", "鱼篓差点打翻啦~", "蓑衣挂住竹枝矣！", "老翁踩滑青石板~"],
+                },
+                {
+                    "id": "panda",
+                    "name": "墨竹熊猫",
+                    "icon": "竹",
+                    "iconType": "text",
+                    "sprite": "./assets/skins/shanshui/sprites/pet-panda.webp",
+                    "sheetLayout": "single",
+                    "baseHeight": 132,
+                    "playerLabel": "墨竹熊猫",
+                    "actionCallout": "啃竹听风，墨韵满园~",
+                    "jumpCallouts": ["圆滚滚飞跃！", "抱竹凌空翻~", "墨团轻盈一跳！", "竹影腾挪！"],
+                    "tumbleCallouts": ["咕噜噜滚成一团啦！", "竹笋掉草丛里了~", "哎呀肚皮着地！", "圆滚滚站不起来咯~"],
+                },
+            ],
+        },
         "games": {
             "herding": {"supported": True},
             "leapfrog": {"supported": True},
@@ -224,7 +352,7 @@ def _clean_filter(val: Any) -> str | None:
     return s
 
 
-def _normalize_rel_asset(raw: Any) -> str | None:
+def _normalize_rel_asset(raw: Any, allowed_mimes: dict[str, str] | None = None) -> str | None:
     """Validate and normalize a relative asset path inside a skin pack."""
     if not isinstance(raw, str):
         return None
@@ -246,20 +374,28 @@ def _normalize_rel_asset(raw: Any) -> str | None:
     parts = s.split("/")
     if any(not p or p in (".", "..") for p in parts):
         return None
+    mimes = ALLOWED_ASSET_MIME if allowed_mimes is None else allowed_mimes
     ext = Path(parts[-1]).suffix.lower()
-    if ext not in ALLOWED_ASSET_MIME:
+    if ext not in mimes:
         return None
     return "/".join(parts)
 
 
-def resolve_external_skin_asset(skins_dir: Path, skin_id: str, rel_asset: str) -> tuple[Path, str] | None:
-    """Resolve an external skin image asset with strict realpath confinement & extension whitelist.
+def resolve_external_skin_asset(
+    skins_dir: Path,
+    skin_id: str,
+    rel_asset: str,
+    *,
+    allowed_mimes: dict[str, str] | None = None,
+) -> tuple[Path, str] | None:
+    """Resolve an external skin static asset (image or audio) with strict realpath confinement & whitelist.
 
     Returns (resolved_path, mime_type) if valid and readable, else None.
     """
     if not isinstance(skin_id, str) or not SKIN_ID_RE.fullmatch(skin_id) or skin_id in BUILTIN_SKIN_IDS:
         return None
-    norm_rel = _normalize_rel_asset(rel_asset)
+    mimes = ALLOWED_ASSET_MIME if allowed_mimes is None else allowed_mimes
+    norm_rel = _normalize_rel_asset(rel_asset, allowed_mimes=mimes)
     if norm_rel is None:
         return None
     try:
@@ -288,7 +424,7 @@ def resolve_external_skin_asset(skins_dir: Path, skin_id: str, rel_asset: str) -
             return None
         if st.st_size <= 0 or st.st_size > MAX_ASSET_BYTES:
             return None
-        mime = ALLOWED_ASSET_MIME.get(target.suffix.lower())
+        mime = mimes.get(target.suffix.lower())
         if not mime:
             return None
         return target, mime
@@ -296,13 +432,49 @@ def resolve_external_skin_asset(skins_dir: Path, skin_id: str, rel_asset: str) -
         return None
 
 
-def _resolve_asset_url(skins_dir: Path, skin_id: str, raw_rel: Any) -> str | None:
-    norm = _normalize_rel_asset(raw_rel)
+def _resolve_asset_url(
+    skins_dir: Path,
+    skin_id: str,
+    raw_rel: Any,
+    *,
+    allowed_mimes: dict[str, str] | None = None,
+) -> str | None:
+    mimes = ALLOWED_IMAGE_MIME if allowed_mimes is None else allowed_mimes
+    norm = _normalize_rel_asset(raw_rel, allowed_mimes=mimes)
     if norm is None:
         return None
-    if resolve_external_skin_asset(skins_dir, skin_id, norm) is None:
+    if resolve_external_skin_asset(skins_dir, skin_id, norm, allowed_mimes=mimes) is None:
         return None
     return f"./skins/{skin_id}/{norm}"
+
+
+def _resolve_audio_url(skins_dir: Path, skin_id: str, raw_rel: Any) -> str | None:
+    return _resolve_asset_url(skins_dir, skin_id, raw_rel, allowed_mimes=ALLOWED_AUDIO_MIME)
+
+
+def _sanitize_audio(raw_audio: Any, skins_dir: Path, skin_id: str) -> dict[str, Any] | None:
+    """Sanitize optional skin audio config: preset name + verified relative audio file paths."""
+    if not isinstance(raw_audio, dict):
+        return None
+    out: dict[str, Any] = {}
+    preset = _clean_str(raw_audio.get("preset"), 32).lower()
+    if preset in ALLOWED_AUDIO_PRESETS:
+        out["preset"] = preset
+    raw_files = raw_audio.get("files")
+    if isinstance(raw_files, dict):
+        clean_files: dict[str, str] = {}
+        for ev_raw, rel_path in raw_files.items():
+            if not isinstance(ev_raw, str):
+                continue
+            ev = ev_raw.strip().lower()
+            if ev not in ALLOWED_AUDIO_FILE_KEYS:
+                continue
+            url = _resolve_audio_url(skins_dir, skin_id, rel_path)
+            if url:
+                clean_files[ev] = url
+        if clean_files:
+            out["files"] = clean_files
+    return out or None
 
 
 def _sanitize_theme(raw_theme: Any) -> dict[str, dict[str, str]] | None:
@@ -379,6 +551,62 @@ def _sanitize_pet(raw_pet: Any, skins_dir: Path, skin_id: str) -> dict[str, Any]
                     clean_filters[cid] = cf
         if clean_filters:
             out["coatFilters"] = clean_filters
+    raw_variants = raw_pet.get("variants")
+    if isinstance(raw_variants, list):
+        variants: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in raw_variants[:MAX_PET_VARIANTS]:
+            if not isinstance(item, dict):
+                continue
+            vid = _clean_str(item.get("id"), 48).lower()
+            if not vid or not ALLOWED_SPRITE_KEY_RE.fullmatch(vid) or vid in seen_ids:
+                continue
+            sprite_url = _resolve_asset_url(skins_dir, skin_id, item.get("sprite"))
+            if not sprite_url:
+                continue
+            vname = _clean_str(item.get("name"), 32) or vid
+            v_entry: dict[str, Any] = {
+                "id": vid,
+                "name": vname,
+                "sprite": sprite_url,
+            }
+            raw_icon = item.get("icon")
+            if isinstance(raw_icon, str) and raw_icon.strip():
+                icon_asset = _resolve_asset_url(skins_dir, skin_id, raw_icon)
+                if icon_asset:
+                    v_entry["icon"] = icon_asset
+                    v_entry["iconType"] = "image"
+                else:
+                    v_entry["icon"] = raw_icon.strip()[:8]
+                    v_entry["iconType"] = "text"
+            for opt_key in ("sleepSprite", "jumpSprite", "tumbleSprite"):
+                opt_url = _resolve_asset_url(skins_dir, skin_id, item.get(opt_key))
+                if opt_url:
+                    v_entry[opt_key] = opt_url
+            v_layout = _clean_str(item.get("sheetLayout"), 24)
+            if v_layout in ("sheet-2x4", "single"):
+                v_entry["sheetLayout"] = v_layout
+            for field, lo, hi in num_specs:
+                nv = _clean_num(item.get(field), lo, hi)
+                if nv is not None:
+                    v_entry[field] = nv
+            plabel = _clean_str(item.get("playerLabel"), 32)
+            if plabel:
+                v_entry["playerLabel"] = plabel
+            acallout = _clean_str(item.get("actionCallout"), 64)
+            if acallout:
+                v_entry["actionCallout"] = acallout
+            for list_field in ("jumpCallouts", "tumbleCallouts"):
+                raw_list = item.get(list_field)
+                if isinstance(raw_list, list):
+                    cleaned = [_clean_str(x, 64) for x in raw_list[:MAX_CALLOUTS]]
+                    cleaned = [x for x in cleaned if x]
+                    if cleaned:
+                        v_entry[list_field] = cleaned
+            seen_ids.add(vid)
+            variants.append(v_entry)
+        if variants:
+            out["variants"] = variants
     return out
 
 
@@ -409,6 +637,8 @@ def _sanitize_sheep(raw_sheep: Any, skins_dir: Path, skin_id: str, sprites_out: 
     if single_url:
         out["sprite"] = single_url
     raw_chars = raw_sheep.get("characters")
+    if not isinstance(raw_chars, list):
+        raw_chars = raw_sheep.get("variants")
     if isinstance(raw_chars, list):
         chars: list[dict[str, str]] = []
         seen_ids: set[str] = set()
@@ -501,6 +731,31 @@ def _sanitize_scene(raw_scene: Any) -> dict[str, Any]:
                     labels[lk] = cs
         if labels:
             out["labels"] = labels
+    return out
+
+
+def _sanitize_bubbles(raw_bubbles: Any, raw_callouts: Any = None) -> dict[str, list[str]]:
+    """Sanitize optional overhead speech bubble / callout lexicons from skin.json."""
+    out: dict[str, list[str]] = {}
+    for src in (raw_callouts, raw_bubbles):
+        if not isinstance(src, dict):
+            continue
+        for bk, bv in src.items():
+            if not isinstance(bk, str) or bk not in ALLOWED_BUBBLE_KEYS:
+                continue
+            items: list[str] = []
+            if isinstance(bv, str):
+                cs = _clean_str(bv, 48)
+                if cs:
+                    items.append(cs)
+            elif isinstance(bv, list):
+                for entry in bv[:12]:
+                    if isinstance(entry, str):
+                        cs = _clean_str(entry, 48)
+                        if cs and cs not in items:
+                            items.append(cs)
+            if items:
+                out[bk] = items
     return out
 
 
@@ -740,7 +995,40 @@ def load_external_skin_manifest(skins_dir: Path, skin_id: str) -> dict[str, Any]
     theme = _sanitize_theme(data.get("theme"))
     palettes = _sanitize_palettes(data.get("palettes"))
     scene = _sanitize_scene(data.get("scene"))
+    # Also accept optional top-level facilities / ui label aliases when not explicitly set in scene.labels
+    merged_labels = dict(scene.get("labels") or {})
+    raw_fac = data.get("facilities")
+    if isinstance(raw_fac, dict):
+        fac_map = (
+            ("pen", "barn"),
+            ("barn", "barn"),
+            ("scene", "scene"),
+            ("meadow", "scene"),
+            ("silo", "siloCard"),
+            ("trough", "troughCard"),
+            ("mailbox", "mailbox"),
+        )
+        for fk, lk in fac_map:
+            if lk in merged_labels:
+                continue
+            fobj = raw_fac.get(fk)
+            fval = fobj.get("label") or fobj.get("name") if isinstance(fobj, dict) else fobj
+            cs = _clean_str(fval, 96)
+            if cs:
+                merged_labels[lk] = cs
+    raw_ui = data.get("ui")
+    if isinstance(raw_ui, dict):
+        for uk, uv in raw_ui.items():
+            if uk in ALLOWED_SCENE_LABEL_KEYS and uk not in merged_labels:
+                cs = _clean_str(uv, 96)
+                if cs:
+                    merged_labels[uk] = cs
+    if merged_labels:
+        scene["labels"] = merged_labels
+
+    bubbles = _sanitize_bubbles(data.get("bubbles"), data.get("callouts"))
     games = _sanitize_games(data.get("games"), skins_dir, skin_id)
+    audio = _sanitize_audio(data.get("audio"), skins_dir, skin_id)
 
     # Convenience top-level coatFilters support in addition to pet.coatFilters
     coat_filters = pet.get("coatFilters")
@@ -778,10 +1066,14 @@ def load_external_skin_manifest(skins_dir: Path, skin_id: str) -> dict[str, Any]
     }
     if theme:
         manifest["theme"] = theme
+    if bubbles:
+        manifest["bubbles"] = bubbles
     if palettes:
         manifest["palettes"] = palettes
     if coat_filters:
         manifest["coatFilters"] = coat_filters
+    if audio:
+        manifest["audio"] = audio
     return manifest
 
 

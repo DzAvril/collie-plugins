@@ -9,7 +9,7 @@
 - **`<skin-id>` 命名规则**：仅限小写字母、数字、`-`、`_`，长度 1–48 位（正则 `^[a-z0-9][a-z0-9_-]{0,47}$`），不可占用内置皮肤 ID（`pasture`、`shanshui`）。
 - **只读静态路由**：
   - `GET /api/skins`：返回内置皮肤摘要 + 全部合法外部皮肤清单（每次请求实时热扫描）。
-  - `GET /skins/<skin-id>/<asset>`：提供外部皮肤包内图片资源（仅限白名单图片扩展名 `.webp/.png/.jpg/.jpeg/.gif/.svg`，严格执行 `realpath` 目录边界校验，拒绝路径穿越、符号链接越界及非图片文件）。
+  - `GET /skins/<skin-id>/<asset>`：提供外部皮肤包内静态资源（图片白名单 `.webp/.png/.jpg/.jpeg/.gif/.svg` 与音频白名单 `.mp3/.wav/.ogg/.m4a`，严格执行 `realpath` 目录边界校验，拒绝路径穿越、符号链接越界及非白名单文件）。
 
 ## 2. 最小可运行 `skin.json` 模板（仅 1 张背景图即可生效）
 
@@ -71,6 +71,8 @@
   - `mailbox-down`、`mailbox-up`、`windmill-blades`（设施）。
 - **`pet`**（主角色渲染提示）：
   - `sheetLayout`：`"sheet-2x4"`（默认 1024×512 四向步态表）或 `"single"`（单图模式，配合 `pet.sprite` 使用，零门槛 DIY）；
+  - `sprite`：默认主角色单图相对路径（建议即使配置了 `variants` 也同时保留，以向后兼容旧版 `v0.6.0`）；
+  - `variants`：可选主角色变体列表（最多 16 个），每项 `{ id, name, icon?, sprite, sleepSprite?, jumpSprite?, tumbleSprite?, sheetLayout?, baseHeight?, anchorY?, playerLabel?, actionCallout?, jumpCallouts?, tumbleCallouts? }`。声明后皮肤菜单将在该皮肤条目下方自动展示紧凑的「选择主角」小胶囊按钮，选择结果持久化至 `localStorage`（普通皮肤不声明则完全不显示）；
   - 尺寸与锚点：`baseHeight`、`sleepHeight`、`anchorY`、`hitWidthRatio`、`hitHeightRatio`、`shadowRx`、`shadowRy`、`runBob`；
   - `coatFilters`：按毛色 ID（`border-collie` / `shiba` / `husky` / `russian-blue` / `ragdoll` / `black-cat`）定制 CSS filter。
 - **`sheep`**（话题羊渲染与多角色池）：
@@ -78,14 +80,51 @@
     - `"quadruped"`（默认四足：`sheep-sheet` + `sheep-graze/lie/rest`）；
     - `"bipedal-2x4"`（直立拟人 2×4：Row 0 Col 0–3 正面步态，Row 1 Col 0–1 背面步态，Row 1 Col 2 坐息/吃草，Row 1 Col 3 闭眼打盹）；
     - `"single"`（单图模式，配合 `sheep.sprite` 或 `characters[].sprite` 使用）；
-  - `characters`：多角色列表，每个元素 `{ id, name, sprite, sheetKey?, role?: "normal"|"agile"|"nap" }`，系统按话题 Key 做确定性哈希稳定分配角色。
+  - `characters`（亦兼容别名 `variants`）：多角色列表（最多 128 个），每个元素 `{ id, name, sprite, sheetKey?, role?: "normal"|"agile"|"nap" }`。系统采用**确定性无冲突分配**（稳定优先保留已有话题角色 + FNV-1a 线性探测/空槽优先）：活跃话题数 ≤ 角色总数 N 时保证互不重复，超出 N 时均衡轮询复用，刷新/增删话题不跳角色；当角色总数 > 8 时前端自动启用按需懒加载，避免一次性网络与 GPU 纹理解码峰值。
 - **`theme`**：`light` / `dark` 两组安全白名单 CSS 变量（`--bg`、`--bg-2`、`--bg-3`、`--line`、`--line-2`、`--glass-bg`、`--glass-border`、`--glass-shadow`、`--fg`、`--fg-2`、`--fg-3`、`--accent`、`--on-accent`、`--attn`、`--attn-soft`、`--attn-line`、`--ok`、`--ok-muted`、`--ok-soft`、`--sched`、`--sched-soft`、`--danger`），动态写入 `:root`，严格符合 CSP `style-src 'self'`。
 - **`palettes`**：`light` / `dark` 两组 Canvas 标牌/徽章配色（部分填写即可，缺失项自动继承默认配色）。
 - **`scene`**：
   - 坐标与风格：`windmillHub`、`moon`、`lanterns`、`foliageStyle`（`"meadow" | "shanshui" | "cartoon" | "none"`）、`cloudStyle`（`"watercolor" | "ink" | "cartoon"`）、`leafStyle`（`"meadow" | "bamboo"`）、`gameBadgeAccent`（`"ok" | "attn"`）；
   - `labels`：设施文案自定义（`siloCard`、`siloTooltip`、`troughCard`、`troughTooltip`、`troughDesc`、`barn`、`barnTooltip`、`barnDropHover`、`barnDropHint`、`mailbox`、`mailboxTooltip`、`pending`、`postcardBrand`）。
 
-### 3.3 游戏兼容声明（`games`）
+### 3.3 专属音效配置（`audio`，可选）
+
+外部皮肤可通过 `audio` 字段告别默认草原汪汪/咩咩声，零体积一键选用内置 WebAudio 风格合成预设，或为任意事件挂载包内自定义音频文件（`.mp3` / `.wav` / `.ogg` / `.m4a`）：
+
+```json
+{
+  "audio": {
+    "preset": "arcade8bit",
+    "files": {
+      "hero": "audio/hero-action.mp3",
+      "sheep": "audio/sheep-hello.wav",
+      "jump": "audio/jump.ogg",
+      "score": "audio/coin-score.mp3",
+      "tumble": "audio/tumble.m4a",
+      "alert": "audio/pending-alert.mp3"
+    }
+  }
+}
+```
+
+- **解析优先级**：皮肤自定义音频文件（`audio.files.<event>`）> 皮肤声明的风格合成预设（`audio.preset`）> 默认草原原版音效（未声明 `audio` 的旧皮肤 100% 向后兼容）；单个文件加载失败时自动平滑回退至 `preset` 或默认音效。
+- **内置 5 套零体积 WebAudio 风格预设（`audio.preset`）**：
+  - `"shanshui"`：中国山水古风（五声古琴拨弦、清雅竹笛、玉磬轻鸣，内置山水画皮肤已默认启用）；
+  - `"arcade8bit"`：复古 8-bit 像素闯关（方波跳跃滑音、叮铃金币双音、管道下降音、撞击掉坑音）；
+  - `"xianxia"`：东方仙侠御剑（清越剑鸣、古筝泛音、灵阵低鸣、玉简清脆提示音）；
+  - `"moba"`：奇幻竞技峡谷（疾风斩击音、能量传送共鸣、金色守卫信号 Ping 音、击退低音）；
+  - `"cartoon"`：活泼 2D 卡通（弹跳音、滑稽弹簧/滑哨扑街音、欢快得分音效）。
+- **支持的事件键（`audio.files`）**：
+  - `hero`：双击主角 / 驱赶冲刺；
+  - `sheep`：双击话题角色 / 话题完工庆祝 / 数羊接近；
+  - `jump`：跳山羊起跳；
+  - `score`：驱赶入圈得分 / 跳山羊越羊得分 / 数羊精准命中；
+  - `tumble`：跳山羊扑街撞击 / 数羊失误；
+  - `alert`：新待拍板提醒（最高优先级，触发后 2 秒内自动抑制完工轻提示）；
+  - `whistle`（可选）：吹口哨召集。
+- 所有音效均严格遵守用户静音开关（默认静音、零网络预拉取）与防吵闹节流机制。
+
+### 3.4 游戏兼容声明（`games`）
 
 默认情况下，外部皮肤若未提供 `games` 或某游戏未显式声明 `"supported": true`，均视为**不兼容该游戏**：
 - 顶栏游戏按钮呈柔和不可用状态，展开菜单清晰提示「当前皮肤暂不支持游戏」并将对应游戏卡片标明「暂不支持」；
@@ -170,7 +209,8 @@
 
 ## 4. 安全与校验约束
 
-- `skin.json` 单文件上限 `256 KB`，单张图片上限 `10 MB`，最多同时加载 `64` 个外部皮肤包。
+- `skin.json` 单文件上限 `256 KB`，单个图片或音频资源上限 `10 MB`，最多同时加载 `64` 个外部皮肤包。
 - 所有资源路径必须是包内相对路径，严禁 `..`、绝对路径、URL（`http:`/`data:`）及指向包外的符号链接。
+- 图片字段仅接受图片扩展名（`.webp/.png/.jpg/.jpeg/.gif/.svg`），`audio.files` 仅接受音频扩展名（`.mp3/.wav/.ogg/.m4a`）。
 - CSS 变量与滤镜字段均经过严格白名单与注入特征过滤（拒绝 `url(...)`、`expression(...)`、`@import`、`;`、`{`、`}` 等）。
-- 外部图片响应自带 `Content-Security-Policy: default-src 'none'; script-src 'none'; ...` 与 `X-Content-Type-Options: nosniff`。
+- 外部静态资源响应自带 `Content-Security-Policy: default-src 'none'; script-src 'none'; ...`、`Cross-Origin-Resource-Policy: same-origin` 与 `X-Content-Type-Options: nosniff`。

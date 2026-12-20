@@ -1072,6 +1072,11 @@ button.chat-msg-re:hover {
   overflow: hidden;
   flex-shrink: 0;
 }
+.barn-topic-item > .barn-archive-row {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
 .barn-archive-row-top {
   display: flex;
   align-items: center;
@@ -1121,6 +1126,7 @@ button.chat-msg-re:hover {
 }
 .barn-list-wrap {
   display: flex;
+  flex-shrink: 0;
   flex-direction: column;
   gap: 8px;
 }
@@ -2302,6 +2308,49 @@ button.chat-msg-re:hover {
   width: 7px;
   height: 7px;
   border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* Pet variant switcher pills inside Collie popover (for skins declaring pet.variants) */
+.pet-variant-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: 100%;
+}
+.pet-variant-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+  color: var(--fg-2);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.pet-variant-pill:hover { background: var(--bg-3); color: var(--fg); }
+.pet-variant-pill.active {
+  background: color-mix(in oklab, var(--accent) 14%, var(--bg));
+  border-color: var(--accent);
+  color: var(--fg);
+  font-weight: 650;
+}
+.pet-variant-icon {
+  font-size: 11px;
+  line-height: 1;
+}
+.pet-variant-img {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  object-fit: cover;
   flex-shrink: 0;
 }
 
@@ -3985,6 +4034,78 @@ button.chat-msg-re:hover {
 
 .sp-item.active .sp-check {
   opacity: 1;
+}
+
+.sp-variants {
+  margin: -2px 0 4px 10px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bg-2) 78%, transparent);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sp-variants.is-skin-active {
+  border-color: color-mix(in srgb, var(--ok-muted) 42%, var(--line));
+  background: color-mix(in srgb, var(--ok-soft) 36%, var(--bg-2));
+}
+
+.sp-variants-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-3);
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.sp-variants-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sp-variant-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+  color: var(--fg-2);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background .12s, border-color .12s, color .12s, transform .1s;
+}
+
+.sp-variant-pill:hover {
+  background: var(--bg-3);
+  color: var(--fg);
+  border-color: var(--accent);
+}
+
+.sp-variant-pill.active {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+  font-weight: 650;
+}
+
+.sp-variant-icon {
+  font-size: 11px;
+  line-height: 1;
+}
+
+.sp-variant-img {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
 }
 
 /* Chinese Shan Shui (水墨青绿山水) Xuan-Paper & Ink-Wash HUD Palette — Light */

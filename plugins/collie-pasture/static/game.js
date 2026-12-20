@@ -30,6 +30,17 @@
     dailySecondSec: 30 * 60, // 30 min daily cumulative reminder
   });
 
+  function triggerSoundEvent(sound, eventName, fallbackMethod, opts) {
+    if (!sound) return false;
+    if (typeof sound.playEvent === "function") {
+      return sound.playEvent(eventName, opts);
+    }
+    if (fallbackMethod && typeof sound[fallbackMethod] === "function") {
+      return opts !== undefined ? sound[fallbackMethod](opts) : sound[fallbackMethod]();
+    }
+    return false;
+  }
+
   const LEAPFROG_PHYSICS = Object.freeze({
     maxSpeed: 365,
     jumpVz: 590,
@@ -745,19 +756,42 @@
         ? (w) => ext.waveBannerTemplate.replace(/\{wave\}/g, String(w))
         : base.waveBanner;
       const verdict = buildVerdictEvaluator(ext.verdicts, base.verdict);
+      const activeVariant = (global.ColliePastureSprites && typeof global.ColliePastureSprites.getActivePetVariant === "function")
+        ? global.ColliePastureSprites.getActivePetVariant(sid)
+        : null;
+      const variantOverrides = activeVariant ? {
+        ...(activeVariant.playerLabel || activeVariant.name ? { playerLabel: activeVariant.playerLabel || activeVariant.name } : {}),
+        ...(activeVariant.actionCallout ? { actionCallout: activeVariant.actionCallout } : {}),
+        ...(Array.isArray(activeVariant.jumpCallouts) && activeVariant.jumpCallouts.length ? { jumpCallouts: activeVariant.jumpCallouts } : {}),
+        ...(Array.isArray(activeVariant.tumbleCallouts) && activeVariant.tumbleCallouts.length ? { tumbleCallouts: activeVariant.tumbleCallouts } : {}),
+      } : {};
       return {
         ...base,
         ...ext,
+        ...variantOverrides,
         skinId: sid,
         supported: true,
         waveBanner,
         verdict,
-        playerBaseHeight: Number(ext.playerBaseHeight) || Number(skinCfg.pet?.baseHeight) || base.playerBaseHeight || 132,
-        playerHeadTopRatio: Number(ext.playerHeadTopRatio) || Number(skinCfg.pet?.anchorY) || base.playerHeadTopRatio || 0.82,
+        playerBaseHeight: Number((activeVariant && activeVariant.baseHeight) || ext.playerBaseHeight) || Number(skinCfg.pet?.baseHeight) || base.playerBaseHeight || 132,
+        playerHeadTopRatio: Number((activeVariant && activeVariant.anchorY) || ext.playerHeadTopRatio) || Number(skinCfg.pet?.anchorY) || base.playerHeadTopRatio || 0.82,
       };
     }
 
-    return themes[sid] || base;
+    const builtinTheme = themes[sid] || base;
+    const activeVariant = (global.ColliePastureSprites && typeof global.ColliePastureSprites.getActivePetVariant === "function")
+      ? global.ColliePastureSprites.getActivePetVariant(sid)
+      : null;
+    if (!activeVariant) return builtinTheme;
+    return {
+      ...builtinTheme,
+      ...(activeVariant.playerLabel || activeVariant.name ? { playerLabel: activeVariant.playerLabel || activeVariant.name } : {}),
+      ...(activeVariant.actionCallout ? { actionCallout: activeVariant.actionCallout } : {}),
+      ...(Array.isArray(activeVariant.jumpCallouts) && activeVariant.jumpCallouts.length ? { jumpCallouts: activeVariant.jumpCallouts } : {}),
+      ...(Array.isArray(activeVariant.tumbleCallouts) && activeVariant.tumbleCallouts.length ? { tumbleCallouts: activeVariant.tumbleCallouts } : {}),
+      ...(Number.isFinite(activeVariant.baseHeight) ? { playerBaseHeight: Number(activeVariant.baseHeight) } : {}),
+      ...(Number.isFinite(activeVariant.anchorY) ? { playerHeadTopRatio: Number(activeVariant.anchorY) } : {}),
+    };
   }
 
   function shortTopicLabel(title, maxLen) {
@@ -990,6 +1024,14 @@
       if (!Array.isArray(liveList)) return;
       const isFirstLiveSync = !liveSyncedOnce;
       liveSyncedOnce = true;
+
+      if (global.ColliePastureSprites && typeof global.ColliePastureSprites.syncSkinSheepCharacters === "function") {
+        const syncKeys = [];
+        for (let i = 0; i < liveList.length; i++) {
+          if (liveList[i] && liveList[i].key) syncKeys.push(String(liveList[i].key));
+        }
+        global.ColliePastureSprites.syncSkinSheepCharacters(skinId, syncKeys);
+      }
 
       const presentKeys = new Set();
       for (let i = 0; i < liveList.length; i++) {
@@ -1284,9 +1326,7 @@
         }
       }
 
-      if (sound && typeof sound.playDogBark === "function") {
-        sound.playDogBark({ force: true });
-      }
+      triggerSoundEvent(sound, "hero", "playDogBark", { force: true });
       emitHud(true);
       return { triggered: true, pushed, woken };
     }
@@ -1339,9 +1379,7 @@
       );
       addSparkleBurst(GOAL_ZONE.cx - 18, GOAL_ZONE.cy - 18, spec.color, 9);
 
-      if (sound && typeof sound.playSheepBaa === "function") {
-        sound.playSheepBaa({ force: true });
-      }
+      triggerSoundEvent(sound, "score", "playSheepBaa", { force: true });
       recordDailyProgress({ addCaught: 1, herdingScore: score }, storage);
 
       // Temporarily hide penned sheep inside the pen; they joyfully run back out after a short cooldown or next wave!
@@ -1425,6 +1463,10 @@
       const cast = getSkinSheepCast(skinId);
       const usedIds = new Set();
       const allHerd = sheep.concat(pennedSheep);
+      if (global.ColliePastureSprites && typeof global.ColliePastureSprites.syncSkinSheepCharacters === "function") {
+        const realKeys = allHerd.filter((s) => s.isReal && s.topicKey).map((s) => s.topicKey);
+        if (realKeys.length) global.ColliePastureSprites.syncSkinSheepCharacters(skinId, realKeys);
+      }
       for (let i = 0; i < allHerd.length; i++) {
         const s = allHerd[i];
         if (s.isReal && s.topicKey) {
@@ -2670,9 +2712,7 @@
       player.vy += (player.facingY / fMag) * LEAPFROG_PHYSICS.jumpBoostSpeed;
 
       addDustPuff(player.x, player.y + 4, 6);
-      if (sound && typeof sound.playPet === "function") {
-        sound.playPet();
-      }
+      triggerSoundEvent(sound, "jump", "playPet", { force: true });
       emitHud(true);
       return { triggered: true, vz: player.vz };
     }
@@ -2709,9 +2749,7 @@
         maxLife: 1.25,
       });
 
-      if (sound && typeof sound.playDogBark === "function") {
-        sound.playDogBark({ force: true });
-      }
+      triggerSoundEvent(sound, "tumble", "playDogBark", { force: true });
       emitHud(true);
     }
 
@@ -2746,9 +2784,7 @@
       });
       addStarBurst(sheepOb.x, sheepOb.y - 54, 8, "#ffd447");
 
-      if (sound && typeof sound.playSheepBaa === "function") {
-        sound.playSheepBaa({ force: true });
-      }
+      triggerSoundEvent(sound, "score", "playSheepBaa", { force: true });
       emitHud(true);
       return { gain, combo, jumps };
     }
@@ -3063,18 +3099,37 @@
       const overrideSheet = theme.sprites && theme.sprites.player && assets.getBakedImage
         ? assets.getBakedImage(`game:${LEAPFROG_GAME_ID}:player`, "none", isNight)
         : null;
-      const isSinglePet = Boolean(skinCfg?.pet?.sheetLayout === "single" && skinCfg?.pet?.sprite);
+      const leapPose = isTumbling ? "tumble" : (player.inAir ? "jump" : "stand");
+      const petRenderSpec = (global.ColliePastureSprites && typeof global.ColliePastureSprites.resolvePetRenderSpec === "function")
+        ? global.ColliePastureSprites.resolvePetRenderSpec(skinId, leapPose)
+        : null;
+      const isSinglePet = Boolean(
+        (petRenderSpec && petRenderSpec.sheetLayout === "single" && petRenderSpec.spriteKey)
+        || (skinCfg?.pet?.sheetLayout === "single" && skinCfg?.pet?.sprite)
+      );
       let sheet = null;
       let useSingleSprite = false;
       if (overrideSheet) {
         sheet = overrideSheet;
         useSingleSprite = !isSpriteSheet2x4(overrideSheet);
       } else if (isSinglePet && assets.getBakedImage) {
+        const singleFilter = (petRenderSpec && petRenderSpec.variant)
+          ? "none"
+          : (global.ColliePastureSprites
+            ? global.ColliePastureSprites.getCoatConfig(coat || "border-collie", skinId).filter
+            : "none");
+        const pKey = (petRenderSpec && petRenderSpec.spriteKey) || "pet-single";
+        const fbKey = (petRenderSpec && petRenderSpec.fallbackSpriteKey) || "pet-single";
+        sheet = assets.getBakedImage(pKey, singleFilter, isNight)
+          || (fbKey !== pKey ? assets.getBakedImage(fbKey, singleFilter, isNight) : null)
+          || (pKey !== "pet-single" ? assets.getBakedImage("pet-single", singleFilter, isNight) : null);
+        useSingleSprite = Boolean(sheet);
+      } else if (petRenderSpec && petRenderSpec.variant && petRenderSpec.variant.sheetKey && assets.getBakedImage) {
         const coatCfg = global.ColliePastureSprites
           ? global.ColliePastureSprites.getCoatConfig(coat || "border-collie", skinId)
           : { filter: "none" };
-        sheet = assets.getBakedImage("pet-single", coatCfg.filter, isNight);
-        useSingleSprite = Boolean(sheet);
+        sheet = assets.getBakedImage(petRenderSpec.variant.sheetKey, coatCfg.filter, isNight);
+        useSingleSprite = Boolean(sheet) && !isSpriteSheet2x4(sheet);
       } else {
         const sheetObj = assets.getPetSheet ? assets.getPetSheet(coat || "border-collie", isNight) : null;
         sheet = sheetObj ? sheetObj.sheet : null;
@@ -3810,12 +3865,12 @@
 
       if (evalRes.grade === "perfect") {
         addStarBurst(960, 480, 12, "#ffd447");
-        if (sound && typeof sound.playSheepBaa === "function") sound.playSheepBaa({ force: true });
+        triggerSoundEvent(sound, "score", "playSheepBaa", { force: true });
       } else if (evalRes.grade === "close") {
         addStarBurst(960, 500, 6, "#f5a623");
-        if (sound && typeof sound.playPet === "function") sound.playPet();
+        triggerSoundEvent(sound, "sheep", "playPet", { force: true });
       } else {
-        if (sound && typeof sound.playDogBark === "function") sound.playDogBark({ force: true });
+        triggerSoundEvent(sound, "tumble", "playDogBark", { force: true });
       }
 
       emitHud(true);
@@ -4172,8 +4227,14 @@
         ? assets.getBakedImage(`game:${COUNTING_GAME_ID}:decoy`, "none", isNight)
         : null;
       const coatKey = theme.decoySprite === "husky" ? "husky" : "border-collie";
+      const decoyPetSpec = (global.ColliePastureSprites && typeof global.ColliePastureSprites.resolvePetRenderSpec === "function")
+        ? global.ColliePastureSprites.resolvePetRenderSpec(skinId, "run")
+        : null;
       const isSinglePetDecoy = Boolean(
-        theme.decoySprite !== "husky" && skinCfg?.pet?.sheetLayout === "single" && skinCfg?.pet?.sprite
+        theme.decoySprite !== "husky" && (
+          (decoyPetSpec && decoyPetSpec.sheetLayout === "single" && decoyPetSpec.spriteKey)
+          || (skinCfg?.pet?.sheetLayout === "single" && skinCfg?.pet?.sprite)
+        )
       );
       let sheet = null;
       let useSingleDecoy = false;
@@ -4181,10 +4242,14 @@
         sheet = customDecoy;
         useSingleDecoy = !isSpriteSheet2x4(customDecoy);
       } else if (isSinglePetDecoy && assets.getBakedImage) {
-        const coatCfg = global.ColliePastureSprites
-          ? global.ColliePastureSprites.getCoatConfig(coatKey, skinId)
-          : { filter: "none" };
-        sheet = assets.getBakedImage("pet-single", coatCfg.filter, isNight);
+        const decoyFilter = (decoyPetSpec && decoyPetSpec.variant)
+          ? "none"
+          : (global.ColliePastureSprites
+            ? global.ColliePastureSprites.getCoatConfig(coatKey, skinId).filter
+            : "none");
+        const dKey = (decoyPetSpec && decoyPetSpec.spriteKey) || "pet-single";
+        sheet = assets.getBakedImage(dKey, decoyFilter, isNight)
+          || (dKey !== "pet-single" ? assets.getBakedImage("pet-single", decoyFilter, isNight) : null);
         useSingleDecoy = Boolean(sheet);
       } else {
         const sheetObj = assets.getPetSheet ? assets.getPetSheet(coatKey, isNight) : null;

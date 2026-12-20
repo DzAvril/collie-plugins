@@ -921,7 +921,107 @@
     };
   }
 
-  function createDrawer({ root, arrowEl, titleEl, subEl, extraEl, bodyEl, footEl, widenBtn, closeBtn, storage, store, actions, toast, onWhistleEffect, onFlyToTopic, onFocusTopic, onSendToPen, onReleaseToMeadow, onClose }) {
+  /**
+   * Resolve which pet switcher UI (if any) the Whistle hub card should show for a skin:
+   * - "variants": skin explicitly declares pet.variants (e.g. multi-hero external skin)
+   * - "coat": built-in native dog skins (pasture / shanshui) or external skins without custom pet sprites
+   * - "hidden": external skins using custom pet sprite(s) without pet.variants (hides coat row, keeps token count)
+   */
+  function resolveWhistlePetControlMode(skinCfg) {
+    if (!skinCfg || typeof skinCfg !== "object") {
+      return { mode: "coat", variants: [] };
+    }
+    const variants = (skinCfg.pet && Array.isArray(skinCfg.pet.variants))
+      ? skinCfg.pet.variants.filter((v) => v && typeof v.id === "string" && v.id.trim())
+      : [];
+    if (variants.length > 0) {
+      return { mode: "variants", variants };
+    }
+    const skinId = typeof skinCfg.id === "string" ? skinCfg.id.trim().toLowerCase() : "";
+    const isBuiltin = skinCfg.source === "builtin" || skinId === "pasture" || skinId === "shanshui";
+    if (isBuiltin) {
+      return { mode: "coat", variants: [] };
+    }
+    const sprites = (skinCfg.sprites && typeof skinCfg.sprites === "object") ? skinCfg.sprites : null;
+    const hasCustomPetSprite = Boolean(
+      (skinCfg.pet && typeof skinCfg.pet.sprite === "string" && skinCfg.pet.sprite.trim())
+      || (sprites && (sprites["pet-single"] || sprites["collie-sheet"] || sprites["husky-sheet"] || sprites["collie-sleep"]))
+    );
+    if (hasCustomPetSprite) {
+      return { mode: "hidden", variants: [] };
+    }
+    return { mode: "coat", variants: [] };
+  }
+
+  /**
+   * Resolve topic-unit display noun & counter word from skin copy (defaults to 话题羊 / 只).
+   */
+  function resolveSkinTopicUnitLabel(skinCfg) {
+    const labels = (skinCfg && skinCfg.scene && skinCfg.scene.labels && typeof skinCfg.scene.labels === "object")
+      ? skinCfg.scene.labels
+      : {};
+    const sheep = (skinCfg && skinCfg.sheep && typeof skinCfg.sheep === "object") ? skinCfg.sheep : {};
+    const candidates = [
+      labels.topicUnit,
+      labels.sheepUnit,
+      labels.sheepLabel,
+      sheep.unitLabel,
+      sheep.label,
+    ];
+    let unit = "";
+    for (const raw of candidates) {
+      if (typeof raw === "string" && raw.trim()) {
+        unit = raw.trim();
+        break;
+      }
+    }
+    const spritesMod = global.ColliePastureSprites;
+    if (!unit && skinCfg && skinCfg.id && spritesMod && typeof spritesMod.getSkinCopy === "function") {
+      const sc = spritesMod.getSkinCopy(skinCfg.id);
+      if (sc && sc.unit) {
+        return { unit: sc.unit, counter: sc.counter || (sc.unit.endsWith("羊") ? "只" : "个") };
+      }
+    }
+    if (!unit) unit = "话题羊";
+    const rawCounter = (typeof labels.topicCounter === "string" && labels.topicCounter.trim())
+      ? labels.topicCounter.trim()
+      : ((typeof labels.sheepCounter === "string" && labels.sheepCounter.trim())
+        ? labels.sheepCounter.trim()
+        : "");
+    const counter = rawCounter || (unit.endsWith("羊") ? "只" : "个");
+    return { unit, counter };
+  }
+
+  function createDrawer({ root, arrowEl, titleEl, subEl, extraEl, bodyEl, footEl, widenBtn, closeBtn, storage, store, actions, toast, onWhistleEffect, onFlyToTopic, onFocusTopic, onSendToPen, onReleaseToMeadow, onSelectPetVariant, onClose }) {
+    function getSkinCopy() {
+      const appearance = global.ColliePastureAppearance;
+      const spritesMod = global.ColliePastureSprites;
+      const activeSkinId = (appearance && typeof appearance.getSkin === "function")
+        ? appearance.getSkin()
+        : (appearance && typeof appearance.getState === "function" ? appearance.getState().skin : "pasture");
+      if (spritesMod && typeof spritesMod.getSkinCopy === "function") {
+        return spritesMod.getSkinCopy(activeSkinId);
+      }
+      return {
+        skinId: "pasture",
+        isDefaultPasture: true,
+        scene: "草原",
+        barn: "羊圈",
+        unit: "话题羊",
+        counter: "只",
+        hero: "边牧",
+        silo: "粮仓",
+        siloTooltip: "木谷仓 · 今日牧场收成",
+        trough: "狗粮",
+        troughTooltip: "狗粮储备 · 额度监测",
+        troughDesc: "狗粮盆 = 5h 短期额度 · 麻布大粮袋 = 7d 长期额度",
+        mailbox: "路边信箱",
+        pending: "待我拍板",
+        releaseVerb: "放回草原",
+        releaseTooltip: (title) => `将「${title}」放回草原吃草`,
+        sendToBarnVerb: "收进羊圈",
+      };
+    }
     let currentView = null; // { type, id, opts }
     let currentAnchor = null; // { x, y } relative to stage-wrap / viewport
     let currentAnchorBox = null; // { left, top, right, bottom } entity bounding box to clear
@@ -2473,51 +2573,115 @@
       );
       bodyEl.replaceChildren();
 
-      // Compact 6-coat switcher pill bar (instant meadow switch + native PATCH /api/ui-prefs sync!)
+      const activeSkinId = (appearance && typeof appearance.getSkin === "function")
+        ? appearance.getSkin()
+        : (appearance && typeof appearance.getState === "function" ? appearance.getState().skin : "pasture");
+      const skinCfg = (spritesMod && typeof spritesMod.getSkinConfig === "function")
+        ? spritesMod.getSkinConfig(activeSkinId)
+        : null;
+      const petCtrl = resolveWhistlePetControlMode(skinCfg);
+      const { unit: topicUnit, counter: topicCounter } = resolveSkinTopicUnitLabel(skinCfg);
+
+      // Compact pet appearance switcher (6 coats for native dog skins, pet.variants for multi-hero skins, hidden for custom single-hero skins) + context token meta
       const coatCard = el("div", "card");
+      coatCard.dataset.petControl = petCtrl.mode;
       const coatHead = el("div", "card-head");
       const coatMeta = el("span", "card-meta", r.contextWindow
         ? `${s.formatTokenShort(r.contextUsed)} / ${s.formatTokenShort(r.contextWindow)} tokens`
         : `轮换阈值 ${r.rotateAt}%`);
-      coatHead.append(el("span", "", "切换边牧毛色"), coatMeta);
-      const coatPills = el("div", "coat-pills");
-      const coatOrder = [
-        ["border-collie", "边牧", "#3f8d63"],
-        ["husky", "哈士奇", "#3a78bd"],
-        ["shiba", "柴犬", "#c24f32"],
-        ["russian-blue", "蓝猫", "#357e77"],
-        ["ragdoll", "布偶", "#6d6399"],
-        ["black-cat", "黑猫", "#d49a34"],
-      ];
-      for (const [cid, clabel, cdot] of coatOrder) {
-        const pill = el("button", "coat-pill" + (currentCoat === cid ? " active" : ""));
-        pill.type = "button";
-        pill.dataset.coat = cid;
-        const dot = el("span", "coat-dot");
-        dot.style.background = cdot;
-        pill.append(dot, el("span", "", clabel));
-        pill.addEventListener("click", async (ev) => {
-          if (!ev.isTrusted) return;
-          try { localStorage.setItem("collie.coat", JSON.stringify(cid)); } catch (_) {}
-          if (appearance && typeof appearance.applyLook === "function") appearance.applyLook();
-          coatPills.querySelectorAll(".coat-pill").forEach((b) => b.classList.toggle("active", b.dataset.coat === cid));
-          if (actions && typeof actions.saveCoatPref === "function") {
-            actions.saveCoatPref(ev, cid).catch(() => { /* offline/direct mode keeps localStorage */ });
+      if (petCtrl.mode === "coat") {
+        coatHead.append(el("span", "", "切换边牧毛色"), coatMeta);
+        const coatPills = el("div", "coat-pills");
+        const coatOrder = [
+          ["border-collie", "边牧", "#3f8d63"],
+          ["husky", "哈士奇", "#3a78bd"],
+          ["shiba", "柴犬", "#c24f32"],
+          ["russian-blue", "蓝猫", "#357e77"],
+          ["ragdoll", "布偶", "#6d6399"],
+          ["black-cat", "黑猫", "#d49a34"],
+        ];
+        for (const [cid, clabel, cdot] of coatOrder) {
+          const pill = el("button", "coat-pill" + (currentCoat === cid ? " active" : ""));
+          pill.type = "button";
+          pill.dataset.coat = cid;
+          const dot = el("span", "coat-dot");
+          dot.style.background = cdot;
+          pill.append(dot, el("span", "", clabel));
+          pill.addEventListener("click", async (ev) => {
+            if (!ev.isTrusted) return;
+            try { localStorage.setItem("collie.coat", JSON.stringify(cid)); } catch (_) {}
+            if (appearance && typeof appearance.applyLook === "function") appearance.applyLook();
+            coatPills.querySelectorAll(".coat-pill").forEach((b) => b.classList.toggle("active", b.dataset.coat === cid));
+            if (actions && typeof actions.saveCoatPref === "function") {
+              actions.saveCoatPref(ev, cid).catch(() => { /* offline/direct mode keeps localStorage */ });
+            }
+            toast(`已切换毛色：${clabel}`);
+          });
+          coatPills.append(pill);
+        }
+        coatCard.append(coatHead, coatPills);
+      } else if (petCtrl.mode === "variants") {
+        coatHead.append(el("span", "", "切换主角"), coatMeta);
+        const variantPills = el("div", "pet-variant-pills");
+        variantPills.dataset.skinId = activeSkinId;
+        variantPills.setAttribute("role", "radiogroup");
+        variantPills.setAttribute("aria-label", "切换主角");
+        const selectedVariantId = (spritesMod && typeof spritesMod.getSelectedPetVariantId === "function")
+          ? spritesMod.getSelectedPetVariantId(activeSkinId, storage)
+          : (petCtrl.variants[0] ? petCtrl.variants[0].id : null);
+        for (const v of petCtrl.variants) {
+          const isAct = selectedVariantId === v.id;
+          const pill = el("button", "pet-variant-pill" + (isAct ? " active" : ""));
+          pill.type = "button";
+          pill.dataset.skinId = activeSkinId;
+          pill.dataset.variantId = v.id;
+          pill.setAttribute("role", "radio");
+          pill.setAttribute("aria-checked", String(isAct));
+          pill.title = `切换主角：${v.name}`;
+          if (v.icon) {
+            if (v.iconType === "image") {
+              const vImg = document.createElement("img");
+              vImg.className = "pet-variant-img";
+              vImg.src = v.icon;
+              vImg.alt = "";
+              pill.appendChild(vImg);
+            } else {
+              pill.appendChild(el("span", "pet-variant-icon", v.icon));
+            }
           }
-          toast(`已切换毛色：${clabel}`);
-        });
-        coatPills.append(pill);
+          pill.appendChild(el("span", "", v.name));
+          pill.addEventListener("click", () => {
+            let matched = null;
+            if (typeof onSelectPetVariant === "function") {
+              matched = onSelectPetVariant(activeSkinId, v.id, { toast: true });
+            } else if (spritesMod && typeof spritesMod.setSelectedPetVariantId === "function") {
+              matched = spritesMod.setSelectedPetVariantId(activeSkinId, v.id, storage);
+              if (appearance && typeof appearance.applyLook === "function") appearance.applyLook();
+              if (matched) toast(`已切换主角：${matched.name}`);
+            }
+            const nextId = (matched && matched.id) || v.id;
+            variantPills.querySelectorAll(".pet-variant-pill").forEach((b) => {
+              const act = b.dataset.variantId === nextId;
+              b.classList.toggle("active", act);
+              b.setAttribute("aria-checked", String(act));
+            });
+          });
+          variantPills.append(pill);
+        }
+        coatCard.append(coatHead, variantPills);
+      } else {
+        coatHead.append(el("span", "card-meta", "上下文"), coatMeta);
+        coatCard.append(coatHead);
       }
-      coatCard.append(coatHead, coatPills);
       const customPosCount = Object.keys(model.customSheepPositions || {}).length;
       if (customPosCount > 0 && store && typeof store.clearAllCustomSheepPositions === "function") {
         const resetRow = el("div", "quota-pref-row");
-        resetRow.append(el("span", "card-meta", `已有 ${customPosCount} 只话题羊自定义摆放`));
+        resetRow.append(el("span", "card-meta", `已有 ${customPosCount} ${topicCounter}${topicUnit}自定义摆放`));
         const resetAllBtn = el("button", "btn sm", "重置全部位置");
         resetAllBtn.type = "button";
         resetAllBtn.addEventListener("click", () => {
           if (store.clearAllCustomSheepPositions()) {
-            toast("已恢复全部话题羊自动排布");
+            toast(`已恢复全部${topicUnit}自动排布`);
             render();
           }
         });
@@ -2916,7 +3080,10 @@
           taskArea.value = "";
           autoResizeTask();
           syncWhistleSendDisabled();
-          setWhistleStatus(modeTab === "say" ? "已发送，新话题羊即将出现在草地上。" : "已直派 Agent，牧场即将同步。");
+          const skinCopy = getSkinCopy();
+          setWhistleStatus(modeTab === "say"
+            ? `已发送，新${skinCopy.unit}即将出现在${skinCopy.scene}。`
+            : `已直派 Agent，${skinCopy.scene}即将同步。`);
           if (typeof taskArea.focus === "function") {
             try { taskArea.focus({ preventScroll: true }); } catch (_) { taskArea.focus(); }
           }
@@ -2952,7 +3119,8 @@
         const allCard = el("div", "card");
         const details = document.createElement("details");
         const sum = document.createElement("summary");
-        sum.textContent = `全部话题 (${model.allPens.length} · 草地 ${model.meadowTopics?.length || 0} / 羊圈 ${model.barnTopics?.length || 0})`;
+        const skinCopyAll = getSkinCopy();
+        sum.textContent = `全部话题 (${model.allPens.length} · ${skinCopyAll.scene} ${model.meadowTopics?.length || 0} / ${skinCopyAll.barn} ${model.barnTopics?.length || 0})`;
         sum.style.cursor = "pointer";
         sum.style.fontSize = "12px";
         sum.style.fontWeight = "600";
@@ -3014,7 +3182,8 @@
       const ag = model.liveAgents.find(a => a.name === agentName) || model.barnAgents.find(a => a.name === agentName);
       if (!ag) {
         setHeader("Agent 已离场", agentName);
-        bodyEl.replaceChildren(el("div", "card-meta", "该 Agent 已休眠或归仓，可在右侧「羊圈」查阅历史并唤回。"));
+        const sc = getSkinCopy();
+        bodyEl.replaceChildren(el("div", "card-meta", `该 Agent 已休眠或归仓，可在右侧「${sc.barn}」查阅历史并唤回。`));
         return;
       }
 
@@ -3245,14 +3414,14 @@
           stopBtn.disabled = true;
           try {
             await actions.stopAgent(ev, ag.name, false);
-            toast(`${ag.label} 已优雅停机并收入羊圈`);
+            toast(`${ag.label} 已优雅停机并收入${getSkinCopy().barn}`);
             close();
           } catch (err) {
             toast(err.message || "停机失败", true);
             stopBtn.disabled = false;
           }
         });
-        ctrlRow.append(el("span", "card-meta", "保留上下文，可从羊圈随时唤回"), stopBtn);
+        ctrlRow.append(el("span", "card-meta", `保留上下文，可从${getSkinCopy().barn}随时唤回`), stopBtn);
         footEl.append(followRow, ctrlRow);
       }
     }
@@ -3702,9 +3871,10 @@
             headExtra.append(resetPosBtn);
           }
           if (isOnMeadow && pen.state !== "working" && pen.state !== "attention") {
-            const toPenBtn = el("button", "btn sm", "收进羊圈");
+            const sc = getSkinCopy();
+            const toPenBtn = el("button", "btn sm", `收进${sc.barn}`);
             toPenBtn.type = "button";
-            toPenBtn.title = "将该话题收进羊圈（随时可在羊圈放回草原）";
+            toPenBtn.title = `将该话题收进${sc.barn}（随时可在${sc.barn}放回${sc.scene}）`;
             toPenBtn.addEventListener("click", () => {
               close();
               if (typeof onSendToPen === "function") onSendToPen(pen.key, pen.title);
@@ -3712,12 +3882,14 @@
             });
             headExtra.append(toPenBtn);
           } else if (!isOnMeadow) {
-            const toMeadowBtn = el("button", "btn sm primary", "放回草原");
+            const sc = getSkinCopy();
+            const toMeadowBtn = el("button", "btn sm primary", `放回${sc.scene}`);
             toMeadowBtn.type = "button";
-            toMeadowBtn.title = "将该话题放回草原吃草";
+            toMeadowBtn.title = sc.releaseTooltip(pen.title);
             toMeadowBtn.addEventListener("click", () => {
-              if (typeof onReleaseToMeadow === "function") onReleaseToMeadow(pen.key, pen.title);
-              else if (store && typeof store.releaseTopicToMeadow === "function") store.releaseTopicToMeadow(pen.key);
+              const meta = pen.isArchive ? pen : undefined;
+              if (typeof onReleaseToMeadow === "function") onReleaseToMeadow(pen.key, pen.title, meta);
+              else if (store && typeof store.releaseTopicToMeadow === "function") store.releaseTopicToMeadow(pen.key, undefined, meta);
             });
             headExtra.append(toMeadowBtn);
           }
@@ -4620,7 +4792,7 @@
           }
           pendingFiles.length = 0;
           renderThumbs();
-          replyHint.textContent = "已发送，话题羊即将更新进展。";
+          replyHint.textContent = `已发送，${getSkinCopy().unit}即将更新进展。`;
           if (typeof onFocusTopic === "function" && !pen.isFreePasture) onFocusTopic(pen.key);
           // Silent submit: do not trigger whistleRally / disturb other resting sheep
         } catch (err) {
@@ -4683,9 +4855,10 @@
     function renderBarn(model, opts) {
       const barnTopics = Array.isArray(model.barnTopics) ? model.barnTopics : [];
       const tab = (opts && opts.tab) || (barnTopics.length > 0 ? "topics" : "agents");
+      const sc = getSkinCopy();
       setHeader(
-        "羊圈 · 历史话题与归档",
-        `羊圈历史话题 ${barnTopics.length} 个 · 归档 Agent ${model.counts.barnAgents ?? model.barnAgents.length} 个`
+        `${sc.barn} · 历史话题与归档`,
+        `${sc.barn}历史话题 ${barnTopics.length} 个 · 归档 Agent ${model.counts.barnAgents ?? model.barnAgents.length} 个`
       );
       bodyEl.replaceChildren();
 
@@ -4720,12 +4893,12 @@
         const autoLabel = document.createElement("label");
         autoLabel.className = "barn-autopen-label";
         autoLabel.htmlFor = "barn-autopen-select";
-        autoLabel.textContent = "停工话题羊自动回羊圈";
+        autoLabel.textContent = `停工${sc.unit}自动回${sc.barn}`;
 
         const autoSel = document.createElement("select");
         autoSel.id = "barn-autopen-select";
         autoSel.className = "barn-autopen-select";
-        autoSel.setAttribute("aria-label", "停工的话题羊多久自动回羊圈");
+        autoSel.setAttribute("aria-label", `停工的${sc.unit}多久自动回${sc.barn}`);
         for (const opt of storeMod.AUTO_PEN_OPTIONS) {
           const o = document.createElement("option");
           o.value = String(opt.value);
@@ -4750,12 +4923,12 @@
         numInput.type = "number";
         numInput.inputMode = "numeric";
         numInput.step = "1";
-        numInput.setAttribute("aria-label", "自定义自动回羊圈数值");
+        numInput.setAttribute("aria-label", `自定义自动回${sc.barn}数值`);
 
         const unitSel = document.createElement("select");
         unitSel.id = "barn-autopen-custom-unit";
         unitSel.className = "barn-autopen-custom-unit";
-        unitSel.setAttribute("aria-label", "自定义自动回羊圈单位");
+        unitSel.setAttribute("aria-label", `自定义自动回${sc.barn}单位`);
         for (const u of units) {
           const uo = document.createElement("option");
           uo.value = u.key;
@@ -4788,7 +4961,7 @@
           const nextModel = store.getModel();
           if (!nextModel) return;
           const nextBarnTopics = Array.isArray(nextModel.barnTopics) ? nextModel.barnTopics : [];
-          subEl.textContent = `羊圈历史话题 ${nextBarnTopics.length} 个 · 归档 Agent ${nextModel.counts.barnAgents ?? nextModel.barnAgents.length} 个`;
+          subEl.textContent = `${sc.barn}历史话题 ${nextBarnTopics.length} 个 · 归档 Agent ${nextModel.counts.barnAgents ?? nextModel.barnAgents.length} 个`;
           tTopics.textContent = `历史话题 (${nextBarnTopics.length})`;
           if (typeof redrawBarnList === "function") redrawBarnList(nextModel);
           lastRenderedViewSig = computeViewSignature(nextModel, currentView);
@@ -4820,7 +4993,7 @@
           customOpt.textContent = `自定义（${lbl}）`;
           autoSel.value = customSentinel;
           if (typeof toast === "function" && (saved !== prevMs || parsed.unit !== prevUnit || source === "click" || source === "enter")) {
-            toast(`已设为停工 ${lbl} 后自动回羊圈`);
+            toast(`已设为停工 ${lbl} 后自动回${sc.barn}`);
           }
           syncBarnCountAfterChange();
           return true;
@@ -4868,8 +5041,8 @@
           numInput.classList.remove("is-invalid");
           if (typeof toast === "function") {
             toast(saved === 0
-              ? "已设为「不自动」，停工话题羊将持续留在草原"
-              : `已设为停工 ${storeMod.formatAutoPenLabel(saved)} 后自动回羊圈`);
+              ? `已设为「不自动」，停工${sc.unit}将持续留在${sc.scene}`
+              : `已设为停工 ${storeMod.formatAutoPenLabel(saved)} 后自动回${sc.barn}`);
           }
           syncBarnCountAfterChange();
         });
@@ -4898,14 +5071,14 @@
 
         autoRow.append(autoLabel, autoSel);
         customRow.append(customPrefix, numInput, unitSel, applyBtn);
-        const autoHint = el("div", "barn-autopen-hint", "仅对停工空闲且未打开对话的羊生效；手动放回草原将重新计时");
+        const autoHint = el("div", "barn-autopen-hint", `仅对停工空闲且未打开对话的${sc.unit}生效；手动放回${sc.scene}将重新计时`);
         autoBar.append(autoRow, customRow, customErr, autoHint);
         bodyEl.appendChild(autoBar);
       }
 
       cleanupBarnSearch();
-      const filterInput = el("input", "input");
-      filterInput.placeholder = tab === "topics" ? "搜索羊圈及全库历史话题…" : "按标签、话题或引擎筛选历史 Agent…";
+      const filterInput = el("input", "input barn-filter-input");
+      filterInput.placeholder = tab === "topics" ? `搜索${sc.barn}及全库历史话题…` : "按标签、话题或引擎筛选历史 Agent…";
       if (opts && typeof opts.filterText === "string" && opts.filterText) {
         filterInput.value = opts.filterText;
       }
@@ -4931,7 +5104,7 @@
             ];
         rangeBar = el("div", "barn-range-bar");
         rangeBar.setAttribute("role", "group");
-        rangeBar.setAttribute("aria-label", "按活跃时间筛选羊圈话题");
+        rangeBar.setAttribute("aria-label", `按活跃时间筛选${sc.barn}话题`);
         for (const r of ranges) {
           const btn = el("button", "barn-range-pill" + (activeTimeRange === r.key ? " active" : ""), r.label);
           btn.type = "button";
@@ -5023,6 +5196,7 @@
           const pageItems = items.slice(0, visibleLimit);
           for (const p of pageItems) {
             if (p.isArchive) {
+              const itemWrap = el("div", "barn-topic-item");
               const row = el("button", "btn barn-archive-row");
               row.type = "button";
               const top = el("div", "barn-archive-row-top");
@@ -5046,7 +5220,23 @@
 
               row.append(top, metaSpan);
               row.addEventListener("click", () => open("topic", p.key, { archiveTopic: p }));
-              listWrap.appendChild(row);
+
+              const releaseBtn = el("button", "btn sm barn-release-btn", `放回${sc.scene}`);
+              releaseBtn.type = "button";
+              releaseBtn.title = sc.releaseTooltip(p.title);
+              releaseBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                close();
+                if (typeof onReleaseToMeadow === "function") {
+                  onReleaseToMeadow(p.key, p.title, p);
+                } else if (store && typeof store.releaseTopicToMeadow === "function") {
+                  store.releaseTopicToMeadow(p.key, undefined, p);
+                  if (typeof onFlyToTopic === "function") onFlyToTopic(p.key);
+                }
+              });
+
+              itemWrap.append(row, releaseBtn);
+              listWrap.appendChild(itemWrap);
               continue;
             }
 
@@ -5069,9 +5259,9 @@
             row.appendChild(timeSpan);
             row.addEventListener("click", () => open("topic", p.key));
 
-            const releaseBtn = el("button", "btn sm barn-release-btn", "放回草原");
+            const releaseBtn = el("button", "btn sm barn-release-btn", `放回${sc.scene}`);
             releaseBtn.type = "button";
-            releaseBtn.title = `将「${p.title}」放回草原吃草`;
+            releaseBtn.title = sc.releaseTooltip(p.title);
             releaseBtn.addEventListener("click", (ev) => {
               ev.stopPropagation();
               close();
@@ -5117,6 +5307,7 @@
             if (archiveItems.length > 0) {
               listWrap.appendChild(el("div", "barn-archive-section-head", `全库正文历史归档 (${archiveItems.length})`));
               for (const tp of archiveItems) {
+                const itemWrap = el("div", "barn-topic-item");
                 const row = el("button", "btn barn-archive-row");
                 row.type = "button";
                 const top = el("div", "barn-archive-row-top");
@@ -5134,7 +5325,23 @@
 
                 row.append(top, metaSpan);
                 row.addEventListener("click", () => open("topic", tp.key, { archiveTopic: tp }));
-                listWrap.appendChild(row);
+
+                const releaseBtn = el("button", "btn sm barn-release-btn", `放回${sc.scene}`);
+                releaseBtn.type = "button";
+                releaseBtn.title = sc.releaseTooltip(tp.title);
+                releaseBtn.addEventListener("click", (ev) => {
+                  ev.stopPropagation();
+                  close();
+                  if (typeof onReleaseToMeadow === "function") {
+                    onReleaseToMeadow(tp.key, tp.title, tp);
+                  } else if (store && typeof store.releaseTopicToMeadow === "function") {
+                    store.releaseTopicToMeadow(tp.key, undefined, tp);
+                    if (typeof onFlyToTopic === "function") onFlyToTopic(tp.key);
+                  }
+                });
+
+                itemWrap.append(row, releaseBtn);
+                listWrap.appendChild(itemWrap);
               }
             }
 
@@ -5144,9 +5351,9 @@
             }
             if (hs.query === rawQ && hs.status === "error") {
               if (!items.length) {
-                listWrap.appendChild(el("div", "card-meta", `本地羊圈未找到「${rawQ}」，全库检索暂不可用。`));
+                listWrap.appendChild(el("div", "card-meta", `本地${sc.barn}未找到「${rawQ}」，全库检索暂不可用。`));
               } else {
-                listWrap.appendChild(el("div", "search-drop-status", "全库历史检索暂不可用，当前仅显示已加载的羊圈话题"));
+                listWrap.appendChild(el("div", "search-drop-status", `全库历史检索暂不可用，当前仅显示已加载的${sc.barn}话题`));
               }
               return;
             }
@@ -5161,7 +5368,7 @@
               ? `未找到包含「${rawQ}」的历史话题。`
               : (activeTimeRange !== "all"
                 ? "当前时间范围内暂无历史话题，可切换「全部」浏览。"
-                : "当前所有活跃话题都在草地上，羊圈里暂无更多历史话题。")));
+                : `当前所有活跃话题都在${sc.scene}，${sc.barn}里暂无更多历史话题。`)));
           }
           return;
         }
@@ -5398,12 +5605,13 @@
         }
       });
 
+      const scTrough = getSkinCopy();
       const subTitle = q.available
-        ? `主显示：${q.primaryName} · 狗粮盆(5h) / 麻布粮袋(7d)`
+        ? `主显示：${q.primaryName} · ${scTrough.troughDesc}`
         : costSummary.available
           ? "仅检测到费用摘要 · 滚动额度未接入"
           : "未接入滚动额度监控";
-      setHeader("狗粮储备 · 额度监测", subTitle, refreshBtn, "silo");
+      setHeader(scTrough.troughTooltip, subTitle, refreshBtn, "silo");
       bodyEl.replaceChildren();
 
       const hasAnyQuotaOrCost = Boolean(q.available || (q.agents && q.agents.length) || costSummary.available);
@@ -5411,7 +5619,7 @@
         const emptyCard = el("div", "card");
         emptyCard.append(
           el("div", "card-head", "暂未接入滚动额度监控"),
-          el("div", "card-meta", "配置 Collie 原生额度监控插件或各 Provider 额度后，狗粮盆（5h 短期额度）、麻布大粮袋（7d 长期额度）及可选的 24H/7d 费用摘要将自动展示。")
+          el("div", "card-meta", `配置 Collie 原生额度监控插件或各 Provider 额度后，${scTrough.troughDesc} 及可选的 24H/7d 费用摘要将自动展示。`)
         );
         bodyEl.appendChild(emptyCard);
         return;
@@ -5645,8 +5853,9 @@
     function renderSilo(model) {
       const s = global.ColliePastureStore;
       const t = model.tokens;
+      const scSilo = getSkinCopy();
       setHeader(
-        "谷仓 · 今日牧场收成账本",
+        scSilo.isDefaultPasture ? "谷仓 · 今日牧场收成账本" : scSilo.siloTooltip,
         "数据源：Collie Hub 原生统计",
         null,
         "silo"
@@ -5685,17 +5894,17 @@
       }
       bodyEl.appendChild(grid);
 
-      // 2. Today's Pasture Harvest Summary (Active Meadow Topics / Barn Historical Topics / Working Agents)
+      // 2. Today's Harvest Summary (Active Topics / Archived Topics / Working Agents)
       const harvestCard = el("div", "card");
-      harvestCard.append(el("div", "card-head", "今日牧场收成"));
+      harvestCard.append(el("div", "card-head", `今日${scSilo.silo}收成`));
       const hStats = el("div", "kv-grid-3");
       const addMiniStat = (label, val) => {
         const b = el("div", "kv");
         b.append(el("div", "kv-label", label), el("div", "kv-val", String(val)));
         hStats.append(b);
       };
-      addMiniStat("草地活跃话题", model.counts.meadowTopics ?? (model.meadowTopics || []).length);
-      addMiniStat("羊圈历史话题", model.counts.barn ?? (model.barnTopics || []).length);
+      addMiniStat(`${scSilo.scene}活跃话题`, model.counts.meadowTopics ?? (model.meadowTopics || []).length);
+      addMiniStat(`${scSilo.barn}历史话题`, model.counts.barn ?? (model.barnTopics || []).length);
       addMiniStat("正在执行 Agent", model.counts.working ?? 0);
       harvestCard.append(hStats);
 
@@ -5965,6 +6174,33 @@
       }
     }
 
+    if (global && typeof global.addEventListener === "function") {
+      global.addEventListener("collie:skin", () => {
+        if (currentView && ["whistle", "barn", "trough", "silo"].includes(currentView.type)) {
+          render();
+          reposition();
+        }
+      });
+      global.addEventListener("collie:pet-variant", (ev) => {
+        if (!currentView || currentView.type !== "whistle") return;
+        const det = ev && ev.detail ? ev.detail : null;
+        if (!det || !det.variantId) return;
+        const wrap = bodyEl && typeof bodyEl.querySelector === "function"
+          ? bodyEl.querySelector(".pet-variant-pills")
+          : null;
+        if (wrap && (!det.skinId || wrap.dataset.skinId === det.skinId) && typeof wrap.querySelectorAll === "function") {
+          wrap.querySelectorAll(".pet-variant-pill").forEach((b) => {
+            const act = b.dataset.variantId === det.variantId;
+            b.classList.toggle("active", act);
+            b.setAttribute("aria-checked", String(act));
+          });
+        } else {
+          render();
+          reposition();
+        }
+      });
+    }
+
     return {
       open,
       close,
@@ -6101,6 +6337,8 @@
     computePendingFloatState,
     resolvePendingCardContent,
     buildArchiveTopicPen,
+    resolveWhistlePetControlMode,
+    resolveSkinTopicUnitLabel,
     createDrawer,
   });
   global.ColliePastureDrawer = api;

@@ -25,8 +25,8 @@ Collie Topic-first 2.5D 可视化交互草原插件（支持 **Linux** 与 **mac
   - **Free-Drag Topic Sheep**: Drag any topic sheep to your preferred meadow spot with perspective/boundary clamping, `localStorage` persistence, and one-click reset.
   - Press `V` (or toggle in the top bar) to switch between **Topic Flock** and **Machine Camps**.
 - **2 Built-in Original Themes & External DIY Skin Pack Protocol (`画风皮肤` / Skin SDK v1)**:
-  - Ships with 2 original hand-crafted themes — **Watercolor Meadow (`水彩草原`)** and **Chinese Shan Shui Ink-Wash (`中国山水画`)** — with instant zero-reload hot switching.
-  - **External DIY Skin Packs**: Drop a skin folder into `~/.collie/collie-pasture/skins/<skin-id>/skin.json` (or `COLLIE_PASTURE_SKINS_DIR`) for zero-restart hot discovery via `GET /api/skins`, with strict realpath confinement, image-only whitelist, CSS variable sanitization, sandbox CSP, and graceful game compatibility degradation. See [docs/SKIN_SDK.md](docs/SKIN_SDK.md) for the full schema and starter template.
+  - Ships with 2 original hand-crafted themes — **Watercolor Meadow (`水彩草原`)** and **Chinese Shan Shui Ink-Wash (`中国山水画`)** (featuring 4 selectable ink-wash heroes via `pet.variants`: 丹顶仙鹤 / 青衫剑客 / 蓑笠隐士 / 墨竹熊猫 alongside the default ink-wash Border Collie) — with instant zero-reload hot switching.
+  - **External DIY Skin Packs**: Drop a skin folder into `~/.collie/collie-pasture/skins/<skin-id>/skin.json` (or `COLLIE_PASTURE_SKINS_DIR`) for zero-restart hot discovery via `GET /api/skins`, supporting `pet.variants` selectable heroes (auto-hiding the dog coat picker on custom-hero skins and exposing a Whistle Hub hero switcher), `audio.preset` + 5 zero-footprint WebAudio presets (`shanshui` / `arcade8bit` / `xianxia` / `moba` / `cartoon`) with optional custom audio files, global skin-themed copy & data-driven overhead bubbles, deterministic conflict-free sheep character assignment (`MAX_CHARACTERS=128`) with on-demand lazy loading, strict realpath confinement, image-only/audio-only whitelist, CSS variable sanitization, sandbox CSP, and graceful game compatibility degradation. See [docs/SKIN_SDK.md](docs/SKIN_SDK.md) for the full schema and starter template.
 - **3 Live-Meadow Pure-Frontend Mini-Games & Daily Wellness Tracker (`游乐模式`)**:
   - Play directly on your live working pasture without leaving or mutating any Collie state, with instant `Esc` exit and zero backend/network calls:
     1. **Herding (`牧羊赶圈`)**: Herd your real topic sheep into the goal zone with herding waves, topic-name score popups, and automatic playful-sheep fill when few topics are active.
@@ -119,7 +119,7 @@ rm -rf "${COLLIE_DIR:-$HOME/.collie}/collie-pasture"
 python3 -m unittest discover -s plugins/collie-pasture/tests -v
 
 # Frontend store, layout, Markdown, actions, popover & weather tests (Node 20+)
-node --test plugins/collie-pasture/tests/test_store.mjs
+node --test plugins/collie-pasture/tests/test_store.mjs plugins/collie-pasture/tests/test_whistle_pet_control.mjs
 
 # Strict manifest validation
 collie plugin validate --strict plugins/collie-pasture

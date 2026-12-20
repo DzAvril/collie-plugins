@@ -375,7 +375,7 @@
   function drawRouterPet(ctx, opts) {
     const {
       x, y, scale, dir, pose, gaitFrame, clock, coatId,
-      assets, nightAlpha, isSelected, isHovered, selectRingColor,
+      assets, nightAlpha, isSelected, isHovered, selectRingColor, variantId,
     } = opts;
 
     const sc = scale || 1;
@@ -386,23 +386,36 @@
 
     const isRun = pose === "run";
     const isSleep = pose === "sleep";
+    const skinId = (assets && typeof assets.getSkinId === "function" ? assets.getSkinId() : null) || undefined;
     const skinCfg = assets && typeof assets.getSkinConfig === "function" ? assets.getSkinConfig() : null;
     const petSpec = (skinCfg && skinCfg.pet) || null;
-    const petLayout = (petSpec && petSpec.sheetLayout) || "sheet-2x4";
-    const isSinglePet = petLayout === "single" && Boolean(petSpec && petSpec.sprite);
-    const baseHeight = Number(petSpec && petSpec.baseHeight) || PET_BASE_H;
-    const sleepHeight = Number(petSpec && petSpec.sleepHeight) || 74;
-    const anchorYRatio = Number(petSpec && petSpec.anchorY) || 0.82;
-    const hitWRatio = Number(petSpec && petSpec.hitWidthRatio) || 0.92;
-    const hitHRatio = Number(petSpec && petSpec.hitHeightRatio) || 0.86;
-    const runBobAmp = Number(petSpec && petSpec.runBob) || 0;
+    const resolvedSpec = (global.ColliePastureSprites && typeof global.ColliePastureSprites.resolvePetRenderSpec === "function" && skinId)
+      ? global.ColliePastureSprites.resolvePetRenderSpec(skinId, pose, variantId)
+      : null;
+    const activeVariant = resolvedSpec ? resolvedSpec.variant : null;
+    const petLayout = (resolvedSpec && resolvedSpec.sheetLayout) || (petSpec && petSpec.sheetLayout) || "sheet-2x4";
+    const singleSpriteKey = resolvedSpec && resolvedSpec.spriteKey
+      ? resolvedSpec.spriteKey
+      : (petLayout === "single" && petSpec && petSpec.sprite ? "pet-single" : null);
+    const fallbackSingleKey = (resolvedSpec && resolvedSpec.fallbackSpriteKey) || "pet-single";
+    const isSinglePet = petLayout === "single" && Boolean(singleSpriteKey);
+    const baseHeight = Number((resolvedSpec && resolvedSpec.baseHeight) || (petSpec && petSpec.baseHeight)) || PET_BASE_H;
+    const sleepHeight = Number((resolvedSpec && resolvedSpec.sleepHeight) || (petSpec && petSpec.sleepHeight)) || 74;
+    const anchorYRatio = Number((resolvedSpec && resolvedSpec.anchorY) || (petSpec && petSpec.anchorY)) || 0.82;
+    const hitWRatio = Number((resolvedSpec && resolvedSpec.hitWidthRatio) || (petSpec && petSpec.hitWidthRatio)) || 0.92;
+    const hitHRatio = Number((resolvedSpec && resolvedSpec.hitHeightRatio) || (petSpec && petSpec.hitHeightRatio)) || 0.86;
+    const runBobAmp = Number((resolvedSpec ? resolvedSpec.runBob : (petSpec && petSpec.runBob))) || 0;
 
     const breathScaleY = isRun ? 1.0 : (1 + Math.sin(clock * 2.4) * 0.015);
     const drawSize = baseHeight * sc;
 
     // 1. Soft radial-gradient ground contact shadow beneath paws (zero hard black disc!)
-    const shadowRx = (isSleep ? (Number(petSpec && petSpec.shadowRxSleep) || 48) : (Number(petSpec && petSpec.shadowRx) || 52)) * sc;
-    const shadowRy = (isSleep ? (Number(petSpec && petSpec.shadowRySleep) || 15) : (Number(petSpec && petSpec.shadowRy) || 16)) * sc;
+    const shadowRx = (isSleep
+      ? (Number((resolvedSpec && resolvedSpec.shadowRxSleep) || (petSpec && petSpec.shadowRxSleep)) || 48)
+      : (Number((resolvedSpec && resolvedSpec.shadowRx) || (petSpec && petSpec.shadowRx)) || 52)) * sc;
+    const shadowRy = (isSleep
+      ? (Number((resolvedSpec && resolvedSpec.shadowRySleep) || (petSpec && petSpec.shadowRySleep)) || 15)
+      : (Number((resolvedSpec && resolvedSpec.shadowRy) || (petSpec && petSpec.shadowRy)) || 16)) * sc;
     drawContactShadow(ctx, x, y - 3 * sc, shadowRx, shadowRy, nightAlpha);
 
     if (isSelected || isHovered) {
@@ -414,18 +427,26 @@
     let hitH = drawSize * hitHRatio;
 
     if (isSinglePet && assets) {
-      const skinId = typeof assets.getSkinId === "function" ? assets.getSkinId() : undefined;
-      const coatCfg = global.ColliePastureSprites ? global.ColliePastureSprites.getCoatConfig(coatId, skinId) : { filter: "none" };
-      const img = assets.getBakedImage("pet-single", coatCfg.filter, isNight);
+      // Bespoke single-sprite pet variants (e.g. shanshui crane/swordsman/angler/panda) render in their own hand-painted palette
+      // without inheriting dog-coat hue/sepia filters from pasture or peer defaults.
+      const singleFilter = activeVariant
+        ? "none"
+        : (global.ColliePastureSprites ? global.ColliePastureSprites.getCoatConfig(coatId, skinId).filter : "none");
+      const img = assets.getBakedImage(singleSpriteKey, singleFilter, isNight)
+        || (fallbackSingleKey && fallbackSingleKey !== singleSpriteKey ? assets.getBakedImage(fallbackSingleKey, singleFilter, isNight) : null)
+        || (singleSpriteKey !== "pet-single" ? assets.getBakedImage("pet-single", singleFilter, isNight) : null);
       if (img) {
         const iw = img.naturalWidth || img.width || 1;
         const ih = img.naturalHeight || img.height || 1;
-        const sh = (isSleep ? sleepHeight : baseHeight) * sc;
+        const hasDedicatedSleep = Boolean(isSleep && activeVariant && activeVariant.sleepSheetKey && singleSpriteKey === activeVariant.sleepSheetKey);
+        const sh = (isSleep ? (hasDedicatedSleep ? sleepHeight : baseHeight * 0.88) : baseHeight) * sc;
         const sw = sh * (iw / ih);
         const runBob = isRun ? (-Math.abs(Math.sin((gaitFrame || 0) * Math.PI * 0.5)) * (runBobAmp || 3.0) * sc) : 0;
+        const runTilt = isRun ? Math.sin((gaitFrame || 0) * Math.PI * 0.5) * 0.045 : 0;
         ctx.save();
         ctx.translate(x, y + runBob);
         ctx.scale(flipX, breathScaleY);
+        if (runTilt) ctx.rotate(runTilt);
         ctx.drawImage(img, -sw * 0.50, -sh * 0.92, sw, sh);
         ctx.restore();
         return { topY: y - sh * anchorYRatio, width: Math.max(sw * hitWRatio, drawSize * 0.6), height: sh * hitHRatio };
@@ -433,9 +454,10 @@
     }
 
     if (isSleep && assets) {
-      const skinId = typeof assets.getSkinId === "function" ? assets.getSkinId() : undefined;
       const coatCfg = global.ColliePastureSprites ? global.ColliePastureSprites.getCoatConfig(coatId, skinId) : { filter: "none" };
-      const sleepImg = assets.getBakedImage("collie-sleep", coatCfg.filter, isNight);
+      const sleepKey = (activeVariant && activeVariant.sleepSheetKey) ? activeVariant.sleepSheetKey : "collie-sleep";
+      const sleepImg = assets.getBakedImage(sleepKey, coatCfg.filter, isNight)
+        || (sleepKey !== "collie-sleep" ? assets.getBakedImage("collie-sleep", coatCfg.filter, isNight) : null);
       if (sleepImg) {
         const iw = sleepImg.naturalWidth || sleepImg.width || 1;
         const ih = sleepImg.naturalHeight || sleepImg.height || 1;
@@ -451,7 +473,15 @@
     }
 
     if (assets) {
-      const { sheet } = assets.getPetSheet(coatId, isNight);
+      let sheet = null;
+      if (activeVariant && activeVariant.sheetKey && petLayout === "sheet-2x4") {
+        const coatCfg = global.ColliePastureSprites ? global.ColliePastureSprites.getCoatConfig(coatId, skinId) : { filter: "none" };
+        sheet = assets.getBakedImage(activeVariant.sheetKey, coatCfg.filter, isNight);
+      }
+      if (!sheet) {
+        const res = assets.getPetSheet(coatId, isNight);
+        sheet = res ? res.sheet : null;
+      }
       if (sheet) {
         const row = isBack ? 1 : 0;
         const col = isRun ? (((Math.floor(gaitFrame || 0) % 4) + 4) % 4) : 0;
@@ -611,14 +641,34 @@
     ctx.restore();
   }
 
-  function getWhistleBubbleText(state) {
+  function getWhistleBubbleText(state, skinId, seed) {
+    const SpritesMod = global.ColliePastureSprites;
+    const resolvedSkin = (skinId && SpritesMod && typeof SpritesMod.resolveSkinId === "function")
+      ? SpritesMod.resolveSkinId(skinId)
+      : (skinId || "pasture");
+    if (resolvedSkin !== "pasture" && SpritesMod && typeof SpritesMod.getSkinBubble === "function") {
+      if (state === "attention") return SpritesMod.getSkinBubble(resolvedSkin, "attention", { seed });
+      if (state === "working") return SpritesMod.getSkinBubble(resolvedSkin, "working", { seed });
+      if (state === "scheduled") return SpritesMod.getSkinBubble(resolvedSkin, "rest", { seed });
+      return SpritesMod.getSkinBubble(resolvedSkin, "idle", { seed });
+    }
     if (state === "attention") return "等你拍板!";
     if (state === "working") return "忙着呢";
     if (state === "scheduled") return "定好闹钟啦";
     return "咩~";
   }
 
-  function getPettingReaction(kind, coatId) {
+  function getPettingReaction(kind, coatId, skinId, seed) {
+    const SpritesMod = global.ColliePastureSprites;
+    const resolvedSkin = (skinId && SpritesMod && typeof SpritesMod.resolveSkinId === "function")
+      ? SpritesMod.resolveSkinId(skinId)
+      : (skinId || "pasture");
+    if (resolvedSkin !== "pasture" && SpritesMod && typeof SpritesMod.getSkinBubble === "function") {
+      if (kind === "collie") {
+        return { bubble: SpritesMod.getSkinBubble(resolvedSkin, "hero", { seed }), hearts: 3, hopHeight: 16 };
+      }
+      return { bubble: SpritesMod.getSkinBubble(resolvedSkin, "poke", { seed }), hearts: 3, hopHeight: 14 };
+    }
     if (kind === "collie") {
       if (coatId === "husky") return { bubble: "嗷呜~", hearts: 3, hopHeight: 16 };
       if (coatId === "russian-blue" || coatId === "ragdoll" || coatId === "black-cat") {

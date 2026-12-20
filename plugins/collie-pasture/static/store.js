@@ -5,6 +5,7 @@
   const WORKING_STATUSES = new Set(["starting", "working", "retrying"]);
   const STORAGE_MANUAL_PEN = "collie.pasture.manualPenTopics";
   const STORAGE_MANUAL_MEADOW = "collie.pasture.manualMeadowTopics";
+  const STORAGE_RESTORED_ARCHIVES = "collie.pasture.restoredArchiveTopics";
   const STORAGE_MEADOW_RELEASED_AT = "collie.pasture.meadowReleasedAt";
   const STORAGE_AUTO_PEN_IDLE_MS = "collie.pasture.autoPenIdleMs";
   const STORAGE_AUTO_PEN_UNIT = "collie.pasture.autoPenUnit";
@@ -890,6 +891,7 @@
     resolvedCardIds,
     manualPenTopics,
     manualMeadowTopics,
+    restoredArchiveTopics,
     meadowReleasedAt,
     customSheepPositions,
     autoPenIdleMs,
@@ -1455,9 +1457,87 @@
       if (pen.title) liveTopicKeys.add(pen.title);
     }
     const archiveTopics = [];
+    const restoredArchiveMap = (restoredArchiveTopics && typeof restoredArchiveTopics === "object")
+      ? restoredArchiveTopics
+      : {};
+    const promotedArchiveKeys = new Set();
+
+    const buildRestoredArchivePen = (h) => {
+      const k = String((h && (h.key || h.title)) || "").trim();
+      const title = String((h && (h.title || h.key)) || k).trim() || k;
+      const hydratedList = (hydratedTopicEntries instanceof Map && hydratedTopicEntries.has(k))
+        ? hydratedTopicEntries.get(k)
+        : [];
+      const entries = Array.isArray(hydratedList) ? hydratedList : [];
+      const latestEntry = entries.length ? entries[entries.length - 1] : null;
+      const latestAt = (latestEntry && latestEntry.at) || (h && h.latestAt) || "";
+      const latestMsgMs = Math.max(Number((h && h.latestMsgMs) || 0), latestAt ? (Date.parse(latestAt) || 0) : 0);
+      const latestSummary = (h && h.latestSummary) ? String(h.latestSummary) : "";
+      const preview = (latestEntry && latestEntry.text)
+        ? String(latestEntry.text).replace(/\s+/g, " ").trim().slice(0, 120)
+        : (latestSummary || (h && h.preview) || "历史归档话题 · 点击加载完整对话");
+      return {
+        key: k,
+        title,
+        isFreePasture: false,
+        isTimerOnly: false,
+        isArchive: true,
+        isRestoredArchive: true,
+        state: "idle",
+        stateLabel: "历史归档",
+        onMeadow: true,
+        inPen: false,
+        inManualMeadow: true,
+        canSendToPen: true,
+        pinned: Boolean(h && h.pinned),
+        hasUnread: false,
+        unreadCount: 0,
+        hasWaitingTimer: false,
+        timerCount: 0,
+        entries,
+        agents: [],
+        workers: [],
+        timers: [],
+        attentionCards: [],
+        reviewCards: [],
+        attentionTotal: 0,
+        attentionAgentCount: 0,
+        workingCount: 0,
+        scheduledCount: 0,
+        entryCount: Math.max(Number((h && h.entryCount) || 0), entries.length),
+        workerCount: Number((h && h.workerCount) || 0),
+        latestAt,
+        latestMsgMs,
+        latestSummary,
+        preview,
+        maxEntryNum: entries.reduce((mx, e) => Math.max(mx, entryIdNum(e && e.id)), 0),
+      };
+    };
+
     for (const h of normalizedHistory) {
       if (liveTopicKeys.has(h.key) || liveTopicKeys.has(h.title)) continue;
+      if (!manualPenSet.has(h.key) && (manualMeadowSet.has(h.key) || Object.prototype.hasOwnProperty.call(restoredArchiveMap, h.key))) {
+        const promoted = buildRestoredArchivePen(h);
+        allPens.push(promoted);
+        meadowTopics.push(promoted);
+        promotedArchiveKeys.add(h.key);
+        continue;
+      }
       archiveTopics.push(h);
+    }
+
+    // Also restore persisted archive topics even before /api/super/topics finishes loading on cold page reload
+    for (const [rk, rmeta] of Object.entries(restoredArchiveMap)) {
+      const k = String(rk || "").trim();
+      if (!k || liveTopicKeys.has(k) || promotedArchiveKeys.has(k) || manualPenSet.has(k)) continue;
+      const promoted = buildRestoredArchivePen({
+        ...(rmeta && typeof rmeta === "object" ? rmeta : {}),
+        key: k,
+        title: (rmeta && rmeta.title) || k,
+      });
+      allPens.push(promoted);
+      meadowTopics.push(promoted);
+      promotedArchiveKeys.add(k);
     }
 
     if (archiveTopics.length > 0) {
@@ -1624,6 +1704,7 @@
 
     const manualPenTopics = loadJsonSet(STORAGE_MANUAL_PEN);
     const manualMeadowTopics = loadJsonSet(STORAGE_MANUAL_MEADOW);
+    const restoredArchiveTopics = loadJsonMap(STORAGE_RESTORED_ARCHIVES);
     const meadowReleasedAt = loadJsonMap(STORAGE_MEADOW_RELEASED_AT);
     let customSheepPositions = normalizeCustomSheepPositions(loadJsonMap(STORAGE_SHEEP_POSITIONS));
     const unreadFinishedTopics = loadJsonSet(STORAGE_UNREAD_DONE);
@@ -1786,6 +1867,10 @@
       manualPenTopics.add(k);
       manualMeadowTopics.delete(k);
       unreadFinishedTopics.delete(k);
+      if (Object.prototype.hasOwnProperty.call(restoredArchiveTopics, k)) {
+        delete restoredArchiveTopics[k];
+        saveJsonMap(STORAGE_RESTORED_ARCHIVES, restoredArchiveTopics);
+      }
       if (Object.prototype.hasOwnProperty.call(customSheepPositions, k)) {
         delete customSheepPositions[k];
         saveJsonMap(STORAGE_SHEEP_POSITIONS, customSheepPositions);
@@ -1846,12 +1931,25 @@
       return true;
     }
 
-    function releaseTopicToMeadow(topicKey, explicitNowMs) {
+    function releaseTopicToMeadow(topicKey, explicitNowMs, archiveMeta) {
       const k = String(topicKey || "").trim();
       if (!k || k === "__free__") return false;
       manualPenTopics.delete(k);
       manualMeadowTopics.add(k);
       meadowReleasedAt[k] = Number(explicitNowMs || nowFn());
+      if (archiveMeta && typeof archiveMeta === "object") {
+        restoredArchiveTopics[k] = {
+          key: k,
+          title: String(archiveMeta.title || k).trim() || k,
+          latestAt: String(archiveMeta.latestAt || ""),
+          latestMsgMs: Number(archiveMeta.latestMsgMs || 0),
+          entryCount: Number(archiveMeta.entryCount || 0),
+          workerCount: Number(archiveMeta.workerCount || 0),
+          latestSummary: String(archiveMeta.latestSummary || archiveMeta.preview || "").slice(0, 160),
+          pinned: Boolean(archiveMeta.pinned),
+        };
+        saveJsonMap(STORAGE_RESTORED_ARCHIVES, restoredArchiveTopics);
+      }
       saveJsonSet(STORAGE_MANUAL_PEN, manualPenTopics);
       saveJsonSet(STORAGE_MANUAL_MEADOW, manualMeadowTopics);
       saveJsonMap(STORAGE_MEADOW_RELEASED_AT, meadowReleasedAt);
@@ -2068,6 +2166,7 @@
         resolvedCardIds: activeResolvedSet(),
         manualPenTopics,
         manualMeadowTopics,
+        restoredArchiveTopics,
         meadowReleasedAt,
         customSheepPositions,
         autoPenIdleMs,
@@ -2164,6 +2263,7 @@
           resolvedCardIds: activeResolvedSet(),
           manualPenTopics,
           manualMeadowTopics,
+          restoredArchiveTopics,
           meadowReleasedAt,
           customSheepPositions,
           autoPenIdleMs,
