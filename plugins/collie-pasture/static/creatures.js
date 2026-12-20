@@ -151,7 +151,7 @@
       };
     }
     const sc = Number.isFinite(o.scale) && o.scale > 0 ? o.scale : 1;
-    const gait = Number(o.gaitFrame || 0);
+    const gait = Number.isFinite(o.gaitFrame) ? o.gaitFrame : 0;
     const theta = gait * Math.PI * 0.5; // 4 gait units = 1 full left-right cycle (2 footsteps)
     const sinT = Math.sin(theta);
     const lift = Math.abs(sinT); // 0 at foot landing, 1 at step apex
@@ -162,7 +162,7 @@
     const tiltRad = sinT * ((waddleDeg * Math.PI) / 180) * rawIntensity;
 
     // 2. Rhythmic vertical hop
-    const runBobAmp = Number(o.runBobAmp || 0);
+    const runBobAmp = Number.isFinite(o.runBobAmp) ? Math.max(0, o.runBobAmp) : 0;
     const hopAmp = Math.max(runBobAmp, isRunning ? 7.6 : 5.6);
     const hopY = -hopCurve * hopAmp * sc * rawIntensity;
 

@@ -181,11 +181,91 @@ test("drawRouterPet applies procedural walk for shanshui single variants and kee
   assert.ok(drawCall && drawCall.args[1] === 512 && drawCall.args[2] === 0, "sheet-2x4 pet should slice column 2 (sx=512, sy=0)");
 });
 
-test("renderer.js wires smooth walkBlend decay and eco-safe foot dust puffs", () => {
+test("computeSingleSpriteWalkPose guards non-finite gaitFrame and runBobAmp against NaN transforms", () => {
+  const badValues = [NaN, Infinity, -Infinity, "not-a-number", undefined, null];
+  for (const badGait of badValues) {
+    const pose = creaturesMod.computeSingleSpriteWalkPose({
+      gaitFrame: badGait,
+      runBobAmp: 8,
+      isMoving: true,
+      isRunning: true,
+      scale: 1,
+    });
+    for (const [k, v] of Object.entries(pose)) {
+      assert.ok(Number.isFinite(v), `gaitFrame=${String(badGait)} produced non-finite ${k}=${v}`);
+    }
+    // Falls back to gait=0 (landing phase): upright, grounded, slight squash
+    assert.ok(Math.abs(pose.tiltRad) < 1e-6, `gaitFrame=${String(badGait)} should fall back to upright landing`);
+    assert.ok(Math.abs(pose.hopY) < 1e-6, `gaitFrame=${String(badGait)} should fall back to grounded hopY=0`);
+  }
+
+  const baselineApex = creaturesMod.computeSingleSpriteWalkPose({
+    gaitFrame: 1,
+    runBobAmp: 0,
+    isMoving: true,
+    isRunning: false,
+    scale: 1,
+  });
+  for (const badBob of [NaN, Infinity, -Infinity, "bad", -12]) {
+    const pose = creaturesMod.computeSingleSpriteWalkPose({
+      gaitFrame: 1,
+      runBobAmp: badBob,
+      isMoving: true,
+      isRunning: false,
+      scale: 1,
+    });
+    for (const [k, v] of Object.entries(pose)) {
+      assert.ok(Number.isFinite(v), `runBobAmp=${String(badBob)} produced non-finite ${k}=${v}`);
+    }
+    assert.equal(pose.hopY, baselineApex.hopY, `runBobAmp=${String(badBob)} should fall back to default walk hopAmp`);
+  }
+});
+
+test("renderer.js wires smooth walkBlend decay, attention return velocity, peer variant dust, and 0.001 eco threshold", () => {
   const src = fs.readFileSync(path.join(ROOT, "static/renderer.js"), "utf8");
   assert.ok(src.includes("function stepWalkBlend("), "renderer.js should define stepWalkBlend");
   assert.ok(src.includes("function spawnFootDust("), "renderer.js should define spawnFootDust");
   assert.ok(src.includes("if (!effectsEnabled || !isWindAnimActive()) return;"), "foot dust must respect eco/low-perf mode");
   assert.ok(src.includes("didCrossFootstepLanding("), "renderer.js should sync dust puffs to footstep landings");
   assert.ok(src.includes('p.kind === "dust"'), "renderer.js should render soft dust puffs");
+
+  // Blocking 1: attention state sheep returning home updates m.vx / m.vy (and zeroes on arrival)
+  const attnBlockMatch = src.match(/\} else if \(sn\.state === "attention"\) \{([\s\S]*?)\} else if \(sn\.state === "idle"\)/);
+  assert.ok(attnBlockMatch, "should find attention state branch in renderer.js");
+  const attnBlock = attnBlockMatch[1];
+  assert.ok(attnBlock.includes("Math.max(dt, 1e-3)"), "attention return branch must guard dt with Math.max(dt, 1e-3)");
+  assert.ok(attnBlock.includes("m.vx = stepX / safeDt;"), "attention return branch must update m.vx");
+  assert.ok(attnBlock.includes("m.vy = stepY / safeDt;"), "attention return branch must update m.vy");
+  assert.ok(attnBlock.includes("m.vx = 0; m.vy = 0;"), "attention stationary branch must zero m.vx and m.vy");
+
+  // Blocking 2: shared resolvePeerVariantId(pn) used in both updateSimulation() and drawPeerEntity()
+  assert.ok(src.includes("function resolvePeerVariantId(pn)"), "renderer.js should define shared resolvePeerVariantId(pn)");
+  const peerVariantCalls = src.match(/resolvePeerVariantId\(pn\)/g) || [];
+  assert.ok(peerVariantCalls.length >= 2, `expected resolvePeerVariantId(pn) in both updateSimulation and drawPeerEntity, got ${peerVariantCalls.length}`);
+  assert.ok(
+    src.includes('SpritesMod.resolvePetRenderSpec(skinId, "run", peerVariantId)'),
+    "peer foot dust must resolve pet render spec with peerVariantId"
+  );
+
+  // Verify shanshui multi-variant resolution distinguishes sheet-2x4 vs single across peer variants
+  const shanshuiVariants = spritesMod.getPetVariants("shanshui");
+  assert.ok(Array.isArray(shanshuiVariants) && shanshuiVariants.length > 1, "shanshui should have multiple pet variants");
+  const resolvedLayouts = new Set();
+  for (const v of shanshuiVariants) {
+    const spec = spritesMod.resolvePetRenderSpec("shanshui", "run", v.id);
+    const expectedLayout = v.sheetLayout || "sheet-2x4";
+    assert.equal(spec.sheetLayout, expectedLayout, `shanshui variant ${v.id} should resolve to ${expectedLayout}`);
+    resolvedLayouts.add(spec.sheetLayout);
+  }
+  assert.ok(resolvedLayouts.has("single") && resolvedLayouts.has("sheet-2x4"), "shanshui variants should span both single and sheet-2x4 layouts");
+
+  // Nice-to-have 1: Eco mode walkBlend threshold aligned to > 0.001 including peerMotion
+  const ecoBlockMatch = src.match(/function needsContinuousAnim\(\) \{([\s\S]*?)function pickRoamTarget/);
+  assert.ok(ecoBlockMatch, "should find needsContinuousAnim in renderer.js");
+  const ecoBlock = ecoBlockMatch[1];
+  assert.ok(!ecoBlock.includes("walkBlend || 0) > 0.01"), "needsContinuousAnim should not use stale 0.01 walkBlend threshold");
+  assert.ok(ecoBlock.includes("(collie.walkBlend || 0) > 0.001"), "collie walkBlend threshold should be > 0.001");
+  assert.ok(ecoBlock.includes("(m.walkBlend || 0) > 0.001"), "sheep walkBlend threshold should be > 0.001");
+  assert.ok(ecoBlock.includes("for (const pm of peerMotion.values())"), "needsContinuousAnim should check peerMotion walkBlend");
+  assert.ok(ecoBlock.includes("(pm.walkBlend || 0) > 0.001"), "peer walkBlend threshold should be > 0.001");
 });

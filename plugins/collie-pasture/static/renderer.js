@@ -1447,6 +1447,19 @@
       }
     }
 
+    function resolvePeerVariantId(pn) {
+      if (!pn || typeof SpritesMod.getPetVariants !== "function") return undefined;
+      const variants = SpritesMod.getPetVariants(skinId);
+      if (!variants || variants.length <= 1) return undefined;
+      const activeId = typeof SpritesMod.getSelectedPetVariantId === "function"
+        ? SpritesMod.getSelectedPetVariantId(skinId)
+        : null;
+      const others = variants.filter((v) => v.id !== activeId);
+      const pool = others.length ? others : variants;
+      const pHash = Math.abs(Math.round((pn.phase || 0) * 100)) + String(pn.id || "").length;
+      return pool[pHash % pool.length].id;
+    }
+
     function stepWalkBlend(prev, isMoving, dt) {
       const cur = Number.isFinite(prev) ? prev : 0;
       if (isMoving) return Math.min(1, cur + dt * 10.5);
@@ -1898,10 +1911,13 @@
       if (ws.transitioning) return true;
       if (!isWindAnimActive()) {
         // Eco mode / prefers-reduced-motion: 0fps when no entity is actively moving (preserves core Collie <-> Sheep choreography!)
-        if (workingSheepNodes.length > 0 || collie.moving || (collie.walkBlend || 0) > 0.01 || collieRouterTopicKey || collieBriefEvent) return true;
+        if (workingSheepNodes.length > 0 || collie.moving || (collie.walkBlend || 0) > 0.001 || collieRouterTopicKey || collieBriefEvent) return true;
         if (layout && layout.sheepNodes.some((sn) => sn.topic && sn.topic.routerBusy)) return true;
         for (const m of sheepMotion.values()) {
-          if ((m.walkBlend || 0) > 0.01) return true;
+          if ((m.walkBlend || 0) > 0.001) return true;
+        }
+        for (const pm of peerMotion.values()) {
+          if ((pm.walkBlend || 0) > 0.001) return true;
         }
         if (whistleRally && whistleRally.active) return true;
         if (entityHops.size > 0 || (pulseHighlight && performance.now() < pulseHighlight.until)) return true;
@@ -2243,9 +2259,14 @@
             const dyH = sn.homeY - m.y;
             if (Math.hypot(dxH, dyH) > 8) {
               const k = 1 - Math.exp(-4.0 * dt);
-              m.x += dxH * k;
-              m.y += dyH * k;
-              m.dir = CreaturesMod.resolveDirection(dxH, dyH, m.dir);
+              const stepX = dxH * k;
+              const stepY = dyH * k;
+              const safeDt = Math.max(dt, 1e-3);
+              m.x += stepX;
+              m.y += stepY;
+              m.vx = stepX / safeDt;
+              m.vy = stepY / safeDt;
+              m.dir = CreaturesMod.resolveDirection(m.vx, m.vy, m.dir);
               m.gaitPhase = (m.gaitPhase + dt * 6.6) % 4;
               m.behavior = "walk";
             } else {
@@ -2400,6 +2421,7 @@
               vy: 0,
               dir: pn.dir || "SE",
               gaitPhase: pn.phase || 0,
+              walkBlend: 0,
               pauseTimer: 2.2 + ((i * 1.37) % 3.5),
               moving: false,
               phase: pn.phase || 0,
@@ -2449,8 +2471,9 @@
           }
           pm.walkBlend = stepWalkBlend(pm.walkBlend, pm.moving, dt);
           if (pm.moving && CreaturesMod.didCrossFootstepLanding(prevPeerGait, pm.gaitPhase)) {
+            const peerVariantId = resolvePeerVariantId(pn);
             const peerPetSpec = typeof SpritesMod.resolvePetRenderSpec === "function"
-              ? SpritesMod.resolvePetRenderSpec(skinId, "run")
+              ? SpritesMod.resolvePetRenderSpec(skinId, "run", peerVariantId)
               : null;
             if (peerPetSpec && peerPetSpec.sheetLayout === "single") {
               spawnFootDust(pm.x, pm.y, pm.vx, pm.vy, LayoutMod.depthScale(pm.y) * 0.88, true, false);
@@ -4085,19 +4108,7 @@
       const peerKey = `peer:${pn.id}`;
       const hopY = getHopOffset(peerKey);
 
-      let peerVariantId;
-      if (typeof SpritesMod.getPetVariants === "function") {
-        const variants = SpritesMod.getPetVariants(skinId);
-        if (variants && variants.length > 1) {
-          const activeId = typeof SpritesMod.getSelectedPetVariantId === "function"
-            ? SpritesMod.getSelectedPetVariantId(skinId)
-            : null;
-          const others = variants.filter((v) => v.id !== activeId);
-          const pool = others.length ? others : variants;
-          const pHash = Math.abs(Math.round((pn.phase || 0) * 100)) + String(pn.id || "").length;
-          peerVariantId = pool[pHash % pool.length].id;
-        }
-      }
+      const peerVariantId = resolvePeerVariantId(pn);
 
       ctx.save();
       ctx.globalAlpha = isOnline ? 1 : 0.74;
