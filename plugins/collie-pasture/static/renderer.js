@@ -3272,13 +3272,17 @@
         }
       }
       const barnLbls = getSkinScene()?.labels;
-      const barnName = (barnLbls && barnLbls.barn) || "羊圈";
+      const barnCopy = (SpritesMod && typeof SpritesMod.getSkinCopy === "function")
+        ? SpritesMod.getSkinCopy(skinId)
+        : null;
+      const barnName = (barnCopy && barnCopy.barn) || (barnLbls && barnLbls.barn) || "羊圈";
+      const dropVerb = (barnCopy && barnCopy.sendToBarnVerb) || `收进${barnName}`;
       const hideBarnSignForHerding = isGameOverlay() && typeof gameBridge?.renderBackground === "function";
       if (!hideBarnSignForHerding) {
         drawWorldPlaque(
           barn.roofSignX,
           barn.roofSignY,
-          isDragActive ? (isDragOverBarn ? ((barnLbls && barnLbls.barnDropHover) || "✓ 松手收进羊圈") : ((barnLbls && barnLbls.barnDropHint) || "拖到这里收进羊圈")) : `${barnName} · ${barnCount}`,
+          isDragActive ? (isDragOverBarn ? ((barnLbls && barnLbls.barnDropHover) || `✓ 松手${dropVerb}`) : ((barnLbls && barnLbls.barnDropHint) || `拖到这里${dropVerb}`)) : `${barnName} · ${barnCount}`,
           isDragActive ? `当前已收纳 ${barnCount} 个话题` : null,
           isDragActive ? pal.amber : (barnCount > 0 ? pal.ok : pal.plaqueSub),
           pal,
@@ -4733,8 +4737,11 @@
             selectRingColor: sheepDrag.overBarn ? pal.amber : pal.ok,
             topicKey: sheepDrag.key,
           });
+          const dragCopy = (SpritesMod && typeof SpritesMod.getSkinCopy === "function")
+            ? SpritesMod.getSkinCopy(skinId)
+            : null;
           const hintTxt = sheepDrag.overBarn
-            ? "松手收进羊圈"
+            ? `松手${(dragCopy && dragCopy.sendToBarnVerb) || "收进羊圈"}`
             : canPlaceOnMeadow
               ? `松手安放 · ${CreaturesMod.truncateTopicLabel(sheepDrag.title, 8)}`
               : CreaturesMod.truncateTopicLabel(sheepDrag.title, 10);

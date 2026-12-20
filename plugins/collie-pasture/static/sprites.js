@@ -1016,7 +1016,7 @@
       troughDesc: (typeof labels.troughDesc === "string" && labels.troughDesc.trim()) ? labels.troughDesc.trim() : "狗粮盆 = 5h 短期额度 · 麻布大粮袋 = 7d 长期额度",
       mailbox: (typeof labels.mailbox === "string" && labels.mailbox.trim()) ? labels.mailbox.trim() : "路边信箱",
       pending: (typeof labels.pending === "string" && labels.pending.trim()) ? labels.pending.trim() : "待我拍板",
-      releaseVerb: isDefaultPasture ? `放回${sceneName}` : `放回${sceneName}`,
+      releaseVerb: `放回${sceneName}`,
       releaseTooltip: (title) => (isDefaultPasture ? `将「${title}」放回草原吃草` : `将「${title}」放回${sceneName}`),
       sendToBarnVerb: `收进${barn}`,
     };

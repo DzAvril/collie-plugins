@@ -616,6 +616,33 @@ test("Global themed skin copy, data-driven overhead bubbles, barn archive releas
     assert.ok(autoBarMatch && autoBarMatch[0].includes("flex-shrink: 0"), ".barn-autopen-bar must set flex-shrink: 0");
     const archRowMatch = cssSrc.match(/\.barn-archive-row\s*\{[^}]+\}/);
     assert.ok(archRowMatch && archRowMatch[0].includes("flex-shrink: 0"), ".barn-archive-row must set flex-shrink: 0");
+    const spListMatch = cssSrc.match(/\.sp-list\s*\{[^}]+\}/);
+    assert.ok(
+      spListMatch && spListMatch[0].includes("max-height: min(68vh, 480px)") && spListMatch[0].includes("overflow-y: auto"),
+      ".sp-list must cap height and allow vertical scroll"
+    );
+
+    // 6. Wiring guard: app.js passes onSelectPetVariant: selectPetVariant into Drawer.createDrawer
+    //    and selectPetVariant avoids redundant renderer.setSkin / syncSkinUI after applySkin
+    const appSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../static/app.js"), "utf8");
+    const createDrawerBlock = appSrc.match(/Drawer\.createDrawer\(\{[\s\S]*?\}\);/);
+    assert.ok(createDrawerBlock, "app.js must initialize Drawer.createDrawer");
+    assert.ok(
+      /onSelectPetVariant\s*:\s*selectPetVariant/.test(createDrawerBlock[0]),
+      "Drawer.createDrawer must wire onSelectPetVariant: selectPetVariant"
+    );
+    const selectPetFn = appSrc.match(/function selectPetVariant\([\s\S]*?\n    \}/);
+    assert.ok(selectPetFn, "app.js must define selectPetVariant");
+    assert.ok(
+      /if\s*\(\s*curSkin\s*!==\s*resolvedSkin\s*\)\s*\{\s*applySkin\(resolvedSkin,\s*\{\s*toast:\s*false\s*\}\);\s*\}\s*else\s*\{/.test(selectPetFn[0]),
+      "selectPetVariant must guard renderer.setSkin / syncSkinUI in an else branch after applySkin"
+    );
+
+    // 7. No hardcoded 羊圈/牧场 leak in renderer barn plaque or app.js barn tooltip
+    const rendererSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../static/renderer.js"), "utf8");
+    assert.ok(rendererSrc.includes("SpritesMod.getSkinCopy(skinId)"), "renderer.js barn plaque must consult SpritesMod.getSkinCopy(skinId)");
+    const barnHitBlock = appSrc.match(/else if \(hit\.kind === "barn"\) \{[\s\S]*?\} else if \(hit\.kind === "island"\)/);
+    assert.ok(barnHitBlock && barnHitBlock[0].includes("getActiveSkinCopy()"), "app.js barn hover tooltip must use getActiveSkinCopy()");
   } finally {
     sprites.registerExternalSkins(prevSkins);
     globalThis.document = prevDoc;

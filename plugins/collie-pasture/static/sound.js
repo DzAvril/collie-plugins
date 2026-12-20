@@ -53,12 +53,17 @@
     whistle: 0.58,
   });
 
+  const SAFE_AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|m4a)$/i;
+  const MAX_DECODED_BUFFERS = 32;
+
   function isSafeAudioUrl(raw) {
     if (typeof raw !== "string") return false;
     const s = raw.trim();
     if (!s || s.length > 320) return false;
-    if (!(s.startsWith("./") || s.startsWith("/"))) return false;
+    if (s.startsWith("//")) return false;
+    if (!(s.startsWith("./skins/") || s.startsWith("./audio/"))) return false;
     if (/[\s\x00-\x1f\\?#]/.test(s)) return false;
+    if (!SAFE_AUDIO_EXT_RE.test(s)) return false;
     const parts = s.split("/");
     if (parts.some((p) => p === "..")) return false;
     return true;
@@ -145,10 +150,30 @@
     let activeSheepSource = null;
     let unlockBound = false;
 
-    // Lazy-loaded decoded AudioBuffer cache & in-flight promise dedup (never fetched while muted!)
+    const maxDecodedBuffers = Math.max(1, Number(cfg.maxDecodedBuffers ?? MAX_DECODED_BUFFERS) || MAX_DECODED_BUFFERS);
+    // Lazy-loaded decoded AudioBuffer LRU cache & in-flight promise dedup (never fetched while muted!)
     const decodedBuffers = new Map(); // cacheKey -> AudioBuffer
     const loadingPromises = new Map(); // cacheKey -> Promise<AudioBuffer | null>
     const failedKeys = new Set();
+
+    function getCachedDecodedBuffer(cacheKey) {
+      if (!decodedBuffers.has(cacheKey)) return null;
+      const buf = decodedBuffers.get(cacheKey);
+      decodedBuffers.delete(cacheKey);
+      decodedBuffers.set(cacheKey, buf);
+      return buf;
+    }
+
+    function putCachedDecodedBuffer(cacheKey, buf) {
+      if (!buf) return;
+      if (decodedBuffers.has(cacheKey)) decodedBuffers.delete(cacheKey);
+      decodedBuffers.set(cacheKey, buf);
+      while (decodedBuffers.size > maxDecodedBuffers) {
+        const oldestKey = decodedBuffers.keys().next().value;
+        if (oldestKey === undefined) break;
+        decodedBuffers.delete(oldestKey);
+      }
+    }
 
     function getAudioCtx() {
       if (!enabled) return null;
@@ -169,7 +194,8 @@
 
     function loadUrlSample(cacheKey, url) {
       if (!enabled) return Promise.resolve(null);
-      if (decodedBuffers.has(cacheKey)) return Promise.resolve(decodedBuffers.get(cacheKey));
+      const cached = getCachedDecodedBuffer(cacheKey);
+      if (cached) return Promise.resolve(cached);
       if (failedKeys.has(cacheKey)) return Promise.resolve(null);
       if (loadingPromises.has(cacheKey)) return loadingPromises.get(cacheKey);
       const ctx = getAudioCtx();
@@ -185,7 +211,7 @@
         })
         .then((arr) => ctx.decodeAudioData(arr))
         .then((buf) => {
-          decodedBuffers.set(cacheKey, buf);
+          putCachedDecodedBuffer(cacheKey, buf);
           loadingPromises.delete(cacheKey);
           return buf;
         })
@@ -243,7 +269,7 @@
     function playRealOrFallback(key, gainVal, synthFallback) {
       const ctx = getAudioCtx();
       if (!ctx) return false;
-      const cached = decodedBuffers.get(key);
+      const cached = getCachedDecodedBuffer(key);
       if (cached) {
         if (playDecodedBuffer(ctx, cached, gainVal, key)) return true;
         return synthFallback(ctx);
@@ -271,7 +297,7 @@
       const ctx = getAudioCtx();
       if (!ctx) return false;
       const cacheKey = `custom:${customUrl}`;
-      const cached = decodedBuffers.get(cacheKey);
+      const cached = getCachedDecodedBuffer(cacheKey);
       if (cached) {
         if (playDecodedBuffer(ctx, cached, gainVal, eventName)) return true;
         return fallbackFn(ctx);
@@ -1105,6 +1131,7 @@
       preloadAllLazy,
       setSkinAudio,
       getSkinAudio: () => activeSkinAudio,
+      getDecodedCacheSize: () => decodedBuffers.size,
       resolveEventSource,
       playEvent,
       playHero,
@@ -1130,6 +1157,8 @@
     DEFAULT_WHISTLE_COOLDOWN_MS,
     DEFAULT_EVENT_COOLDOWN_MS,
     DEFAULT_DOG_PRIORITY_SUPPRESS_MS,
+    MAX_DECODED_BUFFERS,
+    isSafeAudioUrl,
     normalizeSkinAudio,
     createSoundEngine,
   });

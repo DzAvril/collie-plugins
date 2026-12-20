@@ -1459,7 +1459,7 @@
     const archiveTopics = [];
     const restoredArchiveMap = (restoredArchiveTopics && typeof restoredArchiveTopics === "object")
       ? restoredArchiveTopics
-      : {};
+      : Object.create(null);
     const promotedArchiveKeys = new Set();
 
     const buildRestoredArchivePen = (h) => {
@@ -1679,25 +1679,43 @@
       } catch (_) {}
     }
     function loadJsonMap(key) {
+      const out = Object.create(null);
       try {
-        if (!storage) return {};
+        if (!storage) return out;
         const raw = storage.getItem(key);
-        if (!raw) return {};
+        if (!raw) return out;
         const obj = JSON.parse(raw);
-        if (obj && typeof obj === "object" && !Array.isArray(obj)) return obj;
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          for (const k of Object.keys(obj)) {
+            if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+            out[k] = obj[k];
+          }
+        }
       } catch (_) {}
-      return {};
+      return out;
+    }
+    function mapEntrySortKey(val) {
+      if (val && typeof val === "object") {
+        return Number(val.latestMsgMs || val.updatedAt || 0) || 0;
+      }
+      return Number(val || 0) || 0;
     }
     function saveJsonMap(key, mapObj) {
       try {
-        if (!storage) return;
         const entries = Object.entries(mapObj);
         if (entries.length > 240) {
-          entries.sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
-          const trimmed = Object.fromEntries(entries.slice(0, 200));
+          entries.sort((a, b) => mapEntrySortKey(b[1]) - mapEntrySortKey(a[1]));
+          const keep = entries.slice(0, 200);
+          for (let i = 200; i < entries.length; i++) {
+            delete mapObj[entries[i][0]];
+          }
+          if (!storage) return;
+          const trimmed = Object.create(null);
+          for (const [k, v] of keep) trimmed[k] = v;
           storage.setItem(key, JSON.stringify(trimmed));
           return;
         }
+        if (!storage) return;
         storage.setItem(key, JSON.stringify(mapObj));
       } catch (_) {}
     }
@@ -1937,7 +1955,7 @@
       manualPenTopics.delete(k);
       manualMeadowTopics.add(k);
       meadowReleasedAt[k] = Number(explicitNowMs || nowFn());
-      if (archiveMeta && typeof archiveMeta === "object") {
+      if (archiveMeta && typeof archiveMeta === "object" && k !== "__proto__" && k !== "constructor" && k !== "prototype") {
         restoredArchiveTopics[k] = {
           key: k,
           title: String(archiveMeta.title || k).trim() || k,

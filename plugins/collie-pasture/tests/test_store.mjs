@@ -8087,3 +8087,117 @@ test("R39: Deterministic conflict-free sheep character assignment & lazy loading
     sprites.unregisterExternalSkins();
   }
 });
+
+test("PR #10 review fixes: sound.js isSafeAudioUrl hardening, decodedBuffers LRU cap, and store.js restoredArchiveTopics hardening", async () => {
+  // 1. isSafeAudioUrl rejects protocol-relative, external, traversal, non-allowlisted prefix & extension; allows ./skins/ and ./audio/ audio files
+  assert.equal(sound.isSafeAudioUrl("//evil.example/a.mp3"), false, "protocol-relative URL must be rejected");
+  assert.equal(sound.isSafeAudioUrl("https://evil.example/a.mp3"), false);
+  assert.equal(sound.isSafeAudioUrl("/skins/demo/a.mp3"), false, "root-relative path outside ./skins/ or ./audio/ must be rejected");
+  assert.equal(sound.isSafeAudioUrl("./other/a.mp3"), false);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/../secret.mp3"), false);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/a.txt"), false);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/a.mp3?x=1"), false);
+
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/audio/hero.mp3"), true);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/audio/sheep.wav"), true);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/audio/jump.ogg"), true);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/audio/score.m4a"), true);
+  assert.equal(sound.isSafeAudioUrl("./audio/sheep-baa.mp3"), true);
+
+  const norm = sound.normalizeSkinAudio({
+    preset: "shanshui",
+    files: {
+      hero: "//evil.example/a.mp3",
+      sheep: "./skins/demo/audio/sheep.wav",
+      jump: "./skins/demo/audio/bad.svg",
+      score: "./audio/whistle.mp3",
+    },
+  });
+  assert.deepEqual(norm.files, {
+    sheep: "./skins/demo/audio/sheep.wav",
+    score: "./audio/whistle.mp3",
+  });
+
+  // 2. decodedBuffers LRU cap (default MAX_DECODED_BUFFERS === 32, tested with small cap=4)
+  assert.equal(sound.MAX_DECODED_BUFFERS, 32);
+  let decodedCount = 0;
+  const fetchedUrls = [];
+  class MockAudioCtx {
+    constructor() {
+      this.state = "running";
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    createBufferSource() {
+      return { buffer: null, connect() {}, start() {}, stop() {}, onended: null };
+    }
+    createGain() {
+      return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} };
+    }
+    decodeAudioData() {
+      decodedCount += 1;
+      return Promise.resolve({ id: decodedCount });
+    }
+  }
+  const sfx = sound.createSoundEngine({
+    storage: null,
+    AudioContext: MockAudioCtx,
+    maxDecodedBuffers: 4,
+    fetch: async (url) => {
+      fetchedUrls.push(url);
+      return { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
+    },
+  });
+  sfx.setEnabled(true);
+  for (let i = 1; i <= 6; i++) {
+    sfx.setSkinAudio({ files: { hero: `./skins/lru/s${i}.mp3` } });
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(sfx.getDecodedCacheSize(), 4, "decodedBuffers must be capped at maxDecodedBuffers");
+  const beforeRefetch = fetchedUrls.filter((u) => u === "./skins/lru/s1.mp3").length;
+  sfx.setSkinAudio({ files: { hero: "./skins/lru/s1.mp3" } });
+  await new Promise((r) => setTimeout(r, 5));
+  const afterRefetch = fetchedUrls.filter((u) => u === "./skins/lru/s1.mp3").length;
+  assert.equal(afterRefetch, beforeRefetch + 1, "Evicted LRU entry must be re-fetched on demand");
+  assert.equal(sfx.getDecodedCacheSize(), 4);
+
+  // 3. store.js restoredArchiveTopics: null-prototype defense + >240 trim by latestMsgMs in both storage & memory
+  const mem = new Map();
+  const mockStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+  };
+  mockStorage.setItem(
+    "collie.pasture.restoredArchiveTopics",
+    '{"__proto__":{"polluted":true},"constructor":{"bad":1},"safe-0":{"key":"safe-0","title":"安全话题","latestMsgMs":100}}'
+  );
+  const st = store.createLiveStore({ storage: mockStorage });
+  assert.equal(({}).polluted, undefined, "Loading restoredArchiveTopics must not pollute Object.prototype");
+
+  st.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+  st.state.superSnap = { router: { alive: true, status: "idle" }, entries: [], workers: [] };
+  for (let i = 1; i <= 240; i++) {
+    st.releaseTopicToMeadow(`arch-${i}`, 10000 + i, {
+      key: `arch-${i}`,
+      title: `归档-${i}`,
+      latestMsgMs: i * 1000,
+      entryCount: 1,
+      isArchive: true,
+    });
+  }
+  const saved = JSON.parse(mockStorage.getItem("collie.pasture.restoredArchiveTopics"));
+  assert.equal(Object.keys(saved).length, 200, "Persisted restoredArchiveTopics must trim to 200 when exceeding 240");
+  assert.ok(saved["arch-240"], "Newest archive topic by latestMsgMs must be kept");
+  assert.ok(saved["arch-41"], "200th newest archive topic by latestMsgMs must be kept");
+  assert.equal(saved["arch-40"], undefined, "201st topic by latestMsgMs must be evicted");
+  assert.equal(saved["arch-1"], undefined, "Oldest archive topic by latestMsgMs must be evicted");
+  assert.equal(saved["safe-0"], undefined, "Older pre-seeded entry must be evicted");
+  assert.equal(Object.prototype.hasOwnProperty.call(saved, "__proto__"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(saved, "constructor"), false);
+
+  st.recompute("after-trim");
+  const meadowKeys = new Set(st.getModel().meadowTopics.map((p) => p.key));
+  assert.equal(meadowKeys.has("arch-1"), false, "In-memory restoredArchiveTopics must also drop evicted arch-1");
+  assert.equal(meadowKeys.has("arch-240"), true, "In-memory restoredArchiveTopics must keep recent arch-240");
+});

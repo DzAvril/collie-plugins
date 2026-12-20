@@ -85,7 +85,11 @@
 - **`palettes`**：`light` / `dark` 两组 Canvas 标牌/徽章配色（部分填写即可，缺失项自动继承默认配色）。
 - **`scene`**：
   - 坐标与风格：`windmillHub`、`moon`、`lanterns`、`foliageStyle`（`"meadow" | "shanshui" | "cartoon" | "none"`）、`cloudStyle`（`"watercolor" | "ink" | "cartoon"`）、`leafStyle`（`"meadow" | "bamboo"`）、`gameBadgeAccent`（`"ok" | "attn"`）；
-  - `labels`：设施文案自定义（`siloCard`、`siloTooltip`、`troughCard`、`troughTooltip`、`troughDesc`、`barn`、`barnTooltip`、`barnDropHover`、`barnDropHint`、`mailbox`、`mailboxTooltip`、`pending`、`postcardBrand`）。
+  - `labels`：全局设施与主题文案自定义，支持键包括：`siloCard`、`siloTooltip`、`troughCard`、`troughTooltip`、`troughDesc`、`barn`、`barnTooltip`、`barnDropHover`、`barnDropHint`、`mailbox`、`mailboxTooltip`、`pending`、`postcardBrand`、`scene`、`meadow`、`topicUnit`、`topicCounter`、`sheepUnit`、`sheepLabel`、`sheepCounter`、`hero`、`rally`。
+- **`facilities` / `ui`（可选顶层文案别名）**：当未在 `scene.labels` 中显式设置对应键时自动作为回退别名：
+  - `facilities`：支持 `pen` / `barn`（映射至 `barn`）、`scene` / `meadow`（映射至 `scene`）、`silo`（`siloCard`）、`trough`（`troughCard`）、`mailbox`（`mailbox`），字段值可为字符串或 `{ label / name }` 对象；
+  - `ui`：直接接受任意 `scene.labels` 白名单键（`scene.labels` 优先级高于 `facilities` 与 `ui`）。
+- **`bubbles`（亦兼容别名 `callouts`，可选角色头顶气泡文案）**：按事件类别声明字符串数组，支持键：`sheep`、`idle`、`poke`、`working`、`graze`、`rest`、`done`、`attention`、`rally`、`hero`（最多 24 条/类，单条上限 80 字）。当同键同时存在时 `bubbles` 优先于 `callouts`；主角事件（`hero`）优先展示当前选中 `pet.variants[].actionCallout`。
 
 ### 3.3 专属音效配置（`audio`，可选）
 

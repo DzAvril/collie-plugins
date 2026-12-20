@@ -3895,6 +3895,8 @@ button.chat-msg-re:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  max-height: min(68vh, 480px);
+  overflow-y: auto;
 }
 
 .sp-item {
