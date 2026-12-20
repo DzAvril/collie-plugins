@@ -96,6 +96,10 @@ class TestHTTPServerSecurity(unittest.TestCase):
             "/assets/skins/shanshui/backdrop-fg-mask-night.webp",
             "/assets/skins/shanshui/sprites/sheep-sheet.webp",
             "/assets/skins/shanshui/sprites/collie-sheet.webp",
+            "/assets/skins/shanshui/sprites/pet-crane.webp",
+            "/assets/skins/shanshui/sprites/pet-swordsman.webp",
+            "/assets/skins/shanshui/sprites/pet-angler.webp",
+            "/assets/skins/shanshui/sprites/pet-panda.webp",
             "/assets/skins/shanshui/sprites/husky-sheet.webp",
             "/assets/skins/shanshui/sprites/windmill-blades.webp",
         ]
@@ -1386,6 +1390,349 @@ class TestExternalSkinsPlugin(unittest.TestCase):
             with mock.patch.object(skins_loader, "MAX_ASSET_BYTES", 32):
                 with self.assertRaises(OSError):
                     cache.get(f1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_pet_variants_manifest_sanitization_and_security(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-variants-test-"))
+        try:
+            sdir = tmp / "hero-skin"
+            (sdir / "sprites").mkdir(parents=True)
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+            (sdir / "bg.png").write_bytes(png_bytes)
+            (sdir / "sprites" / "hero-a.png").write_bytes(png_bytes)
+            (sdir / "sprites" / "hero-b.png").write_bytes(png_bytes)
+            (sdir / "sprites" / "hero-b-icon.png").write_bytes(png_bytes)
+            (sdir / "sprites" / "hero-a-jump.png").write_bytes(png_bytes)
+            manifest = {
+                "schema_version": 1,
+                "id": "hero-skin",
+                "name": "英雄测试皮肤",
+                "backdrops": {"day": "bg.png"},
+                "pet": {
+                    "sheetLayout": "single",
+                    "sprite": "sprites/hero-a.png",
+                    "baseHeight": 140,
+                    "variants": [
+                        {
+                            "id": "ranger",
+                            "name": "巡林客",
+                            "icon": "⚔",
+                            "sprite": "sprites/hero-a.png",
+                            "jumpSprite": "sprites/hero-a-jump.png",
+                            "playerLabel": "林间巡林客",
+                            "actionCallout": "循风前行！",
+                            "jumpCallouts": ["林间跃步！", "疾风步！"],
+                            "tumbleCallouts": ["踩到松果了…"],
+                        },
+                        {
+                            "id": "fox",
+                            "name": "赤狐",
+                            "icon": "sprites/hero-b-icon.png",
+                            "sprite": "sprites/hero-b.png",
+                        },
+                        {
+                            "id": "evil-escape",
+                            "name": "越界",
+                            "sprite": "../../etc/passwd.png",
+                        },
+                        {
+                            "id": "ranger",
+                            "name": "重复ID应忽略",
+                            "sprite": "sprites/hero-b.png",
+                        },
+                        {
+                            "id": "missing-file",
+                            "name": "缺失文件",
+                            "sprite": "sprites/does-not-exist.png",
+                        },
+                    ],
+                },
+            }
+            (sdir / "skin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            loaded = skins_loader.load_external_skin_manifest(tmp, "hero-skin")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["pet"]["sprite"], "./skins/hero-skin/sprites/hero-a.png")
+            variants = loaded["pet"].get("variants")
+            self.assertIsInstance(variants, list)
+            self.assertEqual([v["id"] for v in variants], ["ranger", "fox"])
+            self.assertEqual(variants[0]["icon"], "⚔")
+            self.assertEqual(variants[0]["iconType"], "text")
+            self.assertEqual(variants[0]["jumpSprite"], "./skins/hero-skin/sprites/hero-a-jump.png")
+            self.assertEqual(variants[0]["playerLabel"], "林间巡林客")
+            self.assertEqual(variants[0]["actionCallout"], "循风前行！")
+            self.assertEqual(variants[0]["jumpCallouts"], ["林间跃步！", "疾风步！"])
+            self.assertEqual(variants[1]["icon"], "./skins/hero-skin/sprites/hero-b-icon.png")
+            self.assertEqual(variants[1]["iconType"], "image")
+
+            # Skins without pet.variants should omit the key cleanly (100% backward compatible)
+            plain_dir = tmp / "plain-skin"
+            plain_dir.mkdir()
+            (plain_dir / "bg.png").write_bytes(png_bytes)
+            (plain_dir / "skin.json").write_text(
+                json.dumps({"id": "plain-skin", "name": "普通皮肤", "backdrops": {"day": "bg.png"}}),
+                encoding="utf-8",
+            )
+            plain_loaded = skins_loader.load_external_skin_manifest(tmp, "plain-skin")
+            self.assertIsNotNone(plain_loaded)
+            self.assertNotIn("variants", plain_loaded["pet"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_large_sheep_characters_cast_and_variants_alias(self) -> None:
+        self.assertGreaterEqual(skins_loader.MAX_CHARACTERS, 64)
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-large-cast-test-"))
+        try:
+            # 1. 48-character skin using sheep.characters should load all 48 without truncation
+            sdir = tmp / "big-cast"
+            (sdir / "sprites").mkdir(parents=True)
+            (sdir / "bg.png").write_bytes(self.TINY_PNG)
+            chars = []
+            for i in range(48):
+                fname = f"char-{i:02d}.png"
+                (sdir / "sprites" / fname).write_bytes(self.TINY_PNG)
+                chars.append({
+                    "id": f"char-{i:02d}",
+                    "name": f"角色{i:02d}",
+                    "sprite": f"sprites/{fname}",
+                })
+            (sdir / "skin.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "id": "big-cast",
+                    "name": "大角色池皮肤",
+                    "backdrops": {"day": "bg.png"},
+                    "sheep": {"sheetLayout": "single", "characters": chars},
+                }),
+                encoding="utf-8",
+            )
+            loaded = skins_loader.load_external_skin_manifest(tmp, "big-cast")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(len(loaded["sheep"]["characters"]), 48)
+            self.assertEqual(loaded["sheep"]["characters"][0]["id"], "char-00")
+            self.assertEqual(loaded["sheep"]["characters"][47]["id"], "char-47")
+            self.assertEqual(loaded["sprites"]["sheep-char-47"], "./skins/big-cast/sprites/char-47.png")
+
+            # 2. 36-character skin using sheep.variants alias normalizes cleanly into sheep.characters
+            vdir = tmp / "variants-alias"
+            (vdir / "sprites").mkdir(parents=True)
+            (vdir / "bg.png").write_bytes(self.TINY_PNG)
+            variants = []
+            for i in range(36):
+                fname = f"var-{i:02d}.png"
+                (vdir / "sprites" / fname).write_bytes(self.TINY_PNG)
+                variants.append({
+                    "id": f"var-{i:02d}",
+                    "name": f"变体{i:02d}",
+                    "sprite": f"sprites/{fname}",
+                })
+            (vdir / "skin.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "id": "variants-alias",
+                    "name": "变体别名皮肤",
+                    "backdrops": {"day": "bg.png"},
+                    "sheep": {"sheetLayout": "single", "variants": variants},
+                }),
+                encoding="utf-8",
+            )
+            vloaded = skins_loader.load_external_skin_manifest(tmp, "variants-alias")
+            self.assertIsNotNone(vloaded)
+            self.assertEqual(len(vloaded["sheep"]["characters"]), 36)
+            self.assertEqual(vloaded["sheep"]["characters"][35]["id"], "var-35")
+            self.assertEqual(vloaded["sprites"]["sheep-var-35"], "./skins/variants-alias/sprites/var-35.png")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_skin_audio_manifest_whitelist_and_security(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-audio-skin-test-"))
+        skins_dir = tmp / "skins"
+        outside_dir = tmp / "outside"
+        skins_dir.mkdir()
+        outside_dir.mkdir()
+        try:
+            outside_mp3 = outside_dir / "secret.mp3"
+            outside_mp3.write_bytes(b"ID3" + b"\x00" * 32)
+
+            sdir = skins_dir / "sound-pack"
+            (sdir / "audio").mkdir(parents=True)
+            (sdir / "bg.png").write_bytes(self.TINY_PNG)
+            (sdir / "audio" / "hero.mp3").write_bytes(b"ID3" + b"\x11" * 40)
+            (sdir / "audio" / "sheep.wav").write_bytes(b"RIFF" + b"\x22" * 40)
+            (sdir / "audio" / "jump.ogg").write_bytes(b"OggS" + b"\x33" * 40)
+            (sdir / "audio" / "score.m4a").write_bytes(b"\x00\x00\x00\x18ftypM4A " + b"\x44" * 32)
+            (sdir / "audio" / "bad.flac").write_bytes(b"fLaC" + b"\x55" * 32)
+            (sdir / "audio" / "evil.js").write_text("alert(1)", encoding="utf-8")
+            (sdir / "audio" / "escape.mp3").symlink_to(outside_mp3)
+
+            manifest = {
+                "schema_version": 1,
+                "id": "sound-pack",
+                "name": "音效测试皮肤",
+                "backdrops": {"day": "bg.png", "night": "audio/hero.mp3"},
+                "audio": {
+                    "preset": "arcade8bit",
+                    "files": {
+                        "hero": "audio/hero.mp3",
+                        "sheep": "audio/sheep.wav",
+                        "jump": "audio/jump.ogg",
+                        "score": "audio/score.m4a",
+                        "tumble": "../outside/secret.mp3",
+                        "alert": "audio/escape.mp3",
+                        "whistle": "bg.png",
+                        "unknown_event": "audio/hero.mp3",
+                    },
+                },
+            }
+            (sdir / "skin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            # Legacy skin without audio & skin with unknown preset + invalid files
+            legacy_dir = skins_dir / "legacy-no-audio"
+            legacy_dir.mkdir()
+            (legacy_dir / "bg.png").write_bytes(self.TINY_PNG)
+            (legacy_dir / "skin.json").write_text(
+                json.dumps({"id": "legacy-no-audio", "name": "旧皮肤", "backdrops": {"day": "bg.png"}}),
+                encoding="utf-8",
+            )
+
+            bad_preset_dir = skins_dir / "bad-preset"
+            bad_preset_dir.mkdir()
+            (bad_preset_dir / "bg.png").write_bytes(self.TINY_PNG)
+            (bad_preset_dir / "skin.json").write_text(
+                json.dumps({
+                    "id": "bad-preset",
+                    "name": "未知预设皮肤",
+                    "backdrops": {"day": "bg.png"},
+                    "audio": {"preset": "nonexistent-preset", "files": {"hero": "missing.mp3"}},
+                }),
+                encoding="utf-8",
+            )
+
+            # Verify all 5 presets are accepted by skins_loader
+            for idx, preset_name in enumerate(("shanshui", "arcade8bit", "xianxia", "moba", "cartoon")):
+                pdir = skins_dir / f"preset-{idx}"
+                pdir.mkdir()
+                (pdir / "bg.png").write_bytes(self.TINY_PNG)
+                (pdir / "skin.json").write_text(
+                    json.dumps({
+                        "id": f"preset-{idx}",
+                        "name": f"Preset {preset_name}",
+                        "backdrops": {"day": "bg.png"},
+                        "audio": {"preset": preset_name},
+                    }),
+                    encoding="utf-8",
+                )
+                loaded_p = skins_loader.load_external_skin_manifest(skins_dir, f"preset-{idx}")
+                self.assertIsNotNone(loaded_p)
+                self.assertEqual(loaded_p["audio"], {"preset": preset_name})
+
+            app = server.Application(
+                tmp,
+                {"host": "127.0.0.1", "port": 0, "default_view": "topic", "usage_rank_port": 0},
+                "c" * 64,
+                skins_dir=skins_dir,
+            )
+            httpd = server.PastureServer(("127.0.0.1", 0), app)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            try:
+                def req(method: str, path: str, headers: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        conn.request(method, path, headers=headers or {})
+                        r = conn.getresponse()
+                        return r.status, dict(r.getheaders()), r.read()
+                    finally:
+                        conn.close()
+
+                hub_hdrs = {
+                    "X-Collie-Pasture": "1",
+                    "X-Forwarded-Prefix": server.PREFIX,
+                    "Origin": f"http://127.0.0.1:{port}",
+                }
+                asset_hdrs = {
+                    "X-Forwarded-Prefix": server.PREFIX,
+                    "Sec-Fetch-Site": "same-origin",
+                }
+                with mock.patch("proxy_guard.trusted_hub", return_value=True):
+                    st, _, body = req("GET", "/api/skins", hub_hdrs)
+                    self.assertEqual(st, 200)
+                    catalog = json.loads(body)
+                    by_id = {s["id"]: s for s in catalog["skins"]}
+
+                    # Built-in shanshui has shanshui preset & 5 ink-wash pet.variants; pasture has no audio override
+                    self.assertEqual(by_id["shanshui"].get("audio"), {"preset": "shanshui"})
+                    ss_variants = by_id["shanshui"].get("pet", {}).get("variants", [])
+                    self.assertEqual(
+                        [v["id"] for v in ss_variants],
+                        ["collie", "crane", "swordsman", "angler", "panda"],
+                    )
+                    self.assertEqual(ss_variants[0]["sheetLayout"], "sheet-2x4")
+                    for v in ss_variants[1:]:
+                        self.assertEqual(v["sheetLayout"], "single")
+                        self.assertTrue(v["sprite"].startswith("./assets/skins/shanshui/sprites/pet-"))
+                    self.assertNotIn("audio", by_id["pasture"])
+
+                    # Legacy & invalid-preset skins omit audio cleanly
+                    self.assertNotIn("audio", by_id["legacy-no-audio"])
+                    self.assertNotIn("audio", by_id["bad-preset"])
+
+                    # sound-pack sanitizes valid files & strips traversal/symlink/image-in-audio/unknown-event
+                    sp = by_id["sound-pack"]
+                    # Image field backdrops.night pointing to .mp3 must be rejected (falls back to day)
+                    self.assertEqual(sp["backdrops"]["night"], "./skins/sound-pack/bg.png")
+                    self.assertEqual(sp["audio"]["preset"], "arcade8bit")
+                    self.assertEqual(
+                        sp["audio"]["files"],
+                        {
+                            "hero": "./skins/sound-pack/audio/hero.mp3",
+                            "sheep": "./skins/sound-pack/audio/sheep.wav",
+                            "jump": "./skins/sound-pack/audio/jump.ogg",
+                            "score": "./skins/sound-pack/audio/score.m4a",
+                        },
+                    )
+
+                    # Serve all 4 allowed audio extensions with strict headers + ETag 304
+                    expected_mimes = {
+                        "/skins/sound-pack/audio/hero.mp3": "audio/mpeg",
+                        "/skins/sound-pack/audio/sheep.wav": "audio/wav",
+                        "/skins/sound-pack/audio/jump.ogg": "audio/ogg",
+                        "/skins/sound-pack/audio/score.m4a": "audio/mp4",
+                    }
+                    for path_a, expected_mime in expected_mimes.items():
+                        st_a, hdr_a, raw_a = req("GET", path_a, asset_hdrs)
+                        self.assertEqual(st_a, 200, f"GET {path_a} returned {st_a}")
+                        self.assertEqual(hdr_a.get("Content-Type"), expected_mime)
+                        self.assertEqual(hdr_a.get("Cross-Origin-Resource-Policy"), "same-origin")
+                        self.assertEqual(hdr_a.get("X-Content-Type-Options"), "nosniff")
+                        self.assertIn("script-src 'none'", hdr_a.get("Content-Security-Policy", ""))
+                        self.assertIn("media-src 'self'", hdr_a.get("Content-Security-Policy", ""))
+                        self.assertGreater(len(raw_a), 10)
+                        etag_a = hdr_a.get("ETag")
+                        self.assertTrue(etag_a)
+                        st_304, _, _ = req("GET", path_a, {**asset_hdrs, "If-None-Match": etag_a})
+                        self.assertEqual(st_304, 304)
+
+                    # Security blocks: non-whitelisted extension, symlink escape, traversal, cross-site, no hub proxy, oversize
+                    self.assertEqual(req("GET", "/skins/sound-pack/audio/bad.flac", asset_hdrs)[0], 403)
+                    self.assertEqual(req("GET", "/skins/sound-pack/audio/evil.js", asset_hdrs)[0], 403)
+                    self.assertEqual(req("GET", "/skins/sound-pack/skin.json", asset_hdrs)[0], 403)
+                    self.assertEqual(req("GET", "/skins/sound-pack/audio/escape.mp3", asset_hdrs)[0], 404)
+                    self.assertEqual(req("GET", "/skins/sound-pack/audio/../../outside/secret.mp3", asset_hdrs)[0], 400)
+                    self.assertEqual(
+                        req("GET", "/skins/sound-pack/audio/hero.mp3", {"X-Forwarded-Prefix": server.PREFIX, "Sec-Fetch-Site": "cross-site"})[0],
+                        403,
+                    )
+                    self.assertEqual(req("GET", "/skins/sound-pack/audio/hero.mp3", {"Sec-Fetch-Site": "same-origin"})[0], 403)
+
+                    with mock.patch.object(skins_loader, "MAX_ASSET_BYTES", 16):
+                        self.assertEqual(req("GET", "/skins/sound-pack/audio/hero.mp3", asset_hdrs)[0], 404)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                t.join(timeout=2)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

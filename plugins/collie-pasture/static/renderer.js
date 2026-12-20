@@ -1379,6 +1379,9 @@
       treeCanopySpritesNight = null;
       treeCanopyDayRev = -1;
       treeCanopyNightRev = -1;
+      if (SpritesMod && typeof SpritesMod.syncSkinSheepCharacters === "function" && layout && Array.isArray(layout.sheepNodes)) {
+        SpritesMod.syncSkinSheepCharacters(skinId, layout.sheepNodes.map((sn) => sn.key));
+      }
       if (assets && typeof assets.setSkin === "function") {
         assets.setSkin(skinId, { force });
       }
@@ -1453,7 +1456,10 @@
 
       // Start 3.5s Whistle Rally on a non-overlapping semicircular fan arc around Collie (clear of mailbox/landmark plaques!)
       whistleRally = CreaturesMod.createWhistleRally(collie.x, collie.y, 3.5);
-      entityBubbles.set("collie", { text: "吹哨集合！", until: animClock + 3.5, accent: "#e3952a" });
+      const rallyText = (SpritesMod && typeof SpritesMod.getSkinBubble === "function")
+        ? SpritesMod.getSkinBubble(skinId, "rally")
+        : "吹哨集合！";
+      entityBubbles.set("collie", { text: rallyText, until: animClock + 3.5, accent: "#e3952a" });
       const rallyObstacles = layout ? [
         { x: layout.mailbox.footX, y: layout.mailbox.footY + 12, rx: 126, ry: 84 },
         { x: layout.trough.badgeX, y: layout.trough.badgeY, rx: 125, ry: 58 },
@@ -1467,13 +1473,13 @@
           return { key: sn.key, x: m.x, y: m.y };
         });
         const fanTargets = CreaturesMod.computeRallyFanTargets(rallyInput, collie.x, collie.y, rallyObstacles);
-        for (const sn of layout.sheepNodes) {
+        layout.sheepNodes.forEach((sn, idx) => {
           entityBubbles.set(sn.key, {
-            text: CreaturesMod.getWhistleBubbleText(sn.state),
+            text: CreaturesMod.getWhistleBubbleText(sn.state, skinId, idx),
             until: animClock + 3.5,
             accent: sn.state === "attention" ? "#e37e22" : sn.state === "working" ? "#2a8c57" : "#4b7b9e",
           });
-          if (sn.state === "scheduled") continue;
+          if (sn.state === "scheduled") return;
           const m = sheepMotion.get(sn.key);
           const pt = fanTargets.get(sn.key);
           if (m && pt) {
@@ -1482,14 +1488,14 @@
             m.ty = safe.y;
             m.behavior = "trot";
           }
-        }
+        });
       }
       bumpHighFps(2200);
       drawFrame();
     }
 
     function petEntity(kind, id) {
-      const reaction = CreaturesMod.getPettingReaction(kind === "peer" ? "collie" : kind, coat);
+      const reaction = CreaturesMod.getPettingReaction(kind === "peer" ? "collie" : kind, coat, skinId);
       let x = collie.x;
       let y = collie.y;
       const key = kind === "collie" ? "collie" : (kind === "peer" ? `peer:${id || ""}` : String(id || ""));
@@ -1528,7 +1534,10 @@
           hopped: false,
         };
         if (mode === "attention") {
-          entityBubbles.set("collie", { text: "汪！等你拍板", until: animClock + 2.8, accent: "#e37e22" });
+          const attnText = (SpritesMod && typeof SpritesMod.getSkinBubble === "function")
+            ? SpritesMod.getSkinBubble(skinId, "attention")
+            : "汪！等你拍板";
+          entityBubbles.set("collie", { text: attnText, until: animClock + 2.8, accent: "#e37e22" });
         }
       } else {
         collieRouterTopicKey = topicKey;
@@ -1542,7 +1551,10 @@
       const sc = m ? LayoutMod.depthScale(m.y) : 0.9;
       if (m) {
         entityHops.set(topicKey, { elapsed: 0, duration: 0.52, height: 15 * sc });
-        entityBubbles.set(topicKey, { text: "咩~ 搞定啦!", until: animClock + 2.5, accent: "#e8a838" });
+        const doneText = (SpritesMod && typeof SpritesMod.getSkinBubble === "function")
+          ? SpritesMod.getSkinBubble(skinId, "done")
+          : "咩~ 搞定啦!";
+        entityBubbles.set(topicKey, { text: doneText, until: animClock + 2.5, accent: "#e8a838" });
       }
       // Collie nods / celebratory hop toward completed sheep!
       collieBriefEvent = {
@@ -1712,6 +1724,9 @@
         }
         for (const k of sheepMotion.keys()) {
           if (!liveKeys.has(k)) sheepMotion.delete(k);
+        }
+        if (SpritesMod && typeof SpritesMod.syncSkinSheepCharacters === "function") {
+          SpritesMod.syncSkinSheepCharacters(skinId, Array.from(liveKeys));
         }
         // Never retain a stale drag reference if the dragged topic left the meadow (e.g. archived via SSE)
         if (sheepDrag && !liveKeys.has(sheepDrag.key)) {
@@ -3257,13 +3272,17 @@
         }
       }
       const barnLbls = getSkinScene()?.labels;
-      const barnName = (barnLbls && barnLbls.barn) || "羊圈";
+      const barnCopy = (SpritesMod && typeof SpritesMod.getSkinCopy === "function")
+        ? SpritesMod.getSkinCopy(skinId)
+        : null;
+      const barnName = (barnCopy && barnCopy.barn) || (barnLbls && barnLbls.barn) || "羊圈";
+      const dropVerb = (barnCopy && barnCopy.sendToBarnVerb) || `收进${barnName}`;
       const hideBarnSignForHerding = isGameOverlay() && typeof gameBridge?.renderBackground === "function";
       if (!hideBarnSignForHerding) {
         drawWorldPlaque(
           barn.roofSignX,
           barn.roofSignY,
-          isDragActive ? (isDragOverBarn ? ((barnLbls && barnLbls.barnDropHover) || "✓ 松手收进羊圈") : ((barnLbls && barnLbls.barnDropHint) || "拖到这里收进羊圈")) : `${barnName} · ${barnCount}`,
+          isDragActive ? (isDragOverBarn ? ((barnLbls && barnLbls.barnDropHover) || `✓ 松手${dropVerb}`) : ((barnLbls && barnLbls.barnDropHint) || `拖到这里${dropVerb}`)) : `${barnName} · ${barnCount}`,
           isDragActive ? `当前已收纳 ${barnCount} 个话题` : null,
           isDragActive ? pal.amber : (barnCount > 0 ? pal.ok : pal.plaqueSub),
           pal,
@@ -3917,7 +3936,12 @@
 
       const ctxPct = clamp(Number(r?.contextPct || 0), 0, 100);
       const customNick = CreaturesMod.truncateTopicLabel(model?.identity?.displayName || "Collie", 10);
-      const petName = coatCfg.id === "border-collie" ? customNick : `${customNick}·${coatCfg.label}`;
+      const activeVariant = (typeof SpritesMod.getActivePetVariant === "function")
+        ? SpritesMod.getActivePetVariant(skinId)
+        : null;
+      const petName = (activeVariant && activeVariant.name)
+        ? `${customNick}·${activeVariant.name}`
+        : (coatCfg.id === "border-collie" ? customNick : `${customNick}·${coatCfg.label}`);
       const labelTxt = `${petName} · ${ctxPct}%`;
       const strokeColor = ctxPct >= (r?.rotateAt || 80) ? pal.warn : (isSelected || isHovered ? pal.selectRing : pal.pillBorder);
       const sprite = getPillSprite(labelTxt, "", 12, coatCfg.collar, strokeColor, 1.3, pal.ok, true, pal);
@@ -3976,6 +4000,20 @@
       const peerKey = `peer:${pn.id}`;
       const hopY = getHopOffset(peerKey);
 
+      let peerVariantId;
+      if (typeof SpritesMod.getPetVariants === "function") {
+        const variants = SpritesMod.getPetVariants(skinId);
+        if (variants && variants.length > 1) {
+          const activeId = typeof SpritesMod.getSelectedPetVariantId === "function"
+            ? SpritesMod.getSelectedPetVariantId(skinId)
+            : null;
+          const others = variants.filter((v) => v.id !== activeId);
+          const pool = others.length ? others : variants;
+          const pHash = Math.abs(Math.round((pn.phase || 0) * 100)) + String(pn.id || "").length;
+          peerVariantId = pool[pHash % pool.length].id;
+        }
+      }
+
       ctx.save();
       ctx.globalAlpha = isOnline ? 1 : 0.74;
       const geom = CreaturesMod.drawRouterPet(ctx, {
@@ -3992,6 +4030,7 @@
         isSelected,
         isHovered: effectsEnabled && isHovered,
         selectRingColor: "#2e90a8",
+        variantId: peerVariantId,
       });
       ctx.restore();
 
@@ -4698,8 +4737,11 @@
             selectRingColor: sheepDrag.overBarn ? pal.amber : pal.ok,
             topicKey: sheepDrag.key,
           });
+          const dragCopy = (SpritesMod && typeof SpritesMod.getSkinCopy === "function")
+            ? SpritesMod.getSkinCopy(skinId)
+            : null;
           const hintTxt = sheepDrag.overBarn
-            ? "松手收进羊圈"
+            ? `松手${(dragCopy && dragCopy.sendToBarnVerb) || "收进羊圈"}`
             : canPlaceOnMeadow
               ? `松手安放 · ${CreaturesMod.truncateTopicLabel(sheepDrag.title, 8)}`
               : CreaturesMod.truncateTopicLabel(sheepDrag.title, 10);

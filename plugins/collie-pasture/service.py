@@ -34,7 +34,7 @@ def _load_plugin_version() -> str:
             return ver
     except Exception:
         pass
-    return "0.6.0"
+    return "0.7.0"
 
 
 PLUGIN = "collie-pasture"

@@ -105,32 +105,66 @@
 
     const sound = SoundMod
       ? SoundMod.createSoundEngine()
-      : { isEnabled: () => false, toggle: () => false, unlock: () => false, playSheepBaa: () => false, playDogBark: () => false, playWhistle: () => false, playPet: () => false, playChime: () => false };
+      : { isEnabled: () => false, toggle: () => false, unlock: () => false, setSkinAudio: () => null, getSkinAudio: () => null, playEvent: () => false, playSheepBaa: () => false, playDogBark: () => false, playWhistle: () => false, playPet: () => false, playChime: () => false };
     const store = Store.createLiveStore();
     const tooltip = $("tooltip");
+
+    function getActiveSkinCopy(skinIdOverride) {
+      const sid = skinIdOverride
+        || (Appearance && typeof Appearance.getSkin === "function"
+          ? Appearance.getSkin()
+          : (renderer && typeof renderer.getSkin === "function" ? renderer.getSkin() : "pasture"));
+      if (SpritesMod && typeof SpritesMod.getSkinCopy === "function") {
+        return SpritesMod.getSkinCopy(sid);
+      }
+      return {
+        skinId: "pasture",
+        isDefaultPasture: true,
+        scene: "草原",
+        barn: "羊圈",
+        unit: "话题羊",
+        counter: "只",
+        hero: "边牧",
+        silo: "粮仓",
+        siloTooltip: "木谷仓 · 今日牧场收成",
+        trough: "狗粮",
+        troughTooltip: "狗粮储备 · 额度监测",
+        troughDesc: "狗粮盆 = 5h 短期额度 · 麻布大粮袋 = 7d 长期额度",
+        mailbox: "路边信箱",
+        pending: "待我拍板",
+        releaseVerb: "放回草原",
+        releaseTooltip: (t) => `将「${t}」放回草原吃草`,
+        sendToBarnVerb: "收进羊圈",
+      };
+    }
 
     function handleSendTopicToPen(topicKey, topicTitle) {
       const model = store.getModel();
       const tp = model?.allPens?.find((p) => p.key === topicKey);
       const label = topicTitle || tp?.title || topicKey;
+      const sc = getActiveSkinCopy();
       if (tp && (tp.state === "working" || tp.state === "attention")) {
-        showToast(`「${label}」正在执行或待拍板，暂不收进羊圈`);
+        showToast(`「${label}」正在执行或待拍板，暂不收进${sc.barn}`);
         return;
       }
+      const archiveMeta = (tp && tp.isArchive) ? tp : undefined;
       store.sendTopicToPen(topicKey);
-      showToast(`已将「${label}」收进羊圈`, {
+      showToast(`已将「${label}」收进${sc.barn}`, {
         actionLabel: "撤销",
-        onAction: () => handleReleaseTopicToMeadow(topicKey, label),
+        onAction: () => handleReleaseTopicToMeadow(topicKey, label, archiveMeta),
       });
     }
 
-    function handleReleaseTopicToMeadow(topicKey, topicTitle) {
+    function handleReleaseTopicToMeadow(topicKey, topicTitle, archiveMeta) {
       const model = store.getModel();
-      const tp = model?.allPens?.find((p) => p.key === topicKey);
+      const tp = model?.allPens?.find((p) => p.key === topicKey)
+        || model?.barnTopics?.find((p) => p.key === topicKey);
       const label = topicTitle || tp?.title || topicKey;
-      store.releaseTopicToMeadow(topicKey);
+      const sc = getActiveSkinCopy();
+      const meta = archiveMeta || (tp && tp.isArchive ? tp : undefined);
+      store.releaseTopicToMeadow(topicKey, undefined, meta);
       renderer.flyToTopic(topicKey, "#2a8c57");
-      showToast(`已将「${label}」放回草原吃草`);
+      showToast(sc.isDefaultPasture ? `已将「${label}」放回草原吃草` : `已将「${label}」放回${sc.scene}`);
     }
 
     function handleMoveTopicSheep(topicKey, placed, topicTitle) {
@@ -170,6 +204,7 @@
       onFocusTopic: (topicKey) => renderer.focusCollieOnTopic(topicKey, "router"),
       onSendToPen: handleSendTopicToPen,
       onReleaseToMeadow: handleReleaseTopicToMeadow,
+      onSelectPetVariant: selectPetVariant,
       onFlyToTopic: (topicKey) => {
         const landing = renderer.flyToTopic(topicKey);
         drawer.open("topic", topicKey, {
@@ -450,19 +485,29 @@
         const parts = [];
         if (tp.latestSummary) parts.push(tp.latestSummary.slice(0, 100));
         if (tp.usage && tp.usage.total_tokens) parts.push(`累计 Token：${Store.formatTokenShort(tp.usage.total_tokens)}`);
+        const scHover = getActiveSkinCopy();
         const hasCustomPos = Boolean(model?.customSheepPositions && model.customSheepPositions[tp.key]);
         parts.push(hasCustomPos
-          ? "已自定义位置 · 拖动可移位或收进羊圈，右键恢复自动排布"
-          : "点击查看话题进展与回复 · 拖动可自由换位或收进羊圈");
+          ? `已自定义位置 · 拖动可移位或收进${scHover.barn}，右键恢复自动排布`
+          : `点击查看话题进展与回复 · 拖动可自由换位或收进${scHover.barn}`);
         body = parts.join("\n");
       } else if (hit.kind === "collie") {
         const r = model?.router;
         const look = Appearance.getState();
         const petName = model?.identity?.displayName || "Collie";
+        const petCtrlMode = (Drawer && typeof Drawer.resolveWhistlePetControlMode === "function")
+          ? Drawer.resolveWhistlePetControlMode(getActiveSkinConfig()).mode
+          : "coat";
         title = `${petName} (${r?.alive ? r.status : "离线"})`;
-        meta = `${r?.kind || "claude"}${r?.model ? " · " + r.model : ""} · Context ${r?.contextPct || 0}% · 毛色 ${look.coat}`;
+        meta = `${r?.kind || "claude"}${r?.model ? " · " + r.model : ""} · Context ${r?.contextPct || 0}%`
+          + (petCtrlMode === "coat" ? ` · 毛色 ${look.coat}` : "");
+        const actionHint = petCtrlMode === "coat"
+          ? `点击打开 ${petName} 统筹台、发起新话题或切换毛色`
+          : (petCtrlMode === "variants"
+            ? `点击打开 ${petName} 统筹台、发起新话题或切换主角`
+            : `点击打开 ${petName} 统筹台或发起新话题`);
         body = (r?.contextWindow ? `精确上下文：${Store.formatTokenExact(r.contextUsed)} / ${Store.formatTokenExact(r.contextWindow)} tokens\n` : "")
-          + `点击打开 ${petName} 统筹台、发起新话题或切换毛色`;
+          + actionHint;
       } else if (hit.kind === "mailbox") {
         const mb = hit.data;
         const mbFallback = getActiveSkinLabels().mailboxTooltip || "路边木信箱";
@@ -501,9 +546,10 @@
         meta = pinned ? "当前已常驻显示" : "当前仅悬浮弹出";
         body = pinned ? "点击图钉取消固定，移开鼠标后自动收起" : "点击图钉将该卡片常驻固定在草原上方";
       } else if (hit.kind === "barn") {
-        title = getActiveSkinLabels().barnTooltip || "羊圈 · 历史话题";
-        meta = `羊圈历史话题 ${model?.counts?.barn || 0} 个（次级页可查 ${model?.counts?.barnAgents || 0} 个归档 Agent）`;
-        body = "点击查阅羊圈历史话题或按需查看归档 Agent";
+        const sc = getActiveSkinCopy();
+        title = getActiveSkinLabels().barnTooltip || `${sc.barn} · 历史话题`;
+        meta = `${sc.barn}历史话题 ${model?.counts?.barn || 0} 个（次级页可查 ${model?.counts?.barnAgents || 0} 个归档 Agent）`;
+        body = `点击查阅${sc.barn}历史话题或按需查看归档 Agent`;
       } else if (hit.kind === "island") {
         const m = hit.data.machine;
         title = `${m.name}`;
@@ -543,7 +589,8 @@
       onHover: renderTooltip,
       onWeatherChange: updateWeatherPill,
       onCelebrate: () => {
-        if (typeof sound.playSheepBaa === "function") sound.playSheepBaa();
+        if (typeof sound.playEvent === "function") sound.playEvent("sheep");
+        else if (typeof sound.playSheepBaa === "function") sound.playSheepBaa();
         else sound.playChime("complete");
       },
       onDropTopicToBarn: handleSendTopicToPen,
@@ -601,13 +648,15 @@
           drawer.open("whistle", "", { tab: "say", anchor });
         } else if (hit.kind === "collie") {
           const rx = renderer.petEntity("collie", "collie");
-          if (typeof sound.playDogBark === "function") sound.playDogBark({ force: true });
+          if (typeof sound.playEvent === "function") sound.playEvent("hero", { force: true });
+          else if (typeof sound.playDogBark === "function") sound.playDogBark({ force: true });
           else sound.playPet();
           const petName = store.getModel()?.identity?.displayName || "Collie";
           if (rx) showToast(`摸了摸 ${petName}：${rx.bubble}`);
         } else if (hit.kind === "topic") {
           const rx = renderer.petEntity("topic", hit.id);
-          if (typeof sound.playSheepBaa === "function") sound.playSheepBaa({ force: true });
+          if (typeof sound.playEvent === "function") sound.playEvent("sheep", { force: true });
+          else if (typeof sound.playSheepBaa === "function") sound.playSheepBaa({ force: true });
           else sound.playPet();
           if (rx) showToast(`摸了摸「${hit.data?.title || hit.id}」：${rx.bubble}`);
         } else if (hit.kind === "island") {
@@ -615,7 +664,8 @@
           renderer.focusWorldRect(rect.x, rect.y, rect.w, rect.h);
         } else if (hit.kind === "peer") {
           const rx = renderer.petEntity("peer", hit.id);
-          if (typeof sound.playDogBark === "function") sound.playDogBark({ force: true });
+          if (typeof sound.playEvent === "function") sound.playEvent("hero", { force: true });
+          else if (typeof sound.playDogBark === "function") sound.playDogBark({ force: true });
           else sound.playPet();
           if (rx) showToast(`摸了摸串门狗友「${hit.data?.name || hit.id}」：${rx.bubble}`);
         }
@@ -661,6 +711,10 @@
       const cfg = (activeSkinId && SpritesMod && typeof SpritesMod.getSkinConfig === "function")
         ? SpritesMod.getSkinConfig(activeSkinId)
         : getActiveSkinConfig();
+      if (sound && typeof sound.setSkinAudio === "function") {
+        sound.setSkinAudio(cfg && cfg.audio ? cfg.audio : null);
+      }
+      const sc = getActiveSkinCopy(cfg && cfg.id);
       const skinLbl = $("skin-label");
       const skinBtn = $("btn-skin");
       if (skinLbl) skinLbl.textContent = cfg.shortLabel || cfg.label || "草原";
@@ -670,6 +724,59 @@
       }
       const gameSkinLbl = $("game-skin-label");
       if (gameSkinLbl) gameSkinLbl.textContent = cfg.shortLabel || cfg.label || "草原";
+      const barnBtn = $("btn-barn");
+      if (barnBtn) {
+        const cntEl = $("cnt-barn");
+        const cntTxt = cntEl ? cntEl.textContent : "0";
+        barnBtn.title = `查看${sc.barn}历史话题与归档唤回`;
+        if (cntEl) {
+          barnBtn.replaceChildren(document.createTextNode(`${sc.barn} `), cntEl);
+          cntEl.textContent = cntTxt;
+        }
+      }
+      const quotaBtn = $("hud-quota");
+      if (quotaBtn) {
+        const qLbl = quotaBtn.querySelector(".label");
+        if (qLbl) qLbl.textContent = sc.trough;
+        quotaBtn.title = `点击查看${sc.troughTooltip}（${sc.troughDesc}）与手动刷新`;
+      }
+      const siloBtn = $("hud-silo");
+      if (siloBtn) {
+        const sLbl = siloBtn.querySelector(".label");
+        if (sLbl) sLbl.textContent = sc.silo;
+        siloBtn.title = `点击查看${sc.siloTooltip}`;
+      }
+      const brandText = document.querySelector(".brand-text");
+      if (brandText) {
+        brandText.textContent = sc.isDefaultPasture ? "青青草原" : sc.scene;
+      }
+      const whistleBtn = $("btn-whistle");
+      if (whistleBtn) {
+        const wText = `♪ ${sc.isDefaultPasture ? "吹哨" : (sc.rallyShort || "集合")}`;
+        whistleBtn.textContent = wText;
+        whistleBtn.title = `快捷键 N：打开统筹台发起新话题或召集${sc.unit}`;
+      }
+      const viewTopicBtn = $("view-topic");
+      if (viewTopicBtn) {
+        viewTopicBtn.textContent = sc.isDefaultPasture ? "话题羊群" : `活跃${sc.unit}`;
+        viewTopicBtn.title = `快捷键 V：每${sc.counter}${sc.unit}代表一个活跃话题`;
+      }
+      const searchInp = $("search-input");
+      if (searchInp) {
+        searchInp.title = `快捷键 /：搜索本地${sc.scene}、${sc.barn}与全库历史归档话题`;
+      }
+      const emptyHint = $("empty-hint");
+      if (emptyHint) {
+        const span = emptyHint.querySelector("span");
+        if (span) {
+          span.replaceChildren(
+            document.createTextNode(`${sc.scene}风和日丽，暂无活跃话题 · 点击${sc.hero}或按 `),
+            (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "N"; return k; })(),
+            document.createTextNode(" 即可发起第一个话题")
+          );
+        }
+      }
+      if (typeof syncLabelsBtn === "function") syncLabelsBtn();
       syncGameButtonSupportUI(cfg);
       if (gamePopoverOpen && typeof renderGamePopover === "function") {
         renderGamePopover();
@@ -682,7 +789,7 @@
         if (!supported) {
           exitedUnsupportedGame = exitGameMode();
           if (!(opts && opts.suppressUnsupportedToast)) {
-            showToast(`已切换画风：${cfg.label || cfg.id}（当前皮肤暂不支持游戏，已安全返回草原）`);
+            showToast(`已切换画风：${cfg.label || cfg.id}（当前皮肤暂不支持游戏，已安全返回${sc.scene}）`);
           }
         } else if (typeof activeGameSession.setSkin === "function") {
           activeGameSession.setSkin(cfg.id);
@@ -711,7 +818,21 @@
           item.classList.toggle("active", isAct);
           item.setAttribute("aria-checked", String(isAct));
         }
+        for (const vWrap of listEl.querySelectorAll(".sp-variants")) {
+          const sid = vWrap.dataset.skinId;
+          const isSkinAct = sid === cfg.id;
+          vWrap.classList.toggle("is-skin-active", isSkinAct);
+          const selId = (SpritesMod && typeof SpritesMod.getSelectedPetVariantId === "function")
+            ? SpritesMod.getSelectedPetVariantId(sid)
+            : null;
+          for (const pill of vWrap.querySelectorAll(".sp-variant-pill")) {
+            const vAct = pill.dataset.variantId === selId;
+            pill.classList.toggle("active", vAct);
+            pill.setAttribute("aria-checked", String(vAct));
+          }
+        }
       }
+      if (typeof syncSoundBtn === "function") syncSoundBtn();
       return { exitedUnsupportedGame };
     }
 
@@ -899,8 +1020,80 @@
           closeSkinPopover();
         });
         listEl.appendChild(btn);
+
+        const petVariants = (sk.pet && Array.isArray(sk.pet.variants)) ? sk.pet.variants : [];
+        if (petVariants.length > 0) {
+          const vWrap = document.createElement("div");
+          vWrap.className = "sp-variants";
+          vWrap.dataset.skinId = sk.id;
+          vWrap.setAttribute("role", "radiogroup");
+          vWrap.setAttribute("aria-label", `${sk.label} 选择主角`);
+
+          const vHead = document.createElement("div");
+          vHead.className = "sp-variants-label";
+          vHead.textContent = "选择主角";
+          vWrap.appendChild(vHead);
+
+          const vGrid = document.createElement("div");
+          vGrid.className = "sp-variants-grid";
+          for (const v of petVariants) {
+            const pill = document.createElement("button");
+            pill.type = "button";
+            pill.className = "sp-variant-pill";
+            pill.dataset.skinId = sk.id;
+            pill.dataset.variantId = v.id;
+            pill.setAttribute("role", "radio");
+            pill.setAttribute("aria-checked", "false");
+            pill.title = `切换主角色：${v.name}`;
+            if (v.icon) {
+              if (v.iconType === "image") {
+                const vImg = document.createElement("img");
+                vImg.className = "sp-variant-img";
+                vImg.src = v.icon;
+                vImg.alt = "";
+                pill.appendChild(vImg);
+              } else {
+                const vIc = document.createElement("span");
+                vIc.className = "sp-variant-icon";
+                vIc.textContent = v.icon;
+                pill.appendChild(vIc);
+              }
+            }
+            const vName = document.createElement("span");
+            vName.className = "sp-variant-name";
+            vName.textContent = v.name;
+            pill.appendChild(vName);
+            pill.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              selectPetVariant(sk.id, v.id, { toast: true });
+            });
+            vGrid.appendChild(pill);
+          }
+          vWrap.appendChild(vGrid);
+          listEl.appendChild(vWrap);
+        }
       }
       syncSkinUI();
+    }
+
+    function selectPetVariant(skinId, variantId, opts) {
+      if (!SpritesMod || typeof SpritesMod.setSelectedPetVariantId !== "function") return null;
+      const resolvedSkin = SpritesMod.resolveSkinId ? SpritesMod.resolveSkinId(skinId) : skinId;
+      const matched = SpritesMod.setSelectedPetVariantId(resolvedSkin, variantId);
+      if (!matched) return null;
+      const curSkin = renderer.getSkin ? renderer.getSkin() : "pasture";
+      if (curSkin !== resolvedSkin) {
+        applySkin(resolvedSkin, { toast: false });
+      } else {
+        if (typeof renderer.setSkin === "function") {
+          renderer.setSkin(resolvedSkin, { force: true });
+        }
+        syncSkinUI(resolvedSkin, { suppressUnsupportedToast: true });
+      }
+      if (opts && opts.toast) {
+        showToast(`已切换主角：${matched.name}`);
+      }
+      return matched;
     }
 
     function syncAppearanceToCanvas() {
@@ -1133,7 +1326,8 @@
             activeFilter = null;
             syncFilterPills();
             renderer.setFilter(null, queryVal);
-            showToast(`当前草原没有「${FILTER_LABELS[target] || target}」的话题羊`);
+            const scF = getActiveSkinCopy();
+            showToast(`当前${scF.scene}没有「${FILTER_LABELS[target] || target}」的${scF.unit}`);
             return;
           }
         }
@@ -1196,7 +1390,8 @@
         return;
       }
       const emptyLabel = stateKey === "attention" ? "待我拍板" : stateKey === "working" ? "正在执行" : "等待定时";
-      showToast(`当前没有「${emptyLabel}」的话题羊`);
+      const scE = getActiveSkinCopy();
+      showToast(`当前没有「${emptyLabel}」的${scE.unit}`);
     }
 
     function cycleNextAttention(anchorEl) {
@@ -1230,7 +1425,8 @@
       }
       if (Store.detectNewAttentionAlerts(attentionTracker, model, Boolean(state.superSnap))) {
         if (!activeGameSession) {
-          if (typeof sound.playDogBark === "function") sound.playDogBark();
+          if (typeof sound.playEvent === "function") sound.playEvent("alert");
+          else if (typeof sound.playDogBark === "function") sound.playDogBark();
           else sound.playChime("attention");
           const alertTopicKey = model.attentionCards[0]?.topic
             || (model.meadowTopics || []).find((t) => t.state === "attention")?.key;
@@ -1269,12 +1465,13 @@
       const btn = $("btn-labels");
       const icOn = $("labels-icon-on");
       const icOff = $("labels-icon-off");
+      const sc = getActiveSkinCopy();
       if (btn) {
         btn.setAttribute("aria-pressed", String(!labelsHidden));
         btn.classList.toggle("eco-off", labelsHidden);
         btn.title = labelsHidden
-          ? "隐藏/显示话题羊名称（当前隐藏，悬停可临时查看，点击恢复显示）"
-          : "隐藏/显示话题羊名称（当前显示，点击隐藏以获得更纯净草原画面）";
+          ? `隐藏/显示${sc.unit}名称（当前隐藏，悬停可临时查看，点击恢复显示）`
+          : `隐藏/显示${sc.unit}名称（当前显示，点击隐藏以获得更纯净${sc.scene}画面）`;
       }
       if (icOn) icOn.classList.toggle("hidden", labelsHidden);
       if (icOff) icOff.classList.toggle("hidden", !labelsHidden);
@@ -1290,8 +1487,9 @@
     const labelsBtn = $("btn-labels");
     if (labelsBtn) {
       labelsBtn.addEventListener("click", () => {
+        const sc = getActiveSkinCopy();
         const hidden = setLabelsHidden(!labelsHidden);
-        showToast(hidden ? "已隐藏话题羊名称（悬停小羊可临时查看）" : "已显示全部话题羊名称");
+        showToast(hidden ? `已隐藏${sc.unit}名称（悬停可临时查看）` : `已显示全部${sc.unit}名称`);
       });
     }
 
@@ -1332,10 +1530,15 @@
       const icOn = $("sound-icon-on");
       const on = sound.isEnabled();
       if (btn) {
+        const sc = getActiveSkinCopy();
         btn.setAttribute("aria-pressed", String(on));
-        btn.title = on
-          ? "牧场拟真音效（已开启：完工羊叫 / 待拍板犬吠，点击静音）"
-          : "牧场拟真音效（当前静音，点击开启完工羊叫与待拍板犬吠）";
+        btn.title = sc.isDefaultPasture
+          ? (on
+            ? "牧场拟真音效（已开启：完工羊叫 / 待拍板犬吠，点击静音）"
+            : "牧场拟真音效（当前静音，点击开启完工羊叫与待拍板犬吠）")
+          : (on
+            ? `${sc.scene}主题音效（已开启，点击静音）`
+            : `${sc.scene}主题音效（当前静音，点击开启）`);
       }
       if (icOff) icOff.classList.toggle("hidden", on);
       if (icOn) icOn.classList.toggle("hidden", !on);
@@ -1353,10 +1556,14 @@
         const on = sound.toggle();
         syncSoundBtn();
         if (on) {
-          if (typeof sound.playSheepBaa === "function") sound.playSheepBaa({ force: true });
+          if (typeof sound.playEvent === "function") sound.playEvent("sheep", { force: true });
+          else if (typeof sound.playSheepBaa === "function") sound.playSheepBaa({ force: true });
           else sound.playChime("complete");
         }
-        showToast(on ? "牧场拟真音效已开启（完工羊叫 / 待拍板犬吠）" : "牧场拟真音效已静音");
+        const sc = getActiveSkinCopy();
+        showToast(sc.isDefaultPasture
+          ? (on ? "牧场拟真音效已开启（完工羊叫 / 待拍板犬吠）" : "牧场拟真音效已静音")
+          : (on ? `${sc.scene}主题音效已开启` : `${sc.scene}主题音效已静音`));
       });
     }
 
@@ -3142,7 +3349,8 @@
       gameSoundBtn.addEventListener("click", () => {
         const on = sound.toggle();
         syncSoundBtn();
-        showToast(on ? "游戏与牧场音效已开启" : "已静音");
+        const sc = getActiveSkinCopy();
+        showToast(on ? (sc.isDefaultPasture ? "游戏与牧场音效已开启" : `游戏与${sc.scene}音效已开启`) : "已静音");
       });
     }
     const gameRestartBtn = $("game-btn-restart");
@@ -3368,6 +3576,12 @@
       },
       setSkin: (id, opts) => applySkin(id, opts),
       getSkin: () => (renderer.getSkin ? renderer.getSkin() : "pasture"),
+      setPetVariant: (skinId, variantId, opts) => selectPetVariant(skinId, variantId, opts),
+      getPetVariant: (skinId) => (
+        SpritesMod && typeof SpritesMod.getActivePetVariant === "function"
+          ? SpritesMod.getActivePetVariant(skinId || (renderer.getSkin ? renderer.getSkin() : "pasture"))
+          : null
+      ),
       listSkins: () => (SpritesMod && typeof SpritesMod.listSkins === "function" ? SpritesMod.listSkins() : []),
       reloadSkins: (opts) => fetchExternalSkins({ force: true, ...(opts || {}) }),
       openSkinPopover,

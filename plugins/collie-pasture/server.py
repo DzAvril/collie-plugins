@@ -109,8 +109,16 @@ SKIN_ASSET_FILES: tuple[str, ...] = (
     "sprites/windmill-blades.webp",
 )
 REGISTERED_SKINS: tuple[str, ...] = ("shanshui",)
+SKIN_EXTRA_ASSET_FILES: dict[str, tuple[str, ...]] = {
+    "shanshui": (
+        "sprites/pet-crane.webp",
+        "sprites/pet-swordsman.webp",
+        "sprites/pet-angler.webp",
+        "sprites/pet-panda.webp",
+    ),
+}
 for _skin_id in REGISTERED_SKINS:
-    for _rel in SKIN_ASSET_FILES:
+    for _rel in SKIN_ASSET_FILES + SKIN_EXTRA_ASSET_FILES.get(_skin_id, ()):
         ASSETS[f"/assets/skins/{_skin_id}/{_rel}"] = (f"assets/skins/{_skin_id}/{_rel}", "image/webp")
 
 COMPRESSIBLE_PREFIXES = ("text/", "image/svg+xml", "application/json")
@@ -251,9 +259,9 @@ class _StaticAssetCache:
 
 
 class _ExternalAssetCache:
-    """Mtime/size-validated LRU-bounded cache for external skin image assets."""
+    """Mtime/size-validated LRU-bounded cache for external skin static assets (images & audio)."""
 
-    def __init__(self, max_entries: int = 128, max_bytes: int = 64 * 1024 * 1024):
+    def __init__(self, max_entries: int = 256, max_bytes: int = 64 * 1024 * 1024):
         self._max_entries = max(1, int(max_entries))
         self._max_bytes = max(1, int(max_bytes))
         self._lock = threading.Lock()
@@ -606,7 +614,7 @@ class PastureHandler(BaseHTTPRequestHandler):
                         raw_asset,
                         extra,
                         cache_control="no-cache",
-                        csp_override="default-src 'none'; script-src 'none'; style-src 'none'; img-src 'self'; sandbox",
+                        csp_override="default-src 'none'; script-src 'none'; style-src 'none'; img-src 'self'; media-src 'self'; sandbox",
                     )
                     return
                 if path == "/health":

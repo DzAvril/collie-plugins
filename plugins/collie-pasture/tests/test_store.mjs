@@ -2310,7 +2310,7 @@ test("R19: Configurable auto-pen idle threshold (hour+day presets, unlimited cus
   assert.ok(reloaded.getModel().meadowTopics.some((t) => t.key === "idle-topic"), "autoPenIdleMs=0 (不自动) must keep stopped sheep on meadow indefinitely");
 
   // 6. UI, CSS cascade isolation & multi-line decision button guardrails
-  assert.ok(drawerSrc.includes("barn-autopen-select") && drawerSrc.includes("停工话题羊自动回羊圈"));
+  assert.ok(drawerSrc.includes("barn-autopen-select") && drawerSrc.includes("自动回"));
   assert.ok(drawerSrc.includes("barn-autopen-custom-num") && drawerSrc.includes("barn-autopen-custom-unit") && drawerSrc.includes("barn-autopen-custom-apply"));
   assert.equal(
     drawerSrc.includes('className = "select barn-autopen-select"'),
@@ -7565,4 +7565,639 @@ test("PR9 review fixes: BUILTIN_GAMES_SUPPORTED counting, null-proto sheep posit
   assert.ok(appSrc.includes("牧羊赶圈 / 跳山羊 / 草原数羊眼力王"), "syncGameButtonSupportUI tooltip must include counting game");
   const drawerSrc = fs.readFileSync(path.join(staticDir, "drawer.js"), "utf8");
   assert.ok(!drawerSrc.includes("quota-mask-btn"), "Trough popover must not render duplicate quota-mask-btn alongside #quota-toggle-hide-cost");
+});
+
+test("pet.variants selection, localStorage persistence, game theme overrides & backward compatibility", () => {
+  const mem = new Map();
+  const mockStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+  };
+
+  assert.deepEqual(sprites.getPetVariants("pasture"), []);
+  assert.equal(sprites.getSelectedPetVariantId("pasture", mockStorage), null);
+  assert.equal(sprites.getActivePetVariant("pasture", mockStorage), null);
+
+  // Built-in shanshui ink-wash pet.variants: default collie (4-dir sheet-2x4) + 4 single ink-wash characters
+  const ssVars = sprites.getPetVariants("shanshui");
+  assert.deepEqual(ssVars.map((v) => v.id), ["collie", "crane", "swordsman", "angler", "panda"]);
+  assert.equal(sprites.getSelectedPetVariantId("shanshui", mockStorage), "collie");
+  assert.equal(ssVars[0].sheetLayout, "sheet-2x4");
+  assert.equal(ssVars[0].sprite, "./assets/skins/shanshui/sprites/collie-sheet.webp");
+  assert.equal(ssVars[0].sleepSprite, "./assets/skins/shanshui/sprites/collie-sleep.webp");
+  for (const v of ssVars) {
+    assert.ok(v.id && v.name && v.icon && v.sprite && v.sheetLayout);
+    assert.ok(Number.isFinite(v.baseHeight) && v.baseHeight >= 100);
+    assert.ok(v.playerLabel && v.actionCallout);
+    assert.ok(Array.isArray(v.jumpCallouts) && v.jumpCallouts.length >= 3);
+    assert.ok(Array.isArray(v.tumbleCallouts) && v.tumbleCallouts.length >= 3);
+  }
+  const ssBank = sprites.createAssetBank(null, "shanshui");
+  for (const id of ["crane", "swordsman", "angler", "panda"]) {
+    const v = ssVars.find((x) => x.id === id);
+    assert.equal(v.sheetLayout, "single");
+    assert.equal(v.sprite, `./assets/skins/shanshui/sprites/pet-${id}.webp`);
+    assert.equal(ssBank.resolvePath(`pet-variant:${id}`), `./assets/skins/shanshui/sprites/pet-${id}.webp`);
+  }
+  const pickedCrane = sprites.setSelectedPetVariantId("shanshui", "crane", mockStorage);
+  assert.equal(pickedCrane.id, "crane");
+  const craneSpec = sprites.resolvePetRenderSpec("shanshui", "stand", undefined, mockStorage);
+  assert.equal(craneSpec.sheetLayout, "single");
+  assert.equal(craneSpec.spriteKey, "pet-variant:crane");
+  assert.equal(craneSpec.baseHeight, 146);
+  assert.equal(gameMod.getGameTheme("leapfrog", "shanshui").playerLabel, "丹顶仙鹤");
+  assert.equal(gameMod.getGameTheme("herding", "shanshui").actionCallout, "清唳一声，诸君入画！");
+  assert.equal(sprites.getSkinBubble("shanshui", "hero"), "清唳一声，诸君入画！");
+  // Reset shanshui variant back to default collie
+  sprites.setSelectedPetVariantId("shanshui", "collie", mockStorage);
+
+  const prevSkins = sprites.listSkins().filter((s) => s.source === "external");
+  try {
+    sprites.registerExternalSkins([
+      {
+        id: "variants-test",
+        name: "林间奇旅",
+        shortName: "林旅",
+        source: "external",
+        backdrops: { day: "./skins/variants-test/bg.webp" },
+        pet: {
+          sheetLayout: "single",
+          sprite: "./skins/variants-test/ranger.webp",
+          baseHeight: 142,
+          variants: [
+            {
+              id: "ranger",
+              name: "巡林客",
+              icon: "🏹",
+              sprite: "./skins/variants-test/ranger.webp",
+              playerLabel: "巡林客",
+              actionCallout: "循风前行！",
+              jumpCallouts: ["林间跃步！"],
+              tumbleCallouts: ["踩到松果了…"],
+            },
+            {
+              id: "fox",
+              name: "赤狐",
+              icon: "🦊",
+              sprite: "./skins/variants-test/fox.webp",
+              jumpSprite: "./skins/variants-test/fox-jump.webp",
+              playerLabel: "赤狐",
+              actionCallout: "赤狐哨兵已就位！",
+              jumpCallouts: ["轻盈一跃！"],
+            },
+          ],
+        },
+        games: {
+          herding: { supported: true, title: "林间集结", playerLabel: "守林人" },
+          leapfrog: { supported: true, title: "跃过树桩", playerLabel: "守林人" },
+        },
+      },
+    ]);
+
+    const vars = sprites.getPetVariants("variants-test");
+    assert.equal(vars.length, 2);
+    assert.equal(sprites.getSelectedPetVariantId("variants-test", mockStorage), "ranger");
+    assert.equal(sprites.getActivePetVariant("variants-test", mockStorage).name, "巡林客");
+
+    const picked = sprites.setSelectedPetVariantId("variants-test", "fox", mockStorage);
+    assert.equal(picked.id, "fox");
+    assert.equal(sprites.getSelectedPetVariantId("variants-test", mockStorage), "fox");
+    assert.ok(mem.get(sprites.PET_VARIANT_STORAGE_KEY).includes("fox"));
+
+    const jumpSpec = sprites.resolvePetRenderSpec("variants-test", "jump", undefined, mockStorage);
+    assert.equal(jumpSpec.spriteKey, "pet-variant:fox:jump");
+    assert.equal(jumpSpec.fallbackSpriteKey, "pet-variant:fox");
+    assert.equal(jumpSpec.sheetLayout, "single");
+
+    const leapTheme = gameMod.getGameTheme("leapfrog", "variants-test");
+    assert.equal(leapTheme.supported, true);
+    assert.equal(leapTheme.playerLabel, "赤狐");
+    assert.deepEqual(leapTheme.jumpCallouts, ["轻盈一跃！"]);
+
+    const herdTheme = gameMod.getGameTheme("herding", "variants-test");
+    assert.equal(herdTheme.playerLabel, "赤狐");
+    assert.equal(herdTheme.actionCallout, "赤狐哨兵已就位！");
+  } finally {
+    sprites.registerExternalSkins(prevSkins);
+  }
+});
+
+test("R38: Skin audio protocol (files > preset > default pasture), 5 WebAudio presets, mute gate, 2s throttle & game/app wiring", async () => {
+  // 1. Built-in skins audio defaults: shanshui uses shanshui preset; pasture uses classic MP3 (audio: null)
+  assert.equal(sprites.BUILTIN_SKINS.pasture.audio, null);
+  assert.equal(sprites.BUILTIN_SKINS.shanshui.audio.preset, "shanshui");
+  assert.equal(sprites.getSkinAudioConfig("shanshui").preset, "shanshui");
+  assert.equal(sprites.getSkinAudioConfig("pasture"), null);
+
+  // 2. External skin manifest audio normalization (valid preset/files kept; unknown preset/events stripped; legacy null)
+  const normValid = sprites.normalizeExternalSkinManifest({
+    id: "audio-demo",
+    name: "音效测试皮肤",
+    backdrops: { day: "./skins/audio-demo/bg.webp" },
+    audio: {
+      preset: "xianxia",
+      files: {
+        hero: "./skins/audio-demo/audio/hero.mp3",
+        score: "./skins/audio-demo/audio/score.ogg",
+        invalidEvent: "./skins/audio-demo/audio/nope.mp3",
+      },
+    },
+  });
+  assert.equal(normValid.audio.preset, "xianxia");
+  assert.deepEqual(normValid.audio.files, {
+    hero: "./skins/audio-demo/audio/hero.mp3",
+    score: "./skins/audio-demo/audio/score.ogg",
+  });
+
+  const normLegacy = sprites.normalizeExternalSkinManifest({
+    id: "legacy-demo",
+    name: "旧皮肤",
+    backdrops: { day: "./skins/legacy-demo/bg.webp" },
+  });
+  assert.equal(normLegacy.audio, null);
+
+  const normBad = sprites.normalizeExternalSkinManifest({
+    id: "bad-audio",
+    name: "无效音效皮肤",
+    backdrops: { day: "./skins/bad-audio/bg.webp" },
+    audio: { preset: "unknown-style", files: { nope: "./skins/bad-audio/x.mp3" } },
+  });
+  assert.equal(normBad.audio, null);
+
+  // 3. Full-featured mock AudioContext to observe oscillators, filters, noise buffers & decoded buffers
+  let oscCreated = 0;
+  let bufPlayed = 0;
+  let ctxConstructed = 0;
+  function makeParam() {
+    return {
+      setValueAtTime() {},
+      linearRampToValueAtTime() {},
+      exponentialRampToValueAtTime() {},
+    };
+  }
+  class RichFakeAudioCtx {
+    constructor() {
+      ctxConstructed++;
+      this.state = "running";
+      this.currentTime = 1.0;
+      this.sampleRate = 44100;
+      this.destination = {};
+    }
+    resume() { return Promise.resolve(); }
+    decodeAudioData(arr) { return Promise.resolve({ duration: 0.4, byteLength: arr.byteLength }); }
+    createOscillator() {
+      oscCreated++;
+      return { type: "sine", frequency: makeParam(), connect() {}, start() {}, stop() {} };
+    }
+    createGain() { return { gain: makeParam(), connect() {} }; }
+    createBiquadFilter() { return { type: "lowpass", frequency: makeParam(), Q: makeParam(), connect() {} }; }
+    createBuffer(ch, len, sr) {
+      return { sampleRate: sr, getChannelData: () => new Float32Array(len) };
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        connect() {},
+        start() { bufPlayed++; },
+        stop() {},
+      };
+    }
+  }
+
+  // 4. Mute gate: zero fetches, zero AudioContext, zero sound across all presets & custom files while muted
+  const fetched = [];
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  let simClock = 10_000;
+  const sfx = sound.createSoundEngine({
+    storage: fakeStorage,
+    now: () => simClock,
+    AudioContext: RichFakeAudioCtx,
+    fetch: async (url) => {
+      fetched.push(url);
+      if (url.includes("broken")) return { ok: false, status: 404 };
+      return { ok: true, arrayBuffer: async () => new ArrayBuffer(32) };
+    },
+  });
+
+  sfx.setSkinAudio({
+    preset: "arcade8bit",
+    files: { hero: "./skins/demo/audio/hero.mp3", score: "./skins/demo/audio/broken.mp3" },
+  });
+  for (const ev of sound.AUDIO_EVENTS) {
+    assert.equal(sfx.playEvent(ev, { force: true }), false, `Muted playEvent(${ev}) must return false`);
+  }
+  assert.equal(fetched.length, 0, "Muted sound engine must issue 0 fetches even with skin audio.files");
+  assert.equal(ctxConstructed, 0, "Muted sound engine must not instantiate AudioContext");
+
+  // 5. All 5 built-in presets synthesize all 7 events cleanly with zero network fetches
+  assert.deepEqual([...sound.AUDIO_PRESETS], ["shanshui", "arcade8bit", "xianxia", "moba", "cartoon"]);
+  sfx.setSkinAudio({ preset: "shanshui" });
+  sfx.setEnabled(true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetched.length, 0, "Preset-only skin must issue 0 network fetches (zero-footprint WebAudio)");
+
+  for (const preset of sound.AUDIO_PRESETS) {
+    sfx.setSkinAudio({ preset });
+    for (const ev of sound.AUDIO_EVENTS) {
+      const beforeOsc = oscCreated;
+      assert.equal(sfx.resolveEventSource(ev).tier, "preset");
+      assert.equal(sfx.resolveEventSource(ev).preset, preset);
+      assert.equal(sfx.playEvent(ev, { force: true }), true, `${preset}.${ev} must synthesize cleanly`);
+      assert.ok(oscCreated > beforeOsc, `${preset}.${ev} must create at least one oscillator`);
+    }
+  }
+  assert.equal(fetched.length, 0, "Playing all 5 presets x 7 events must perform 0 network fetches");
+
+  // 6. Priority chain: custom file > preset > default pasture + automatic fallback on broken file
+  sfx.setSkinAudio({
+    preset: "moba",
+    files: {
+      hero: "./skins/demo/audio/hero.mp3",
+      score: "./skins/demo/audio/broken.mp3",
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(fetched.includes("./skins/demo/audio/hero.mp3"), "Custom audio file must lazy-fetch when enabled");
+  assert.equal(sfx.resolveEventSource("hero").tier, "file");
+  assert.equal(sfx.resolveEventSource("jump").tier, "preset");
+
+  // Cached custom file plays via AudioBufferSource (no preset oscillator needed)
+  const bufBefore = bufPlayed;
+  const oscBeforeHero = oscCreated;
+  assert.equal(sfx.playEvent("hero", { force: true }), true);
+  assert.equal(bufPlayed, bufBefore + 1, "Custom hero.mp3 must play decoded AudioBuffer");
+  assert.equal(oscCreated, oscBeforeHero, "Custom hero.mp3 should not invoke preset synth when decoded");
+
+  // Broken custom file (score -> 404) automatically falls back to moba preset synth!
+  const oscBeforeFallback = oscCreated;
+  assert.equal(sfx.playEvent("score", { force: true }), true);
+  assert.ok(oscCreated > oscBeforeFallback, "Failed custom file must fall back to skin preset synth");
+
+  // Clearing skin audio returns to default pasture MP3 tier
+  sfx.setSkinAudio(null);
+  assert.equal(sfx.resolveEventSource("sheep").tier, "default");
+  assert.equal(sfx.resolveEventSource("alert").tier, "default");
+  assert.equal(sfx.playEvent("sheep", { force: true }), true);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fetched.includes("./audio/sheep-baa.mp3"), "Default pasture fallback must fetch ./audio/sheep-baa.mp3");
+
+  // 7. 2s anti-spam throttle & alert-over-sheep priority under preset skins
+  sfx.setSkinAudio({ preset: "cartoon" });
+  simClock = 50_000;
+  assert.equal(sfx.playEvent("hero"), true);
+  simClock += 800;
+  assert.equal(sfx.playEvent("hero"), false, "Unforced hero event must be throttled within 2s");
+  simClock += 1300;
+  assert.equal(sfx.playEvent("hero"), true, "Unforced hero event allowed again after 2s");
+
+  assert.equal(sfx.playEvent("jump"), true);
+  simClock += 500;
+  assert.equal(sfx.playEvent("jump"), false, "Unforced jump event must be throttled within 2s");
+  simClock += 1600;
+  assert.equal(sfx.playEvent("jump"), true);
+
+  assert.equal(sfx.playEvent("alert"), true);
+  simClock += 600;
+  assert.equal(sfx.playEvent("sheep"), false, "Alert must suppress unforced sheep event within 2s priority window");
+  simClock += 2100;
+  assert.equal(sfx.playEvent("sheep"), true, "Sheep event allowed after 2s alert priority window");
+
+  // 8. Game sessions route semantic events through sound.playEvent when supported
+  const gameEvents = [];
+  const modernSoundSpy = {
+    playEvent: (ev, o) => { gameEvents.push({ ev, o }); return true; },
+    playDogBark: () => { throw new Error("should prefer playEvent"); },
+    playSheepBaa: () => { throw new Error("should prefer playEvent"); },
+    playPet: () => { throw new Error("should prefer playEvent"); },
+  };
+  const gMem = new Map();
+  const gStorage = { getItem: (k) => gMem.get(k) || null, setItem: (k, v) => gMem.set(k, String(v)) };
+  const herdSess = gameMod.createHerdingSession({ skinId: "shanshui", storage: gStorage, sound: modernSoundSpy });
+  herdSess.triggerAction(900, 700);
+  const gz = gameMod.GOAL_ZONE;
+  herdSess._debugSetSheepList([{
+    id: "s1", kind: "normal", points: 10, characterId: null, characterName: "", sheetKey: null,
+    x: gz.cx, y: gz.cy, vx: 30, vy: 0, dir: "SE", gaitPhase: 0, phase: 0,
+    asleep: false, awokeAt: -1, hopTimer: 0, wanderAng: 0, wanderTimer: 2, jukeSign: 1, callout: "", calloutTimer: 0, fleeing: true,
+  }]);
+  herdSess.step(0.02, { weather: { windKmh: 0 } });
+  herdSess.destroy();
+
+  const leapSess = gameMod.createLeapfrogSession({ skinId: "shanshui", storage: gStorage, sound: modernSoundSpy, startX: 600, startY: 740 });
+  leapSess.triggerAction(720, 740);
+  const liveS = [{ key: "t1", title: "T1", x: 960, y: 740, scale: 1.0, state: "working" }];
+  leapSess.step(0.02, { liveSheep: liveS });
+  const ov1 = leapSess.getSheepOverride("t1");
+  leapSess._debugSetPlayer({ x: ov1.x, y: ov1.y, z: 75, vz: 50, inAir: true, tumbleTimer: 0, invulnTimer: 0 });
+  leapSess.step(0.02, { liveSheep: liveS });
+  leapSess._debugSetPlayer({ x: ov1.x, y: ov1.y, z: 0, vz: 0, inAir: false, tumbleTimer: 0, invulnTimer: 0 });
+  leapSess.step(0.02, { liveSheep: liveS });
+  leapSess.destroy();
+
+  const cntSess = gameMod.createCountingSession({
+    skinId: "shanshui",
+    storage: gStorage,
+    sound: modernSoundSpy,
+    initialForceWave: { forceTrueCount: 5, forceDecoyCount: 1 },
+  });
+  cntSess._debugSkipToAnswering();
+  cntSess.submitAnswer(5); // perfect -> score
+  cntSess.destroy();
+
+  const cntSess2 = gameMod.createCountingSession({
+    skinId: "shanshui",
+    storage: gStorage,
+    sound: modernSoundSpy,
+    initialForceWave: { forceTrueCount: 5, forceDecoyCount: 1 },
+  });
+  cntSess2._debugSkipToAnswering();
+  cntSess2.submitAnswer(4); // close -> sheep
+  cntSess2.destroy();
+
+  const cntSess3 = gameMod.createCountingSession({
+    skinId: "shanshui",
+    storage: gStorage,
+    sound: modernSoundSpy,
+    initialForceWave: { forceTrueCount: 5, forceDecoyCount: 1 },
+  });
+  cntSess3._debugSkipToAnswering();
+  cntSess3.submitAnswer(1); // miss -> tumble
+  cntSess3.destroy();
+
+  const evNames = gameEvents.map((x) => x.ev);
+  assert.ok(evNames.includes("hero"), "Herding dash must emit hero sound event");
+  assert.ok(evNames.includes("jump"), "Leapfrog jump must emit jump sound event");
+  assert.ok(evNames.includes("score"), "Herding/Leapfrog/Counting score must emit score sound event");
+  assert.ok(evNames.includes("tumble"), "Leapfrog tumble & Counting miss must emit tumble sound event");
+  assert.ok(evNames.includes("sheep"), "Counting close must emit sheep sound event");
+
+  // 9. app.js wires setSkinAudio + playEvent for hero/sheep/alert
+  const appSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../static/app.js"), "utf8");
+  assert.ok(appSrc.includes("sound.setSkinAudio"), "app.js must sync skin audio config on skin change");
+  assert.ok(appSrc.includes('sound.playEvent("hero"'), "app.js must trigger hero audio on hero double-click");
+  assert.ok(appSrc.includes('sound.playEvent("sheep"'), "app.js must trigger sheep audio on topic double-click / completion");
+  assert.ok(appSrc.includes('sound.playEvent("alert")'), "app.js must trigger alert audio on pending attention alert");
+});
+
+test("R39: Deterministic conflict-free sheep character assignment & lazy loading for 30-50+ character skins", () => {
+  const N = 36;
+  const chars = Array.from({ length: N }, (_, i) => ({
+    id: `hero-${String(i).padStart(2, "0")}`,
+    name: `角色${i}`,
+    sprite: `./skins/large-cast-36/char-${String(i).padStart(2, "0")}.webp`,
+  }));
+
+  sprites.registerExternalSkins([
+    {
+      id: "large-cast-36",
+      name: "36角色大池测试皮肤",
+      backdrops: { day: "./skins/large-cast-36/bg.webp" },
+      sheep: { sheetLayout: "single", characters: chars },
+    },
+    {
+      id: "variants-alias-40",
+      name: "40变体别名测试皮肤",
+      backdrops: { day: "./skins/variants-alias-40/bg.webp" },
+      sheep: {
+        sheetLayout: "single",
+        variants: Array.from({ length: 40 }, (_, i) => ({
+          id: `v-${String(i).padStart(2, "0")}`,
+          name: `变体${i}`,
+          sprite: `./skins/variants-alias-40/v-${String(i).padStart(2, "0")}.webp`,
+        })),
+      },
+    },
+  ]);
+
+  try {
+    // 1. sheep.variants alias normalizes into 40 characters without truncation
+    const aliasCfg = sprites.getSkinConfig("variants-alias-40");
+    assert.equal(aliasCfg.sheep.characters.length, 40, "sheep.variants alias must preserve all 40 variants");
+
+    // 2. Active topics <= N: 15, 30, and 36 topics must ALL receive strictly unique characters (zero birthday-paradox collisions)
+    for (const count of [15, 30, 36]) {
+      sprites.resetSkinSheepCharacterAssignments("large-cast-36");
+      const topics = Array.from({ length: count }, (_, i) => `topic:active-${i}-seed`);
+      const map = sprites.syncSkinSheepCharacters("large-cast-36", topics);
+      assert.equal(map.size, count);
+      const uniqueIds = new Set(Array.from(map.values()).map((c) => c.id));
+      assert.equal(uniqueIds.size, count, `Expected ${count} unique characters for ${count} active topics with N=${N}`);
+    }
+
+    // 3. Cold-start determinism: same topic set in different order produces identical mapping
+    const batch = Array.from({ length: 20 }, (_, i) => `topic:order-check-${i}`);
+    sprites.resetSkinSheepCharacterAssignments("large-cast-36");
+    const mFwd = sprites.syncSkinSheepCharacters("large-cast-36", batch);
+    const snapFwd = Object.fromEntries(Array.from(mFwd.entries()).map(([k, v]) => [k, v.id]));
+
+    sprites.resetSkinSheepCharacterAssignments("large-cast-36");
+    const mRev = sprites.syncSkinSheepCharacters("large-cast-36", [...batch].reverse());
+    const snapRev = Object.fromEntries(Array.from(mRev.entries()).map(([k, v]) => [k, v.id]));
+    assert.deepEqual(snapRev, snapFwd, "Cold-start assignment must be deterministic and order-independent");
+
+    // 4. Stability on refresh / reorder / add / remove: existing topics never jump!
+    sprites.resetSkinSheepCharacterAssignments("large-cast-36");
+    const initial15 = Array.from({ length: 15 }, (_, i) => `topic:stable-${i}`);
+    const m15 = sprites.syncSkinSheepCharacters("large-cast-36", initial15);
+    const before15 = new Map(Array.from(m15.entries()).map(([k, v]) => [k, v.id]));
+
+    // 4a. Reorder same 15 topics
+    const reordered15 = [...initial15].slice(7).concat(initial15.slice(0, 7));
+    sprites.syncSkinSheepCharacters("large-cast-36", reordered15);
+    for (const [k, cid] of before15.entries()) {
+      assert.equal(sprites.resolveSkinSheepCharacter("large-cast-36", k).id, cid, `Topic ${k} must not jump on reorder`);
+    }
+
+    // 4b. Add 5 new topics (total 20 <= 36)
+    const added20 = [...initial15, "topic:new-a", "topic:new-b", "topic:new-c", "topic:new-d", "topic:new-e"];
+    const m20 = sprites.syncSkinSheepCharacters("large-cast-36", added20);
+    for (const [k, cid] of before15.entries()) {
+      assert.equal(m20.get(k).id, cid, `Existing topic ${k} must keep its character when new topics arrive`);
+    }
+    assert.equal(new Set(Array.from(m20.values()).map((c) => c.id)).size, 20, "All 20 topics must remain mutually unique");
+
+    // 4c. Remove 3 topics (total 17)
+    const kept17 = added20.slice(3);
+    const m17 = sprites.syncSkinSheepCharacters("large-cast-36", kept17);
+    for (const k of kept17) {
+      assert.equal(m17.get(k).id, m20.get(k).id, `Remaining topic ${k} must not jump when other topics are archived`);
+    }
+
+    // 5. Overflow (> N): 50 active topics on 36 characters -> balanced reuse (max - min <= 1) AND existing 17 stay put!
+    const overflow50 = [...kept17, ...Array.from({ length: 33 }, (_, i) => `topic:overflow-${i}`)];
+    const m50 = sprites.syncSkinSheepCharacters("large-cast-36", overflow50);
+    for (const k of kept17) {
+      assert.equal(m50.get(k).id, m17.get(k).id, `Existing topic ${k} must not jump when topics exceed N`);
+    }
+    const counts = new Map();
+    for (const ch of chars) counts.set(ch.id, 0);
+    for (const ch of m50.values()) counts.set(ch.id, (counts.get(ch.id) || 0) + 1);
+    const vals = Array.from(counts.values());
+    assert.equal(Math.min(...vals), 1, "Every character must be used at least once when K=50, N=36");
+    assert.equal(Math.max(...vals), 2, "No character may be used more than ceil(50/36)=2 times");
+
+    // 5b. Shrinking back from 50 to 25 (<= N) restores 100% uniqueness immediately
+    const shrunk25 = overflow50.slice(0, 25);
+    const m25 = sprites.syncSkinSheepCharacters("large-cast-36", shrunk25);
+    assert.equal(new Set(Array.from(m25.values()).map((c) => c.id)).size, 25, "Shrinking below N must restore 100% uniqueness");
+
+    // 6. Lazy on-demand loading for large casts (> 8 chars): preloadSkin only loads assigned active characters, NOT all 36!
+    const origImage = globalThis.Image;
+    const loadedSrcs = [];
+    globalThis.Image = class MockImage {
+      constructor() {
+        this._src = "";
+        this.complete = false;
+        this.naturalWidth = 0;
+      }
+      set src(v) {
+        this._src = v;
+        loadedSrcs.push(v);
+      }
+      get src() {
+        return this._src;
+      }
+    };
+    try {
+      sprites.resetSkinSheepCharacterAssignments("large-cast-36");
+      const active6 = ["t-1", "t-2", "t-3", "t-4", "t-5", "t-6"];
+      const m6 = sprites.syncSkinSheepCharacters("large-cast-36", active6);
+      const assignedIds = new Set(Array.from(m6.values()).map((c) => c.id));
+      const bank = sprites.createAssetBank(null, "large-cast-36");
+
+      const charSrcs = loadedSrcs.filter((s) => s.includes("/large-cast-36/char-"));
+      assert.equal(charSrcs.length, 6, `Large cast preloadSkin must load only the 6 assigned characters (got ${charSrcs.length})`);
+
+      // Pick an unassigned character and verify getImage() lazily loads it on demand
+      const unassigned = chars.find((c) => !assignedIds.has(c.id));
+      assert.ok(unassigned);
+      bank.getImage(`sheep-${unassigned.id}`);
+      const charSrcsAfter = loadedSrcs.filter((s) => s.includes("/large-cast-36/char-"));
+      assert.equal(charSrcsAfter.length, 7, "getImage() must lazily load unassigned character on demand");
+      assert.ok(charSrcsAfter.includes(unassigned.sprite), "lazy loaded URL must match the unassigned character sprite");
+    } finally {
+      if (origImage === undefined) delete globalThis.Image;
+      else globalThis.Image = origImage;
+    }
+  } finally {
+    sprites.unregisterExternalSkins();
+  }
+});
+
+test("PR #10 review fixes: sound.js isSafeAudioUrl hardening, decodedBuffers LRU cap, and store.js restoredArchiveTopics hardening", async () => {
+  // 1. isSafeAudioUrl rejects protocol-relative, external, traversal, non-allowlisted prefix & extension; allows ./skins/ and ./audio/ audio files
+  assert.equal(sound.isSafeAudioUrl("//evil.example/a.mp3"), false, "protocol-relative URL must be rejected");
+  assert.equal(sound.isSafeAudioUrl("https://evil.example/a.mp3"), false);
+  assert.equal(sound.isSafeAudioUrl("/skins/demo/a.mp3"), false, "root-relative path outside ./skins/ or ./audio/ must be rejected");
+  assert.equal(sound.isSafeAudioUrl("./other/a.mp3"), false);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/../secret.mp3"), false);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/a.txt"), false);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/a.mp3?x=1"), false);
+
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/audio/hero.mp3"), true);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/audio/sheep.wav"), true);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/audio/jump.ogg"), true);
+  assert.equal(sound.isSafeAudioUrl("./skins/demo/audio/score.m4a"), true);
+  assert.equal(sound.isSafeAudioUrl("./audio/sheep-baa.mp3"), true);
+
+  const norm = sound.normalizeSkinAudio({
+    preset: "shanshui",
+    files: {
+      hero: "//evil.example/a.mp3",
+      sheep: "./skins/demo/audio/sheep.wav",
+      jump: "./skins/demo/audio/bad.svg",
+      score: "./audio/whistle.mp3",
+    },
+  });
+  assert.deepEqual(norm.files, {
+    sheep: "./skins/demo/audio/sheep.wav",
+    score: "./audio/whistle.mp3",
+  });
+
+  // 2. decodedBuffers LRU cap (default MAX_DECODED_BUFFERS === 32, tested with small cap=4)
+  assert.equal(sound.MAX_DECODED_BUFFERS, 32);
+  let decodedCount = 0;
+  const fetchedUrls = [];
+  class MockAudioCtx {
+    constructor() {
+      this.state = "running";
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    createBufferSource() {
+      return { buffer: null, connect() {}, start() {}, stop() {}, onended: null };
+    }
+    createGain() {
+      return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} };
+    }
+    decodeAudioData() {
+      decodedCount += 1;
+      return Promise.resolve({ id: decodedCount });
+    }
+  }
+  const sfx = sound.createSoundEngine({
+    storage: null,
+    AudioContext: MockAudioCtx,
+    maxDecodedBuffers: 4,
+    fetch: async (url) => {
+      fetchedUrls.push(url);
+      return { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
+    },
+  });
+  sfx.setEnabled(true);
+  for (let i = 1; i <= 6; i++) {
+    sfx.setSkinAudio({ files: { hero: `./skins/lru/s${i}.mp3` } });
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(sfx.getDecodedCacheSize(), 4, "decodedBuffers must be capped at maxDecodedBuffers");
+  const beforeRefetch = fetchedUrls.filter((u) => u === "./skins/lru/s1.mp3").length;
+  sfx.setSkinAudio({ files: { hero: "./skins/lru/s1.mp3" } });
+  await new Promise((r) => setTimeout(r, 5));
+  const afterRefetch = fetchedUrls.filter((u) => u === "./skins/lru/s1.mp3").length;
+  assert.equal(afterRefetch, beforeRefetch + 1, "Evicted LRU entry must be re-fetched on demand");
+  assert.equal(sfx.getDecodedCacheSize(), 4);
+
+  // 3. store.js restoredArchiveTopics: null-prototype defense + >240 trim by latestMsgMs in both storage & memory
+  const mem = new Map();
+  const mockStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)); },
+    removeItem: (k) => { mem.delete(k); },
+  };
+  mockStorage.setItem(
+    "collie.pasture.restoredArchiveTopics",
+    '{"__proto__":{"polluted":true},"constructor":{"bad":1},"safe-0":{"key":"safe-0","title":"安全话题","latestMsgMs":100}}'
+  );
+  const st = store.createLiveStore({ storage: mockStorage });
+  assert.equal(({}).polluted, undefined, "Loading restoredArchiveTopics must not pollute Object.prototype");
+
+  st.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
+  st.state.superSnap = { router: { alive: true, status: "idle" }, entries: [], workers: [] };
+  for (let i = 1; i <= 240; i++) {
+    st.releaseTopicToMeadow(`arch-${i}`, 10000 + i, {
+      key: `arch-${i}`,
+      title: `归档-${i}`,
+      latestMsgMs: i * 1000,
+      entryCount: 1,
+      isArchive: true,
+    });
+  }
+  const saved = JSON.parse(mockStorage.getItem("collie.pasture.restoredArchiveTopics"));
+  assert.equal(Object.keys(saved).length, 200, "Persisted restoredArchiveTopics must trim to 200 when exceeding 240");
+  assert.ok(saved["arch-240"], "Newest archive topic by latestMsgMs must be kept");
+  assert.ok(saved["arch-41"], "200th newest archive topic by latestMsgMs must be kept");
+  assert.equal(saved["arch-40"], undefined, "201st topic by latestMsgMs must be evicted");
+  assert.equal(saved["arch-1"], undefined, "Oldest archive topic by latestMsgMs must be evicted");
+  assert.equal(saved["safe-0"], undefined, "Older pre-seeded entry must be evicted");
+  assert.equal(Object.prototype.hasOwnProperty.call(saved, "__proto__"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(saved, "constructor"), false);
+
+  st.recompute("after-trim");
+  const meadowKeys = new Set(st.getModel().meadowTopics.map((p) => p.key));
+  assert.equal(meadowKeys.has("arch-1"), false, "In-memory restoredArchiveTopics must also drop evicted arch-1");
+  assert.equal(meadowKeys.has("arch-240"), true, "In-memory restoredArchiveTopics must keep recent arch-240");
 });
