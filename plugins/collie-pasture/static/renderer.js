@@ -1447,6 +1447,51 @@
       }
     }
 
+    function resolvePeerVariantId(pn) {
+      if (!pn || typeof SpritesMod.getPetVariants !== "function") return undefined;
+      const variants = SpritesMod.getPetVariants(skinId);
+      if (!variants || variants.length <= 1) return undefined;
+      const activeId = typeof SpritesMod.getSelectedPetVariantId === "function"
+        ? SpritesMod.getSelectedPetVariantId(skinId)
+        : null;
+      const others = variants.filter((v) => v.id !== activeId);
+      const pool = others.length ? others : variants;
+      const pHash = Math.abs(Math.round((pn.phase || 0) * 100)) + String(pn.id || "").length;
+      return pool[pHash % pool.length].id;
+    }
+
+    function stepWalkBlend(prev, isMoving, dt) {
+      const cur = Number.isFinite(prev) ? prev : 0;
+      if (isMoving) return Math.min(1, cur + dt * 10.5);
+      return Math.max(0, cur - dt * 8.5);
+    }
+
+    function spawnFootDust(x, y, vx, vy, sc, isSingleLayout, isRunning) {
+      if (!effectsEnabled || !isWindAnimActive()) return;
+      const spd = Math.hypot(vx || 0, vy || 0);
+      const backX = spd > 1 ? -(vx / spd) : -1;
+      const backY = spd > 1 ? -(vy / spd) : 0;
+      const scale = clamp(sc || 1, 0.55, 1.25);
+      const isNight = weather.getState().nightAlpha > 0.5;
+      const color = isNight ? "rgba(182, 198, 214, 0.36)" : "rgba(222, 212, 184, 0.50)";
+      const puffCount = isSingleLayout ? (isRunning ? 2 : 1) : (isRunning ? 1 : (Math.random() < 0.55 ? 1 : 0));
+      for (let k = 0; k < puffCount; k++) {
+        const jitterX = (Math.random() - 0.5) * 6 * scale;
+        const jitterY = (Math.random() - 0.5) * 3 * scale;
+        const drift = (14 + Math.random() * 14 + (isRunning ? 10 : 0)) * scale;
+        spawnParticle(
+          "dust",
+          x + backX * (6 + k * 4) * scale + jitterX,
+          y + 1 * scale + jitterY,
+          backX * drift + (Math.random() - 0.5) * 10,
+          backY * drift * 0.35 - (9 + Math.random() * 7) * scale,
+          0.42 + Math.random() * 0.16,
+          color,
+          (2.1 + k * 0.55 + (isRunning ? 0.45 : 0)) * scale
+        );
+      }
+    }
+
     function triggerWhistle(worldX, worldY) {
       const x = worldX ?? collie.x;
       const y = worldY ?? (collie.y - 26);
@@ -1866,8 +1911,14 @@
       if (ws.transitioning) return true;
       if (!isWindAnimActive()) {
         // Eco mode / prefers-reduced-motion: 0fps when no entity is actively moving (preserves core Collie <-> Sheep choreography!)
-        if (workingSheepNodes.length > 0 || collie.moving || collieRouterTopicKey || collieBriefEvent) return true;
+        if (workingSheepNodes.length > 0 || collie.moving || (collie.walkBlend || 0) > 0.001 || collieRouterTopicKey || collieBriefEvent) return true;
         if (layout && layout.sheepNodes.some((sn) => sn.topic && sn.topic.routerBusy)) return true;
+        for (const m of sheepMotion.values()) {
+          if ((m.walkBlend || 0) > 0.001) return true;
+        }
+        for (const pm of peerMotion.values()) {
+          if ((pm.walkBlend || 0) > 0.001) return true;
+        }
         if (whistleRally && whistleRally.active) return true;
         if (entityHops.size > 0 || (pulseHighlight && performance.now() < pulseHighlight.until)) return true;
         if (performance.now() < newestTopicUntil) return true;
@@ -2098,6 +2149,7 @@
           }
         }
 
+        const prevCollieGait = collie.gaitPhase;
         const followRes = CreaturesMod.stepCollieFollow(collie, {
           targetX: collie.tx,
           targetY: collie.ty,
@@ -2108,10 +2160,23 @@
           lookTargetPos,
           resolveCollision: LayoutMod.resolveCollision,
         });
+        collie.walkBlend = stepWalkBlend(collie.walkBlend, followRes.moving, dt);
+        collie.speed = followRes.actualSpeed || 0;
         if (followRes.moving) {
-          if (Math.random() < dt * (followRes.actualSpeed > 130 ? 3.0 : 1.6)) {
-            const sMag = Math.max(1, followRes.actualSpeed);
-            spawnParticle("dust", collie.x - (collie.vx / sMag) * 14, collie.y + 1, (Math.random() - 0.5) * 14, -8 - Math.random() * 8, 0.55, "rgba(210, 194, 160, 0.55)", 2.2);
+          if (CreaturesMod.didCrossFootstepLanding(prevCollieGait, collie.gaitPhase)) {
+            const petSpecNow = typeof SpritesMod.resolvePetRenderSpec === "function"
+              ? SpritesMod.resolvePetRenderSpec(skinId, "run")
+              : null;
+            const isSinglePetNow = Boolean(petSpecNow && petSpecNow.sheetLayout === "single");
+            spawnFootDust(
+              collie.x,
+              collie.y,
+              collie.vx,
+              collie.vy,
+              LayoutMod.depthScale(collie.y),
+              isSinglePetNow,
+              followRes.actualSpeed > 115
+            );
           }
         } else {
           // Playful nudge hop when arriving beside a newly-started working sheep!
@@ -2128,6 +2193,8 @@
         //  - idle: stationary peaceful grazing in place (gentle head-nod chew, no wandering!)
         //  - working: lively 4-direction roaming across sunlit meadow!
         const isRallying = Boolean(whistleRally && whistleRally.active);
+        const skinCfgNow = assets && typeof assets.getSkinConfig === "function" ? assets.getSkinConfig() : null;
+        const isSingleSheepLayout = Boolean(skinCfgNow && skinCfgNow.sheep && skinCfgNow.sheep.sheetLayout === "single");
         const liveNodes = layout.sheepNodes;
         for (let i = 0; i < liveNodes.length; i++) {
           const sn = liveNodes[i];
@@ -2143,12 +2210,14 @@
               vy: 0,
               dir: sn.dir || (sn.facing >= 0 ? "SE" : "SW"),
               gaitPhase: sn.phase,
+              walkBlend: 0,
               pauseTimer: sn.state === "working" ? 0.4 + (sn.phase % 1.4) : 2.5 + (sn.phase % 2.4),
               behavior: sn.state === "scheduled" ? "nap" : sn.state === "idle" ? "lie" : sn.state === "attention" ? "attention" : "trot",
               phase: sn.phase,
             };
             sheepMotion.set(sn.key, m);
           }
+          const prevSheepGait = m.gaitPhase;
 
           if (sn.state === "scheduled") {
             // STRICTLY stationary curled-up sleep near hillside windmill (never sleepwalks!)
@@ -2190,9 +2259,14 @@
             const dyH = sn.homeY - m.y;
             if (Math.hypot(dxH, dyH) > 8) {
               const k = 1 - Math.exp(-4.0 * dt);
-              m.x += dxH * k;
-              m.y += dyH * k;
-              m.dir = CreaturesMod.resolveDirection(dxH, dyH, m.dir);
+              const stepX = dxH * k;
+              const stepY = dyH * k;
+              const safeDt = Math.max(dt, 1e-3);
+              m.x += stepX;
+              m.y += stepY;
+              m.vx = stepX / safeDt;
+              m.vy = stepY / safeDt;
+              m.dir = CreaturesMod.resolveDirection(m.vx, m.vy, m.dir);
               m.gaitPhase = (m.gaitPhase + dt * 6.6) % 4;
               m.behavior = "walk";
             } else {
@@ -2246,10 +2320,6 @@
               m.dir = CreaturesMod.resolveDirection(vx, vy, m.dir);
               m.gaitPhase = (m.gaitPhase + dt * 7.4) % 4;
               m.behavior = "trot";
-
-              if (Math.random() < dt * 1.4) {
-                spawnParticle("dust", m.x - (dtx / dTarget) * 12, m.y + 1, (Math.random() - 0.5) * 12, -6 - Math.random() * 6, 0.5, "rgba(216, 206, 174, 0.5)", 2.0 * sn.scale);
-              }
             } else {
               m.vx = 0;
               m.vy = 0;
@@ -2279,6 +2349,21 @@
                 m.pauseTimer = 2.2;
               }
             }
+          }
+
+          const sheepSpd = Math.hypot(m.vx || 0, m.vy || 0);
+          const isSheepMoving = (m.behavior === "trot" || m.behavior === "walk") && sheepSpd > 4;
+          m.walkBlend = stepWalkBlend(m.walkBlend, isSheepMoving, dt);
+          if (isSheepMoving && CreaturesMod.didCrossFootstepLanding(prevSheepGait, m.gaitPhase)) {
+            spawnFootDust(
+              m.x,
+              m.y,
+              m.vx,
+              m.vy,
+              sn.scale || LayoutMod.depthScale(m.y),
+              isSingleSheepLayout,
+              isRallying || sheepSpd > 62
+            );
           }
         }
 
@@ -2336,6 +2421,7 @@
               vy: 0,
               dir: pn.dir || "SE",
               gaitPhase: pn.phase || 0,
+              walkBlend: 0,
               pauseTimer: 2.2 + ((i * 1.37) % 3.5),
               moving: false,
               phase: pn.phase || 0,
@@ -2348,8 +2434,10 @@
             pm.vx = 0;
             pm.vy = 0;
             pm.moving = false;
+            pm.walkBlend = stepWalkBlend(pm.walkBlend, false, dt);
             continue;
           }
+          const prevPeerGait = pm.gaitPhase;
           const dx = pm.tx - pm.x;
           const dy = pm.ty - pm.y;
           const dist = Math.hypot(dx, dy);
@@ -2380,6 +2468,16 @@
             pm.moving = true;
             pm.dir = CreaturesMod.resolveDirection(pm.vx, pm.vy, pm.dir);
             pm.gaitPhase = (pm.gaitPhase + dt * 6.5) % 4;
+          }
+          pm.walkBlend = stepWalkBlend(pm.walkBlend, pm.moving, dt);
+          if (pm.moving && CreaturesMod.didCrossFootstepLanding(prevPeerGait, pm.gaitPhase)) {
+            const peerVariantId = resolvePeerVariantId(pn);
+            const peerPetSpec = typeof SpritesMod.resolvePetRenderSpec === "function"
+              ? SpritesMod.resolvePetRenderSpec(skinId, "run", peerVariantId)
+              : null;
+            if (peerPetSpec && peerPetSpec.sheetLayout === "single") {
+              spawnFootDust(pm.x, pm.y, pm.vx, pm.vy, LayoutMod.depthScale(pm.y) * 0.88, true, false);
+            }
           }
         }
       }
@@ -2620,7 +2718,13 @@
           p.active = false;
           continue;
         }
-        if (p.kind === "crumb") {
+        if (p.kind === "dust") {
+          p.vx *= Math.exp(-3.2 * dt);
+          p.vy *= Math.exp(-2.4 * dt);
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
+          p.r += 3.2 * dt;
+        } else if (p.kind === "crumb") {
           p.x += p.vx * dt;
           p.y += p.vy * dt;
           p.vy += 42 * dt;
@@ -3739,6 +3843,8 @@
           dir: m.dir,
           pose: gameOv ? m.behavior : (sn.state === "scheduled" ? "nap" : m.behavior),
           gaitFrame: m.gaitPhase,
+          walkBlend: gameOv ? undefined : m.walkBlend,
+          isRunning: Boolean(gameOv ? gameOv.running : (Math.hypot(m.vx || 0, m.vy || 0) > 60)),
           clock: animClock,
           phase: m.phase,
           assets,
@@ -3906,6 +4012,8 @@
         dir: collie.dir,
         pose,
         gaitFrame: collie.gaitPhase,
+        walkBlend: collie.walkBlend,
+        isRunning: Boolean(collie.moving && (collie.speed || 0) > 105),
         clock: animClock,
         coatId: coatCfg.id,
         assets,
@@ -4000,19 +4108,7 @@
       const peerKey = `peer:${pn.id}`;
       const hopY = getHopOffset(peerKey);
 
-      let peerVariantId;
-      if (typeof SpritesMod.getPetVariants === "function") {
-        const variants = SpritesMod.getPetVariants(skinId);
-        if (variants && variants.length > 1) {
-          const activeId = typeof SpritesMod.getSelectedPetVariantId === "function"
-            ? SpritesMod.getSelectedPetVariantId(skinId)
-            : null;
-          const others = variants.filter((v) => v.id !== activeId);
-          const pool = others.length ? others : variants;
-          const pHash = Math.abs(Math.round((pn.phase || 0) * 100)) + String(pn.id || "").length;
-          peerVariantId = pool[pHash % pool.length].id;
-        }
-      }
+      const peerVariantId = resolvePeerVariantId(pn);
 
       ctx.save();
       ctx.globalAlpha = isOnline ? 1 : 0.74;
@@ -4023,6 +4119,8 @@
         dir: pm.dir,
         pose,
         gaitFrame: pm.gaitPhase,
+        walkBlend: pm.walkBlend,
+        isRunning: false,
         clock: animClock + (pn.phase || 0),
         coatId: coatCfg.id,
         assets,
@@ -4470,6 +4568,13 @@
           ctx.beginPath();
           ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
           ctx.stroke();
+        } else if (p.kind === "dust") {
+          const puffFade = (1 - t) * (1 - t);
+          ctx.globalAlpha = 0.56 * puffFade;
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.ellipse(p.x, p.y, p.r * 1.35, p.r * 0.92, 0, 0, Math.PI * 2);
+          ctx.fill();
         } else if (p.kind === "crumb") {
           ctx.globalAlpha = 0.85 * (1 - t);
           ctx.fillStyle = p.color;

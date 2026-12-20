@@ -130,6 +130,72 @@
   }
 
   /**
+   * Procedural walking/running gait transform for `sheetLayout: "single"` sprites.
+   * Pivots around the grounded foot anchor (0, 0):
+   *  - Waddle tilt: sinusoidal ±5.8° (walk) / ±7.6° (run), smoothly blended by intensity [0..1]
+   *  - Hop + Squash & Stretch: crisp upward hop per step, slight squash on landing, slight stretch at lift apex
+   *  - Ground contact shadow scale: subtly shrinks with hop height and returns to 1.0 on landing
+   */
+  function computeSingleSpriteWalkPose(opts) {
+    const o = opts || {};
+    const isMoving = Boolean(o.isMoving);
+    const isRunning = Boolean(o.isRunning);
+    const rawIntensity = Number.isFinite(o.intensity) ? clamp(o.intensity, 0, 1) : (isMoving ? 1 : 0);
+    if (rawIntensity <= 0.001) {
+      return {
+        tiltRad: 0,
+        hopY: 0,
+        scaleX: 1,
+        scaleY: 1,
+        shadowScale: 1,
+      };
+    }
+    const sc = Number.isFinite(o.scale) && o.scale > 0 ? o.scale : 1;
+    const gait = Number.isFinite(o.gaitFrame) ? o.gaitFrame : 0;
+    const theta = gait * Math.PI * 0.5; // 4 gait units = 1 full left-right cycle (2 footsteps)
+    const sinT = Math.sin(theta);
+    const lift = Math.abs(sinT); // 0 at foot landing, 1 at step apex
+    const hopCurve = Math.pow(lift, 0.85);
+
+    // 1. Waddle tilt: ~±5.8° walking, ~±7.6° running
+    const waddleDeg = isRunning ? 7.6 : 5.8;
+    const tiltRad = sinT * ((waddleDeg * Math.PI) / 180) * rawIntensity;
+
+    // 2. Rhythmic vertical hop
+    const runBobAmp = Number.isFinite(o.runBobAmp) ? Math.max(0, o.runBobAmp) : 0;
+    const hopAmp = Math.max(runBobAmp, isRunning ? 7.6 : 5.6);
+    const hopY = -hopCurve * hopAmp * sc * rawIntensity;
+
+    // 3. Squash on landing (-1 at theta=0,π), stretch at apex (+1 at theta=π/2,3π/2)
+    const ssWave = -Math.cos(theta * 2);
+    const ssAmp = isRunning ? 0.065 : 0.048;
+    const scaleY = 1 + ssWave * ssAmp * rawIntensity;
+    const scaleX = 1 - ssWave * (ssAmp * 0.85) * rawIntensity;
+
+    // 4. Contact shadow micro-shrinks with hop height
+    const shadowScale = 1 - hopCurve * (isRunning ? 0.16 : 0.12) * rawIntensity;
+
+    return {
+      tiltRad,
+      hopY,
+      scaleX,
+      scaleY,
+      shadowScale,
+    };
+  }
+
+  /**
+   * Detect exact footstep landing crossing in [0, 4) gait phase (crossings at 0 and 2 = 2 steps/cycle).
+   */
+  function didCrossFootstepLanding(prevGait, nextGait) {
+    if (!Number.isFinite(prevGait) || !Number.isFinite(nextGait)) return false;
+    if (Math.abs(nextGait - prevGait) < 1e-6) return false;
+    const prevHalf = Math.floor((((prevGait % 4) + 4) % 4) / 2);
+    const nextHalf = Math.floor((((nextGait % 4) + 4) % 4) / 2);
+    return prevHalf !== nextHalf;
+  }
+
+  /**
    * Draw a hand-painted Topic Sheep using the 2x4 sprite sheet (or sheep-rest.png when napping).
    * Row 0 = SE (mirror = SW), Row 1 = NE (mirror = NW). Pure drawImage, strict 60fps!
    */
@@ -138,6 +204,7 @@
       x, y, scale, dir, pose, gaitFrame, clock, phase,
       assets, nightAlpha, attentionCount, showClock,
       isSelected, isHovered, selectRingColor, topicKey, sheetKey: explicitSheetKey,
+      walkBlend, isRunning,
     } = opts;
 
     const sc = scale || 1;
@@ -163,12 +230,27 @@
     const breathScaleY = isMoving ? 1.0 : (1 + Math.sin(clock * 2.2 + (phase || 0)) * 0.015);
     const baseHeight = Number(sheepSpec && sheepSpec.baseHeight) || (isBipedal ? 124 : SHEEP_BASE_H);
     const drawSize = baseHeight * sc;
+    const runBobAmp = Number(sheepSpec && sheepSpec.runBob) || (isBipedal ? 2.4 : 0);
 
-    // 1. Soft radial-gradient ground contact shadow beneath hooves/feet (strictly scaled by depthScale)
+    const singleWalkActive = isSingleSprite && !isNap && !isLie && !isGraze && !isAttn
+      && (isMoving || (Number.isFinite(walkBlend) && walkBlend > 0.001));
+    const singleWalk = singleWalkActive
+      ? computeSingleSpriteWalkPose({
+          gaitFrame,
+          isMoving,
+          isRunning: Boolean(isRunning),
+          intensity: walkBlend,
+          runBobAmp,
+          scale: sc,
+        })
+      : null;
+
+    // 1. Soft radial-gradient ground contact shadow beneath hooves/feet (strictly scaled by depthScale & hop height)
     const restShadowRx = Number(sheepSpec && sheepSpec.shadowRxRest) || (isBipedal ? 35 : 39);
     const walkShadowRx = Number(sheepSpec && sheepSpec.shadowRx) || (isBipedal ? 31 : 42);
-    const shadowRx = ((isNap || isLie || (isBipedal && isGraze)) ? restShadowRx : walkShadowRx) * sc;
-    const shadowRy = (Number(sheepSpec && sheepSpec.shadowRy) || (isBipedal ? 10.5 : ((isNap || isLie) ? 12.5 : 14))) * sc;
+    const shadowScale = singleWalk ? singleWalk.shadowScale : 1;
+    const shadowRx = ((isNap || isLie || (isBipedal && isGraze)) ? restShadowRx : walkShadowRx) * sc * shadowScale;
+    const shadowRy = (Number(sheepSpec && sheepSpec.shadowRy) || (isBipedal ? 10.5 : ((isNap || isLie) ? 12.5 : 14))) * sc * shadowScale;
     drawContactShadow(ctx, x, y - 3 * sc, shadowRx, shadowRy, nightAlpha);
 
     if (isSelected || isHovered) {
@@ -180,7 +262,6 @@
     const hitWRatio = Number(sheepSpec && sheepSpec.hitWidthRatio) || (isBipedal ? 0.78 : 0.88);
     const hitHRatio = Number(sheepSpec && sheepSpec.hitHeightRatio) || (isBipedal ? 0.90 : 0.84);
     const restHitHRatio = Number(sheepSpec && sheepSpec.restHitHeightRatio) || (isBipedal ? 0.80 : 0.84);
-    const runBobAmp = Number(sheepSpec && sheepSpec.runBob) || (isBipedal ? 2.4 : 0);
 
     let topY = y - drawSize * anchorYRatio;
     let hitW = drawSize * hitWRatio;
@@ -200,14 +281,19 @@
         const ih = img.naturalHeight || img.height || 1;
         const sh = drawSize * ((isNap || isLie) ? 0.86 : 1.0);
         const sw = sh * (iw / ih);
-        const bobY = isMoving ? (-Math.abs(Math.sin((gaitFrame || 0) * Math.PI * 0.5)) * (runBobAmp || 3.2) * sc) : 0;
-        const tilt = isGraze
-          ? Math.sin(clock * 3.8 + (phase || 0)) * 0.03
-          : (isAttn ? Math.sin(clock * 3.4 + (phase || 0)) * 0.024 : 0);
+        const bobY = singleWalk ? singleWalk.hopY : 0;
+        const tilt = singleWalk
+          ? singleWalk.tiltRad
+          : (isGraze
+              ? Math.sin(clock * 3.8 + (phase || 0)) * 0.03
+              : (isAttn ? Math.sin(clock * 3.4 + (phase || 0)) * 0.024 : 0));
+        const sx = singleWalk ? singleWalk.scaleX : 1;
+        const sy = singleWalk ? (singleWalk.scaleY * (isMoving ? 1 : breathScaleY)) : breathScaleY;
         ctx.save();
         ctx.translate(x, y + bobY);
-        ctx.scale(flipX, breathScaleY);
+        ctx.scale(flipX, 1);
         if (tilt) ctx.rotate(tilt);
+        ctx.scale(sx, sy);
         ctx.drawImage(img, -sw * 0.50, -sh * 0.92, sw, sh);
         ctx.restore();
         topY = y - sh * anchorYRatio;
@@ -376,6 +462,7 @@
     const {
       x, y, scale, dir, pose, gaitFrame, clock, coatId,
       assets, nightAlpha, isSelected, isHovered, selectRingColor, variantId,
+      walkBlend, isRunning,
     } = opts;
 
     const sc = scale || 1;
@@ -409,13 +496,27 @@
     const breathScaleY = isRun ? 1.0 : (1 + Math.sin(clock * 2.4) * 0.015);
     const drawSize = baseHeight * sc;
 
+    const singlePetWalkActive = isSinglePet && !isSleep
+      && (isRun || (Number.isFinite(walkBlend) && walkBlend > 0.001));
+    const singlePetWalk = singlePetWalkActive
+      ? computeSingleSpriteWalkPose({
+          gaitFrame,
+          isMoving: isRun,
+          isRunning: isRunning !== undefined ? Boolean(isRunning) : isRun,
+          intensity: walkBlend,
+          runBobAmp,
+          scale: sc,
+        })
+      : null;
+
     // 1. Soft radial-gradient ground contact shadow beneath paws (zero hard black disc!)
+    const shadowScale = singlePetWalk ? singlePetWalk.shadowScale : 1;
     const shadowRx = (isSleep
       ? (Number((resolvedSpec && resolvedSpec.shadowRxSleep) || (petSpec && petSpec.shadowRxSleep)) || 48)
-      : (Number((resolvedSpec && resolvedSpec.shadowRx) || (petSpec && petSpec.shadowRx)) || 52)) * sc;
+      : (Number((resolvedSpec && resolvedSpec.shadowRx) || (petSpec && petSpec.shadowRx)) || 52)) * sc * shadowScale;
     const shadowRy = (isSleep
       ? (Number((resolvedSpec && resolvedSpec.shadowRySleep) || (petSpec && petSpec.shadowRySleep)) || 15)
-      : (Number((resolvedSpec && resolvedSpec.shadowRy) || (petSpec && petSpec.shadowRy)) || 16)) * sc;
+      : (Number((resolvedSpec && resolvedSpec.shadowRy) || (petSpec && petSpec.shadowRy)) || 16)) * sc * shadowScale;
     drawContactShadow(ctx, x, y - 3 * sc, shadowRx, shadowRy, nightAlpha);
 
     if (isSelected || isHovered) {
@@ -441,12 +542,15 @@
         const hasDedicatedSleep = Boolean(isSleep && activeVariant && activeVariant.sleepSheetKey && singleSpriteKey === activeVariant.sleepSheetKey);
         const sh = (isSleep ? (hasDedicatedSleep ? sleepHeight : baseHeight * 0.88) : baseHeight) * sc;
         const sw = sh * (iw / ih);
-        const runBob = isRun ? (-Math.abs(Math.sin((gaitFrame || 0) * Math.PI * 0.5)) * (runBobAmp || 3.0) * sc) : 0;
-        const runTilt = isRun ? Math.sin((gaitFrame || 0) * Math.PI * 0.5) * 0.045 : 0;
+        const runBob = singlePetWalk ? singlePetWalk.hopY : 0;
+        const runTilt = singlePetWalk ? singlePetWalk.tiltRad : 0;
+        const sx = singlePetWalk ? singlePetWalk.scaleX : 1;
+        const sy = singlePetWalk ? (singlePetWalk.scaleY * (isRun ? 1 : breathScaleY)) : breathScaleY;
         ctx.save();
         ctx.translate(x, y + runBob);
-        ctx.scale(flipX, breathScaleY);
+        ctx.scale(flipX, 1);
         if (runTilt) ctx.rotate(runTilt);
+        ctx.scale(sx, sy);
         ctx.drawImage(img, -sw * 0.50, -sh * 0.92, sw, sh);
         ctx.restore();
         return { topY: y - sh * anchorYRatio, width: Math.max(sw * hitWRatio, drawSize * 0.6), height: sh * hitHRatio };
@@ -1190,6 +1294,8 @@
     getPettingReaction,
     spawnHeartParticles,
     spawnStarParticles,
+    computeSingleSpriteWalkPose,
+    didCrossFootstepLanding,
     drawTopicSheep,
     drawRouterPet,
   });
