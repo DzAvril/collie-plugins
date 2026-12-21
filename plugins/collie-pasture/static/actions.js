@@ -415,6 +415,118 @@
     return res.data;
   }
 
+  /**
+   * Fetch a global chronological page of earlier entries via Collie native
+   * GET /api/super/earlier?before=<id>&limit=<n> (limit capped at 200 by Hub).
+   */
+  async function fetchEarlierEntries(opts) {
+    const cfg = opts || {};
+    const before = String(cfg.before || "").trim();
+    if (!before) {
+      return { entries: [], hasOlder: false, oldestId: "", newestId: "" };
+    }
+    const limit = Math.max(1, Math.min(200, Number(cfg.limit) || 200));
+    const qs = `?before=${encodeURIComponent(before)}&limit=${limit}`;
+    const res = await hubFetch(`/super/earlier${qs}`, {
+      method: "GET",
+      signal: cfg.signal,
+      timeoutMs: Number(cfg.timeoutMs) || 10000,
+    });
+    const data = (res.data && typeof res.data === "object") ? res.data : {};
+    const entries = Array.isArray(data.entries) ? data.entries : [];
+    const hasOlder = Boolean(data.has_older ?? data.more);
+    const oldestId = String(data.oldest_id || (entries[0] && entries[0].id) || "").trim();
+    const newestId = String(data.newest_id || (entries[entries.length - 1] && entries[entries.length - 1].id) || "").trim();
+    return { entries, hasOlder, oldestId, newestId };
+  }
+
+  function entryMatchesTopicFilter(entry, cleanTopic, cleanRootId, isFreePasture) {
+    if (!entry || typeof entry !== "object") return false;
+    const eTopic = String(entry.topic || "").trim();
+    if (isFreePasture) {
+      if (!eTopic) return true;
+      return Boolean(cleanRootId && (String(entry.root_id || "").trim() === cleanRootId || String(entry.id || "").trim() === cleanRootId));
+    }
+    if (cleanTopic && eTopic === cleanTopic) return true;
+    if (cleanRootId) {
+      const eRoot = String(entry.root_id || "").trim();
+      const eId = String(entry.id || "").trim();
+      if (eRoot === cleanRootId || eId === cleanRootId) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Load an older batch of messages for a single topic by paging backward through
+   * Collie Hub's read-only GET /api/super/earlier?before=<cursor>&limit=200.
+   * Returns { entries, hasMore, nextBefore, oldestId, scannedPages }.
+   */
+  async function fetchTopicOlderHistory(topicTitle, opts) {
+    const cfg = opts || {};
+    const cleanTopic = String(topicTitle || "").trim();
+    const cleanRootId = String(cfg.rootId || "").trim();
+    const isFreePasture = Boolean(cfg.isFreePasture);
+    let cursor = String(cfg.before || cfg.cursor || "").trim();
+    if (!cursor || (!cleanTopic && !isFreePasture && !cleanRootId)) {
+      return { entries: [], hasMore: false, nextBefore: cursor, oldestId: cursor, scannedPages: 0 };
+    }
+    const targetLimit = Math.max(1, Math.min(200, Number(cfg.limit) || 24));
+    const pageLimit = Math.max(20, Math.min(200, Number(cfg.pageLimit) || 200));
+    const maxScanPages = Math.max(1, Math.min(30, Number(cfg.maxScanPages) || 12));
+    const seen = new Set();
+    const collected = [];
+    let hasOlder = false;
+    let scannedPages = 0;
+
+    while (collected.length < targetLimit && scannedPages < maxScanPages && cursor) {
+      const page = await fetchEarlierEntries({
+        before: cursor,
+        limit: pageLimit,
+        signal: cfg.signal,
+        timeoutMs: cfg.timeoutMs,
+      });
+      scannedPages++;
+      const pageEntries = Array.isArray(page.entries) ? page.entries : [];
+      const hits = [];
+      for (const e of pageEntries) {
+        if (!entryMatchesTopicFilter(e, cleanTopic, cleanRootId, isFreePasture)) continue;
+        const key = String(e.id || `${e.at || ""}:${e.role || ""}:${e.text || ""}`);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        hits.push(e);
+      }
+      if (hits.length) {
+        collected.unshift(...hits);
+      }
+      hasOlder = Boolean(page.hasOlder);
+      const nextCursor = String(page.oldestId || "").trim();
+      if (!hasOlder || !nextCursor || nextCursor === cursor || pageEntries.length === 0) {
+        cursor = nextCursor || cursor;
+        hasOlder = false;
+        break;
+      }
+      cursor = nextCursor;
+    }
+
+    collected.sort((a, b) => {
+      const ta = Date.parse(a?.at || 0) || 0;
+      const tb = Date.parse(b?.at || 0) || 0;
+      if (ta !== tb) return ta - tb;
+      const ma = /^e(\d+)$/i.exec(String(a?.id || ""));
+      const mb = /^e(\d+)$/i.exec(String(b?.id || ""));
+      if (ma && mb) return Number(ma[1]) - Number(mb[1]);
+      return 0;
+    });
+
+    return {
+      entries: collected,
+      hasMore: hasOlder,
+      nextBefore: cursor,
+      oldestId: collected.length ? String(collected[0].id || cursor) : cursor,
+      scannedPages,
+    };
+  }
+
   /** Fetch full historical topic index via Collie native read-only GET /api/super/topics?limit=... */
   async function fetchAllTopics(opts) {
     const cfg = opts || {};
@@ -636,6 +748,8 @@
     fetchPaneAsk,
     fetchTimers,
     fetchTopicView,
+    fetchEarlierEntries,
+    fetchTopicOlderHistory,
     fetchTopicViewByEntry,
     fetchAllTopics,
     fetchEntryById,

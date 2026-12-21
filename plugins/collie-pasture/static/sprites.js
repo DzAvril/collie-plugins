@@ -251,6 +251,92 @@
   const SKIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
   const ALLOWED_AUDIO_PRESETS = Object.freeze(new Set(["shanshui", "arcade8bit", "xianxia", "moba", "cartoon"]));
   const ALLOWED_AUDIO_FILE_KEYS = Object.freeze(new Set(["hero", "sheep", "jump", "score", "tumble", "alert", "whistle"]));
+  const DEFAULT_BGM_VOLUME = 0.20;
+  const MIN_BGM_VOLUME = 0.05;
+  const MAX_BGM_VOLUME = 0.50;
+  const MAX_BGM_PLAYLIST_ITEMS = 20;
+  const MAX_BGM_TITLE_LEN = 64;
+  const MAX_SCORE_COMBO_ITEMS = 12;
+  const SAFE_AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|m4a)$/i;
+
+  function isSafeAudioUrl(raw) {
+    if (typeof raw !== "string") return false;
+    const s = raw.trim();
+    if (!s || s.length > 320) return false;
+    if (s.startsWith("//")) return false;
+    if (!(s.startsWith("./skins/") || s.startsWith("./audio/"))) return false;
+    if (/[\s\x00-\x1f\\?#]/.test(s)) return false;
+    if (!SAFE_AUDIO_EXT_RE.test(s)) return false;
+    const parts = s.split("/");
+    if (parts.some((p) => p === "..")) return false;
+    return true;
+  }
+
+  function normalizeScoreCombo(rawAudio) {
+    if (!rawAudio || typeof rawAudio !== "object" || !Array.isArray(rawAudio.scoreCombo)) {
+      return Object.freeze([]);
+    }
+    const list = [];
+    for (const item of rawAudio.scoreCombo) {
+      if (list.length >= MAX_SCORE_COMBO_ITEMS) break;
+      if (!isSafeAudioUrl(item)) continue;
+      list.push(item.trim());
+    }
+    return Object.freeze(list);
+  }
+
+  function clampBgmVolume(val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return DEFAULT_BGM_VOLUME;
+    return Math.round(Math.max(MIN_BGM_VOLUME, Math.min(MAX_BGM_VOLUME, val)) * 10000) / 10000;
+  }
+
+  function cleanBgmTitle(val) {
+    if (typeof val !== "string") return "";
+    return val.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, MAX_BGM_TITLE_LEN);
+  }
+
+  function normalizeBgmPlaylist(rawAudio) {
+    if (!rawAudio || typeof rawAudio !== "object") return Object.freeze([]);
+    const rawEntries = [];
+    if (Array.isArray(rawAudio.bgmPlaylist)) {
+      rawEntries.push(...rawAudio.bgmPlaylist);
+    }
+    if (typeof rawAudio.bgm === "string" || (rawAudio.bgm && typeof rawAudio.bgm === "object" && !Array.isArray(rawAudio.bgm))) {
+      rawEntries.push(rawAudio.bgm);
+    } else if (Array.isArray(rawAudio.bgm)) {
+      rawEntries.push(...rawAudio.bgm);
+    }
+    if (Array.isArray(rawAudio.bgmList)) {
+      rawEntries.push(...rawAudio.bgmList);
+    }
+
+    const list = [];
+    const seen = new Map();
+    for (const entry of rawEntries) {
+      let src = "";
+      let title = "";
+      if (typeof entry === "string") {
+        src = entry.trim();
+      } else if (entry && typeof entry === "object") {
+        src = typeof entry.src === "string" ? entry.src.trim() : "";
+        title = cleanBgmTitle(entry.title);
+      } else {
+        continue;
+      }
+      if (!isSafeAudioUrl(src)) continue;
+      if (seen.has(src)) {
+        const idx = seen.get(src);
+        if (!list[idx].title && title) {
+          list[idx] = { src, title };
+        }
+        continue;
+      }
+      if (list.length >= MAX_BGM_PLAYLIST_ITEMS) continue;
+      seen.set(src, list.length);
+      list.push({ src, title });
+    }
+    return Object.freeze(list.map((item) => Object.freeze(item)));
+  }
 
   const DEFAULT_PET_SPEC = Object.freeze({
     sheetLayout: "sheet-2x4",
@@ -321,6 +407,7 @@
       games: BUILTIN_GAMES_SUPPORTED,
       scene: Object.freeze({
         windmillHub: null,
+        landmarks: null,
         moon: Object.freeze({ x: 1234, y: 108 }),
         lanterns: Object.freeze([
           Object.freeze({ x: 545, y: 368, r: 84, phase: 0.2 }),
@@ -485,7 +572,7 @@
         ]),
       }),
       sheep: DEFAULT_SHEEP_SPEC,
-      audio: Object.freeze({ preset: "shanshui", files: Object.freeze({}) }),
+      audio: Object.freeze({ preset: "shanshui", files: Object.freeze({}), scoreCombo: Object.freeze([]), bgm: null, bgmPlaylist: Object.freeze([]), bgmVolume: DEFAULT_BGM_VOLUME }),
       games: BUILTIN_GAMES_SUPPORTED,
       scene: Object.freeze({
         windmillHub: Object.freeze({ hubX: 1304, hubY: 272, bladeSize: 184 }),
@@ -728,6 +815,24 @@
       windmillHub: rawScene.windmillHub && typeof rawScene.windmillHub === "object"
         ? Object.freeze({ ...rawScene.windmillHub })
         : null,
+      landmarks: rawScene.landmarks && typeof rawScene.landmarks === "object"
+        ? Object.freeze(
+            Object.fromEntries(
+              Object.entries(rawScene.landmarks)
+                .filter(([k, v]) => (k === "barn" || k === "bowl" || k === "pen" || k === "mailbox") && v && typeof v === "object")
+                .map(([k, v]) => {
+                  const copy = { ...v };
+                  if (Array.isArray(v.haySpots)) {
+                    copy.haySpots = Object.freeze(v.haySpots.map((s) => Object.freeze({ ...s })));
+                  } else if (Array.isArray(v.restSpots)) {
+                    copy.haySpots = Object.freeze(v.restSpots.map((s) => Object.freeze({ ...s })));
+                    delete copy.restSpots;
+                  }
+                  return [k, Object.freeze(copy)];
+                })
+            )
+          )
+        : null,
       moon: rawScene.moon && typeof rawScene.moon === "object"
         ? Object.freeze({ ...rawScene.moon })
         : base.scene.moon,
@@ -788,10 +893,18 @@
           }
         }
       }
-      if (preset || Object.keys(files).length > 0) {
+      const scoreCombo = normalizeScoreCombo(raw.audio);
+      const bgmPlaylist = normalizeBgmPlaylist(raw.audio);
+      const bgm = bgmPlaylist.length > 0 ? bgmPlaylist[0].src : null;
+      const bgmVolume = clampBgmVolume(raw.audio.bgmVolume);
+      if (preset || Object.keys(files).length > 0 || scoreCombo.length > 0 || bgm) {
         audio = Object.freeze({
           preset,
           files: Object.freeze(files),
+          scoreCombo,
+          bgm,
+          bgmPlaylist,
+          bgmVolume,
         });
       }
     }

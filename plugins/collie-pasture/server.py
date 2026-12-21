@@ -229,6 +229,49 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
+_SINGLE_BYTE_RANGE_RE = re.compile(r"^bytes\s*=\s*(\d*)\s*-\s*(\d*)$", re.I)
+
+
+def _parse_single_byte_range(
+    range_header: str | None, total_len: int
+) -> tuple[str, int, int] | None:
+    """Parse a single-range HTTP Range header (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
+
+    Returns:
+      - `("range", start, end)` (inclusive indices) when satisfiable,
+      - `("unsatisfiable", 0, 0)` when syntactically valid but out of bounds (HTTP 416),
+      - `None` when absent, multi-range, non-bytes unit, or syntactically invalid (caller serves 200).
+    """
+    if not range_header:
+        return None
+    raw = range_header.strip()
+    if not raw or "," in raw:
+        return None
+    m = _SINGLE_BYTE_RANGE_RE.fullmatch(raw)
+    if not m:
+        return None
+    start_s, end_s = m.group(1), m.group(2)
+    if not start_s and not end_s:
+        return None
+    if total_len <= 0:
+        return ("unsatisfiable", 0, 0)
+    if not start_s:
+        suffix = int(end_s)
+        if suffix <= 0:
+            return ("unsatisfiable", 0, 0)
+        start_idx = max(0, total_len - suffix)
+        return ("range", start_idx, total_len - 1)
+    start_idx = int(start_s)
+    if start_idx >= total_len:
+        return ("unsatisfiable", 0, 0)
+    if not end_s:
+        return ("range", start_idx, total_len - 1)
+    end_idx = int(end_s)
+    if end_idx < start_idx:
+        return ("unsatisfiable", 0, 0)
+    return ("range", start_idx, min(end_idx, total_len - 1))
+
+
 class _StaticAssetCache:
     """Mtime-validated in-memory cache of static bytes, strong ETag, and optional gzip body."""
 
@@ -601,20 +644,56 @@ class PastureHandler(BaseHTTPRequestHandler):
                     if asset_res is None:
                         raise RequestError(404, "未找到此皮肤资源")
                     raw_asset, mime, etag = asset_res
+                    is_audio = mime.startswith("audio/")
                     extra = {
                         "ETag": etag,
                         "Cross-Origin-Resource-Policy": "same-origin",
                     }
+                    if is_audio:
+                        extra["Accept-Ranges"] = "bytes"
                     if _etag_matches(self.headers.get("If-None-Match"), etag):
                         self.send_not_modified(etag, cache_control="no-cache", extra=extra)
                         return
+                    skin_csp = (
+                        "default-src 'none'; script-src 'none'; style-src 'none'; "
+                        "img-src 'self'; media-src 'self'; sandbox"
+                    )
+                    if is_audio:
+                        range_hdr = self.headers.get("Range")
+                        if_range = (self.headers.get("If-Range") or "").strip()
+                        use_range = bool(range_hdr) and (not if_range or if_range == etag)
+                        if use_range:
+                            parsed = _parse_single_byte_range(range_hdr, len(raw_asset))
+                            if parsed is not None:
+                                kind_r, start_idx, end_idx = parsed
+                                if kind_r == "unsatisfiable":
+                                    extra["Content-Range"] = f"bytes */{len(raw_asset)}"
+                                    self.send_data(
+                                        416,
+                                        mime,
+                                        b"",
+                                        extra,
+                                        cache_control="no-cache",
+                                        csp_override=skin_csp,
+                                    )
+                                    return
+                                extra["Content-Range"] = f"bytes {start_idx}-{end_idx}/{len(raw_asset)}"
+                                self.send_data(
+                                    206,
+                                    mime,
+                                    raw_asset[start_idx : end_idx + 1],
+                                    extra,
+                                    cache_control="no-cache",
+                                    csp_override=skin_csp,
+                                )
+                                return
                     self.send_data(
                         200,
                         mime,
                         raw_asset,
                         extra,
                         cache_control="no-cache",
-                        csp_override="default-src 'none'; script-src 'none'; style-src 'none'; img-src 'self'; media-src 'self'; sandbox",
+                        csp_override=skin_csp,
                     )
                     return
                 if path == "/health":

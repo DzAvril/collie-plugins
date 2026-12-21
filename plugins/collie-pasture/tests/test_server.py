@@ -1736,6 +1736,579 @@ class TestExternalSkinsPlugin(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_skin_audio_bgm_manifest_validation_sandbox_and_defaults(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-bgm-"))
+        try:
+            skins_dir = tmp / "skins"
+            skins_dir.mkdir()
+            outside = tmp / "outside"
+            outside.mkdir()
+            secret_bgm = outside / "secret-bgm.mp3"
+            secret_bgm.write_bytes(b"ID3" + b"\x00" * 64)
+
+            # 1. Valid BGM with explicit bgmVolume + all 4 extensions
+            for ext, vol_in, vol_expected in (
+                (".mp3", 0.35, 0.35),
+                (".wav", None, 0.20),
+                (".ogg", 0.01, 0.05),
+                (".m4a", 0.95, 0.50),
+            ):
+                sid = f"bgm-{ext[1:]}"
+                sdir = skins_dir / sid
+                (sdir / "audio").mkdir(parents=True)
+                (sdir / "bg.png").write_bytes(self.TINY_PNG)
+                (sdir / "audio" / f"theme{ext}").write_bytes(b"RIFF" + b"\x00" * 64)
+                audio_cfg: dict = {"bgm": f"audio/theme{ext}"}
+                if vol_in is not None:
+                    audio_cfg["bgmVolume"] = vol_in
+                (sdir / "skin.json").write_text(
+                    json.dumps({
+                        "id": sid,
+                        "name": f"BGM {ext}",
+                        "backdrops": {"day": "bg.png"},
+                        "audio": audio_cfg,
+                    }),
+                    encoding="utf-8",
+                )
+                loaded = skins_loader.load_external_skin_manifest(skins_dir, sid)
+                self.assertIsNotNone(loaded)
+                self.assertEqual(
+                    loaded["audio"],
+                    {
+                        "bgm": f"./skins/{sid}/audio/theme{ext}",
+                        "bgmPlaylist": [{"src": f"./skins/{sid}/audio/theme{ext}", "title": ""}],
+                        "bgmVolume": vol_expected,
+                    },
+                )
+
+            # 2. Invalid bgmVolume types (bool / string / list) fall back to 0.20
+            bad_vol_dir = skins_dir / "bgm-bad-vol"
+            (bad_vol_dir / "audio").mkdir(parents=True)
+            (bad_vol_dir / "bg.png").write_bytes(self.TINY_PNG)
+            (bad_vol_dir / "audio" / "bgm.mp3").write_bytes(b"ID3" + b"\x00" * 32)
+            for bad_v in (True, "0.3", []):
+                (bad_vol_dir / "skin.json").write_text(
+                    json.dumps({
+                        "id": "bgm-bad-vol",
+                        "name": "Bad Vol",
+                        "backdrops": {"day": "bg.png"},
+                        "audio": {"bgm": "audio/bgm.mp3", "bgmVolume": bad_v},
+                    }),
+                    encoding="utf-8",
+                )
+                loaded_bv = skins_loader.load_external_skin_manifest(skins_dir, "bgm-bad-vol")
+                self.assertIsNotNone(loaded_bv)
+                self.assertEqual(loaded_bv["audio"]["bgmVolume"], 0.20)
+
+            # 3. Security blocks: traversal, absolute path, symlink escape, non-audio ext, missing file
+            sec_dir = skins_dir / "bgm-sec"
+            (sec_dir / "audio").mkdir(parents=True)
+            (sec_dir / "bg.png").write_bytes(self.TINY_PNG)
+            (sec_dir / "audio" / "bad.flac").write_bytes(b"fLaC" + b"\x00" * 32)
+            (sec_dir / "audio" / "pic.png").write_bytes(self.TINY_PNG)
+            (sec_dir / "audio" / "escape.mp3").symlink_to(secret_bgm)
+            for bad_bgm in (
+                "../outside/secret-bgm.mp3",
+                "/etc/passwd.mp3",
+                "audio/escape.mp3",
+                "audio/bad.flac",
+                "audio/pic.png",
+                "audio/missing.mp3",
+            ):
+                (sec_dir / "skin.json").write_text(
+                    json.dumps({
+                        "id": "bgm-sec",
+                        "name": "Sec BGM",
+                        "backdrops": {"day": "bg.png"},
+                        "audio": {"bgm": bad_bgm, "bgmVolume": 0.3},
+                    }),
+                    encoding="utf-8",
+                )
+                loaded_sec = skins_loader.load_external_skin_manifest(skins_dir, "bgm-sec")
+                self.assertIsNotNone(loaded_sec)
+                self.assertNotIn("audio", loaded_sec, f"bad bgm {bad_bgm!r} must be stripped")
+
+            # 4. End-to-end HTTP serve of BGM asset via /skins/<id>/audio/theme.mp3
+            app = server.Application(
+                tmp,
+                {"host": "127.0.0.1", "port": 0, "default_view": "topic", "usage_rank_port": 0},
+                "d" * 64,
+                skins_dir=skins_dir,
+            )
+            httpd = server.PastureServer(("127.0.0.1", 0), app)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            try:
+                def req(method: str, path: str, headers: dict | None = None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        conn.request(method, path, headers=headers or {})
+                        r = conn.getresponse()
+                        return r.status, dict(r.getheaders()), r.read()
+                    finally:
+                        conn.close()
+
+                asset_hdrs = {
+                    "X-Forwarded-Prefix": server.PREFIX,
+                    "Sec-Fetch-Site": "same-origin",
+                }
+                with mock.patch("proxy_guard.trusted_hub", return_value=True):
+                    st, hdrs, raw = req("GET", "/skins/bgm-mp3/audio/theme.mp3", asset_hdrs)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(hdrs.get("Content-Type"), "audio/mpeg")
+                    self.assertEqual(hdrs.get("Cross-Origin-Resource-Policy"), "same-origin")
+                    self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+                    self.assertGreater(len(raw), 10)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                t.join(timeout=2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_skin_audio_bgm_playlist_array_objects_merge_dedup_security_and_cap(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-bgm-pl-"))
+        try:
+            skins_dir = tmp / "skins"
+            skins_dir.mkdir()
+            outside = tmp / "outside"
+            outside.mkdir()
+            secret_bgm = outside / "secret.mp3"
+            secret_bgm.write_bytes(b"ID3" + b"\x00" * 64)
+
+            # 1. Mixed bgm + bgmList with string/object items, dedup + title upgrade, title sanitization, and security filtering
+            sid = "bgm-mixed"
+            sdir = skins_dir / sid
+            (sdir / "audio").mkdir(parents=True)
+            (sdir / "bg.png").write_bytes(self.TINY_PNG)
+            for fname in ("t1.mp3", "t2.ogg", "t3.wav", "t4.m4a", "bad.flac"):
+                (sdir / "audio" / fname).write_bytes(b"RIFF" + b"\x00" * 32)
+            (sdir / "audio" / "escape.mp3").symlink_to(secret_bgm)
+
+            long_title = "A" * 80
+            (sdir / "skin.json").write_text(
+                json.dumps({
+                    "id": sid,
+                    "name": "Mixed Playlist",
+                    "backdrops": {"day": "bg.png"},
+                    "audio": {
+                        "preset": "arcade8bit",
+                        "bgm": "audio/t1.mp3",
+                        "bgmList": [
+                            {"src": "audio/t1.mp3", "title": "  Ground\x00Stage\nBGM  "},
+                            "audio/t2.ogg",
+                            {"src": "audio/t3.wav", "title": long_title},
+                            {"src": "audio/t2.ogg", "title": "Second Stage"},
+                            "../outside/secret.mp3",
+                            "/etc/passwd.mp3",
+                            "audio/escape.mp3",
+                            "audio/bad.flac",
+                            "audio/missing.mp3",
+                            12345,
+                            {"src": "audio/t4.m4a", "title": "Castle Theme"},
+                        ],
+                        "bgmVolume": 0.25,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            loaded = skins_loader.load_external_skin_manifest(skins_dir, sid)
+            self.assertIsNotNone(loaded)
+            audio = loaded["audio"]
+            self.assertEqual(audio["preset"], "arcade8bit")
+            self.assertEqual(audio["bgm"], f"./skins/{sid}/audio/t1.mp3")
+            self.assertEqual(audio["bgmVolume"], 0.25)
+            self.assertEqual(
+                audio["bgmPlaylist"],
+                [
+                    {"src": f"./skins/{sid}/audio/t1.mp3", "title": "Ground Stage BGM"},
+                    {"src": f"./skins/{sid}/audio/t2.ogg", "title": "Second Stage"},
+                    {"src": f"./skins/{sid}/audio/t3.wav", "title": "A" * 64},
+                    {"src": f"./skins/{sid}/audio/t4.m4a", "title": "Castle Theme"},
+                ],
+            )
+
+            # 2. audio.bgm as array directly (strings + objects)
+            arr_id = "bgm-array"
+            arr_dir = skins_dir / arr_id
+            (arr_dir / "audio").mkdir(parents=True)
+            (arr_dir / "bg.png").write_bytes(self.TINY_PNG)
+            (arr_dir / "audio" / "a.mp3").write_bytes(b"ID3" + b"\x00" * 32)
+            (arr_dir / "audio" / "b.mp3").write_bytes(b"ID3" + b"\x00" * 32)
+            (arr_dir / "skin.json").write_text(
+                json.dumps({
+                    "id": arr_id,
+                    "name": "Array BGM",
+                    "backdrops": {"day": "bg.png"},
+                    "audio": {
+                        "bgm": [
+                            {"src": "audio/a.mp3", "title": "Alpha"},
+                            "audio/b.mp3",
+                        ],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            loaded_arr = skins_loader.load_external_skin_manifest(skins_dir, arr_id)
+            self.assertIsNotNone(loaded_arr)
+            self.assertEqual(loaded_arr["audio"]["bgm"], f"./skins/{arr_id}/audio/a.mp3")
+            self.assertEqual(
+                loaded_arr["audio"]["bgmPlaylist"],
+                [
+                    {"src": f"./skins/{arr_id}/audio/a.mp3", "title": "Alpha"},
+                    {"src": f"./skins/{arr_id}/audio/b.mp3", "title": ""},
+                ],
+            )
+
+            # 3. Playlist cap at MAX_BGM_PLAYLIST_ITEMS (20)
+            cap_id = "bgm-cap"
+            cap_dir = skins_dir / cap_id
+            (cap_dir / "audio").mkdir(parents=True)
+            (cap_dir / "bg.png").write_bytes(self.TINY_PNG)
+            tracks = []
+            for i in range(25):
+                fn = f"track-{i:02d}.mp3"
+                (cap_dir / "audio" / fn).write_bytes(b"ID3" + b"\x00" * 16)
+                tracks.append({"src": f"audio/{fn}", "title": f"Track {i + 1}"})
+            (cap_dir / "skin.json").write_text(
+                json.dumps({
+                    "id": cap_id,
+                    "name": "Cap BGM",
+                    "backdrops": {"day": "bg.png"},
+                    "audio": {"bgmList": tracks},
+                }),
+                encoding="utf-8",
+            )
+            loaded_cap = skins_loader.load_external_skin_manifest(skins_dir, cap_id)
+            self.assertIsNotNone(loaded_cap)
+            self.assertEqual(len(loaded_cap["audio"]["bgmPlaylist"]), 20)
+            self.assertEqual(loaded_cap["audio"]["bgm"], f"./skins/{cap_id}/audio/track-00.mp3")
+            self.assertEqual(loaded_cap["audio"]["bgmPlaylist"][-1]["title"], "Track 20")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_audio_score_combo_validation_cap_and_compat(self):
+        tmp = Path(tempfile.mkdtemp(prefix="pasture-score-combo-"))
+        try:
+            skins_dir = tmp / "skins"
+            outside_file = tmp / "outside.mp3"
+            outside_file.write_bytes(b"ID3" + b"\x00" * 32)
+
+            # 1. Valid multi-ext scoreCombo + security rejections (traversal, bad ext, symlink escape, missing, non-str)
+            sid = "arcade-combo"
+            sdir = skins_dir / sid
+            (sdir / "audio").mkdir(parents=True)
+            (sdir / "bg.png").write_bytes(self.TINY_PNG)
+            (sdir / "audio" / "combo-1.mp3").write_bytes(b"ID3" + b"\x00" * 24)
+            (sdir / "audio" / "combo-2.wav").write_bytes(b"RIFF" + b"\x00" * 24)
+            (sdir / "audio" / "combo-3.ogg").write_bytes(b"OggS" + b"\x00" * 24)
+            (sdir / "audio" / "combo-4.m4a").write_bytes(b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 16)
+            (sdir / "audio" / "evil.js").write_text("alert(1)", encoding="utf-8")
+            (sdir / "audio" / "escape.mp3").symlink_to(outside_file)
+            (sdir / "skin.json").write_text(
+                json.dumps({
+                    "id": sid,
+                    "name": "Arcade Combo",
+                    "backdrops": {"day": "bg.png"},
+                    "audio": {
+                        "scoreCombo": [
+                            "audio/combo-1.mp3",
+                            "audio/evil.js",
+                            "../outside.mp3",
+                            "audio/escape.mp3",
+                            "audio/missing.mp3",
+                            123,
+                            "audio/combo-2.wav",
+                            "./audio/combo-3.ogg",
+                            "audio/combo-4.m4a",
+                        ],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            loaded = skins_loader.load_external_skin_manifest(skins_dir, sid)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(
+                loaded["audio"]["scoreCombo"],
+                [
+                    f"./skins/{sid}/audio/combo-1.mp3",
+                    f"./skins/{sid}/audio/combo-2.wav",
+                    f"./skins/{sid}/audio/combo-3.ogg",
+                    f"./skins/{sid}/audio/combo-4.m4a",
+                ],
+            )
+
+            # 2. Cap at MAX_SCORE_COMBO_ITEMS (12)
+            cap_id = "combo-cap"
+            cap_dir = skins_dir / cap_id
+            (cap_dir / "audio").mkdir(parents=True)
+            (cap_dir / "bg.png").write_bytes(self.TINY_PNG)
+            combo_paths = []
+            for i in range(15):
+                fn = f"tier-{i + 1:02d}.mp3"
+                (cap_dir / "audio" / fn).write_bytes(b"ID3" + b"\x00" * 16)
+                combo_paths.append(f"audio/{fn}")
+            (cap_dir / "skin.json").write_text(
+                json.dumps({
+                    "id": cap_id,
+                    "name": "Combo Cap",
+                    "backdrops": {"day": "bg.png"},
+                    "audio": {"scoreCombo": combo_paths},
+                }),
+                encoding="utf-8",
+            )
+            loaded_cap = skins_loader.load_external_skin_manifest(skins_dir, cap_id)
+            self.assertIsNotNone(loaded_cap)
+            self.assertEqual(len(loaded_cap["audio"]["scoreCombo"]), skins_loader.MAX_SCORE_COMBO_ITEMS)
+            self.assertEqual(loaded_cap["audio"]["scoreCombo"][0], f"./skins/{cap_id}/audio/tier-01.mp3")
+            self.assertEqual(loaded_cap["audio"]["scoreCombo"][-1], f"./skins/{cap_id}/audio/tier-12.mp3")
+
+            # 3. Backward compatibility: skin without scoreCombo omits scoreCombo
+            plain_id = "plain-audio"
+            plain_dir = skins_dir / plain_id
+            (plain_dir / "audio").mkdir(parents=True)
+            (plain_dir / "bg.png").write_bytes(self.TINY_PNG)
+            (plain_dir / "audio" / "score.mp3").write_bytes(b"ID3" + b"\x00" * 16)
+            (plain_dir / "skin.json").write_text(
+                json.dumps({
+                    "id": plain_id,
+                    "name": "Plain Audio",
+                    "backdrops": {"day": "bg.png"},
+                    "audio": {"preset": "moba", "files": {"score": "audio/score.mp3"}},
+                }),
+                encoding="utf-8",
+            )
+            loaded_plain = skins_loader.load_external_skin_manifest(skins_dir, plain_id)
+            self.assertIsNotNone(loaded_plain)
+            self.assertNotIn("scoreCombo", loaded_plain["audio"])
+            self.assertEqual(loaded_plain["audio"]["files"]["score"], f"./skins/{plain_id}/audio/score.mp3")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_external_skin_audio_http_byte_range_support(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-audio-range-"))
+        skins_dir = tmp / "skins"
+        skin_id = "range-audio-skin"
+        skin_dir = skins_dir / skin_id
+        (skin_dir / "audio").mkdir(parents=True)
+        (skin_dir / "bg.png").write_bytes(self.TINY_PNG)
+        audio_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # 36 bytes
+        (skin_dir / "audio" / "bgm.mp3").write_bytes(audio_bytes)
+        (skin_dir / "skin.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "id": skin_id,
+                "name": "Range Audio Skin",
+                "backdrops": {"day": "bg.png"},
+                "audio": {"bgm": "audio/bgm.mp3"},
+            }),
+            encoding="utf-8",
+        )
+
+        try:
+            with mock.patch.dict(os.environ, {skins_loader.SKINS_ENV_VAR: str(skins_dir)}):
+                app = server.Application(
+                    tmp,
+                    {"host": "127.0.0.1", "port": 0, "default_view": "topic"},
+                    "f" * 64,
+                )
+                httpd = server.PastureServer(("127.0.0.1", 0), app)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+                t.start()
+                try:
+                    def req(method: str, path: str, headers: dict | None = None):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                        try:
+                            conn.request(method, path, headers=headers or {})
+                            r = conn.getresponse()
+                            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+                        finally:
+                            conn.close()
+
+                    asset_hdrs = {
+                        "X-Forwarded-Prefix": server.PREFIX,
+                        "Sec-Fetch-Site": "same-origin",
+                    }
+                    with mock.patch("proxy_guard.trusted_hub", return_value=True):
+                        # 1. Full 200 on audio/* includes Accept-Ranges: bytes
+                        st, hdrs, body = req("GET", f"/skins/{skin_id}/audio/bgm.mp3", asset_hdrs)
+                        self.assertEqual(st, 200)
+                        self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+                        self.assertEqual(body, audio_bytes)
+                        etag = hdrs.get("etag")
+                        self.assertTrue(etag)
+
+                        # Image asset does NOT advertise Accept-Ranges
+                        st_img, hdrs_img, _ = req("GET", f"/skins/{skin_id}/bg.png", asset_hdrs)
+                        self.assertEqual(st_img, 200)
+                        self.assertIsNone(hdrs_img.get("accept-ranges"))
+
+                        # 2. Explicit range bytes=0-9 -> 206 Partial Content
+                        st, hdrs, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=0-9"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+                        self.assertEqual(hdrs.get("content-range"), "bytes 0-9/36")
+                        self.assertEqual(hdrs.get("content-length"), "10")
+                        self.assertEqual(body, b"0123456789")
+
+                        # 3. Open-ended range bytes=30- -> 206 to EOF
+                        st, hdrs, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=30-"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("content-range"), "bytes 30-35/36")
+                        self.assertEqual(body, b"UVWXYZ")
+
+                        # 4. Suffix range bytes=-4 -> 206 last 4 bytes
+                        st, hdrs, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=-4"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("content-range"), "bytes 32-35/36")
+                        self.assertEqual(body, b"WXYZ")
+
+                        # 5. Clamped end range bytes=32-999 -> 206 clamped to EOF
+                        st, hdrs, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=32-999"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("content-range"), "bytes 32-35/36")
+                        self.assertEqual(body, b"WXYZ")
+
+                        # 6. Unsatisfiable ranges -> 416 Range Not Satisfiable
+                        for bad_range in ("bytes=36-", "bytes=100-200", "bytes=10-5", "bytes=-0"):
+                            st, hdrs, body = req(
+                                "GET",
+                                f"/skins/{skin_id}/audio/bgm.mp3",
+                                {**asset_hdrs, "Range": bad_range},
+                            )
+                            self.assertEqual(st, 416, f"Expected 416 for {bad_range}")
+                            self.assertEqual(hdrs.get("content-range"), "bytes */36")
+                            self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+                            self.assertEqual(body, b"")
+
+                        # 7. Multi-range or unknown unit falls back cleanly to 200 full body
+                        for ignored_range in ("bytes=0-1, 2-3", "items=0-5", "bytes=-"):
+                            st, hdrs, body = req(
+                                "GET",
+                                f"/skins/{skin_id}/audio/bgm.mp3",
+                                {**asset_hdrs, "Range": ignored_range},
+                            )
+                            self.assertEqual(st, 200, f"Expected 200 fallback for {ignored_range}")
+                            self.assertEqual(body, audio_bytes)
+
+                        # 8. If-Range matching ETag -> 206; mismatched -> 200 full body
+                        st, _, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=0-3", "If-Range": etag},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(body, b"0123")
+
+                        st, _, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=0-3", "If-Range": '"stale-etag"'},
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertEqual(body, audio_bytes)
+
+                        # 9. HEAD with Range -> 206 with Content-Length and empty body
+                        st, hdrs, body = req(
+                            "HEAD",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=0-9"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("content-range"), "bytes 0-9/36")
+                        self.assertEqual(hdrs.get("content-length"), "10")
+                        self.assertEqual(body, b"")
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestTopicHistoryAssetsAndBoundary(unittest.TestCase):
+    def test_history_loadmore_assets_and_readonly_boundary(self):
+        # 1. server.py must keep its strict no-herd.db / no-credential boundary
+        server_src = (ROOT / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn("sqlite3", server_src)
+        self.assertNotIn("/api/super/earlier", server_src)
+
+        # 2. Frontend assets expose topic history pagination & scroll-anchoring symbols
+        actions_src = (ROOT / "static" / "actions.js").read_text(encoding="utf-8")
+        store_src = (ROOT / "static" / "store.js").read_text(encoding="utf-8")
+        drawer_src = (ROOT / "static" / "drawer.js").read_text(encoding="utf-8")
+        style_src = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
+        self.assertIn("fetchTopicOlderHistory", actions_src)
+        self.assertIn("/super/earlier", actions_src)
+        self.assertIn("mergeTopicEntriesChronological", store_src)
+        self.assertIn("prependTopicHistoryEntries", store_src)
+        self.assertIn("getTopicHistoryState", store_src)
+        self.assertIn("history-load-bar", drawer_src)
+        self.assertIn("pendingPrependAnchor", drawer_src)
+        self.assertIn(".history-load-bar", style_src)
+
+    def test_wide_ground_walkable_bounds_and_no_legacy_truncation(self):
+        # Verify layout.js exposes full wide-ground walkable bounds for 2784x1566 world
+        layout_src = (ROOT / "static" / "layout.js").read_text(encoding="utf-8")
+        self.assertIn("const WORLD_W = 2784;", layout_src)
+        self.assertIn("const WORLD_H = 1566;", layout_src)
+        self.assertIn("minX: 100,", layout_src)
+        self.assertIn("maxX: 2684,", layout_src)
+        self.assertIn("minY: 610,", layout_src)
+        self.assertIn("maxY: 1500,", layout_src)
+        self.assertNotIn("left-foliage", layout_src)
+        self.assertNotIn("bottom-right-bush", layout_src)
+
+        # Verify server.py does not introduce any legacy 1920x1080 sheep-position truncation
+        server_src = (ROOT / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn("sheepPositions", server_src)
+
+    def test_skins_loader_sanitizes_scene_landmarks(self):
+        # Verify skin.json scene.landmarks (barn/bowl/pen/mailbox + restSpots) are sanitized in 1920x1080 coords
+        clean = skins_loader._sanitize_scene({
+            "landmarks": {
+                "barn": {"x": 200, "y": 140, "w": 360, "h": 240, "badgeX": 380, "badgeY": 150},
+                "bowl": {"x": 180, "y": 420, "w": 220, "h": 130},
+                "pen": {
+                    "x": 1510, "y": 250, "w": 310, "h": 230,
+                    "signX": 1665, "signY": 275,
+                    "restSpots": [
+                        {"x": 1615, "y": 415, "scale": 0.68},
+                        {"x": 1710, "y": 422, "scale": 0.70},
+                        {"x": 9999, "y": 400},  # out of bounds -> dropped
+                    ],
+                },
+                "mailbox": {"footX": 740, "footY": 510},
+                "unknownKey": {"x": 100, "y": 100},
+            }
+        })
+        self.assertIn("landmarks", clean)
+        lm = clean["landmarks"]
+        self.assertNotIn("unknownKey", lm)
+        self.assertEqual(lm["barn"]["x"], 200.0)
+        self.assertEqual(lm["bowl"]["y"], 420.0)
+        self.assertEqual(lm["pen"]["signX"], 1665.0)
+        self.assertEqual(len(lm["pen"]["haySpots"]), 2)
+        self.assertEqual(lm["pen"]["haySpots"][0]["x"], 1615.0)
+        self.assertEqual(lm["mailbox"]["footX"], 740.0)
+
 
 if __name__ == "__main__":
     unittest.main()

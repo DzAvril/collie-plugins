@@ -105,7 +105,7 @@
 
     const sound = SoundMod
       ? SoundMod.createSoundEngine()
-      : { isEnabled: () => false, toggle: () => false, unlock: () => false, setSkinAudio: () => null, getSkinAudio: () => null, playEvent: () => false, playSheepBaa: () => false, playDogBark: () => false, playWhistle: () => false, playPet: () => false, playChime: () => false };
+      : { isEnabled: () => false, toggle: () => false, isBgmEnabled: () => false, setBgmEnabled: () => false, toggleBgm: () => false, hasBgm: () => false, getCurrentBgmTrack: () => null, nextBgmTrack: () => null, getBgmState: () => ({ enabled: false, available: false, url: null, volume: 0.2, playing: false, ducked: false, pendingUnlock: false, hiddenPaused: false, trackCount: 0, track: null }), onBgmChange: () => () => {}, unlock: () => false, setSkinAudio: () => null, getSkinAudio: () => null, playEvent: () => false, playSheepBaa: () => false, playDogBark: () => false, playWhistle: () => false, playPet: () => false, playChime: () => false };
     const store = Store.createLiveStore();
     const tooltip = $("tooltip");
 
@@ -714,6 +714,8 @@
       if (sound && typeof sound.setSkinAudio === "function") {
         sound.setSkinAudio(cfg && cfg.audio ? cfg.audio : null);
       }
+      if (typeof syncSoundBtn === "function") syncSoundBtn();
+      if (typeof syncBgmBtn === "function") syncBgmBtn();
       const sc = getActiveSkinCopy(cfg && cfg.id);
       const skinLbl = $("skin-label");
       const skinBtn = $("btn-skin");
@@ -1564,6 +1566,144 @@
         showToast(sc.isDefaultPasture
           ? (on ? "牧场拟真音效已开启（完工羊叫 / 待拍板犬吠）" : "牧场拟真音效已静音")
           : (on ? `${sc.scene}主题音效已开启` : `${sc.scene}主题音效已静音`));
+      });
+    }
+
+    function syncBgmBtn() {
+      const btn = $("btn-bgm");
+      const nextBtn = $("btn-bgm-next");
+      const loopBtn = $("btn-bgm-loop");
+      const icLoopPlaylist = $("bgm-loop-icon-playlist");
+      const icLoopSingle = $("bgm-loop-icon-single");
+      const icOff = $("bgm-icon-off");
+      const icOn = $("bgm-icon-on");
+      const on = typeof sound.isBgmEnabled === "function" ? sound.isBgmEnabled() : false;
+      const avail = typeof sound.hasBgm === "function" ? sound.hasBgm() : false;
+      const state = typeof sound.getBgmState === "function" ? sound.getBgmState() : null;
+      const loopMode = typeof sound.getBgmLoopMode === "function"
+        ? sound.getBgmLoopMode()
+        : (state && state.loopMode ? state.loopMode : "playlist");
+      const isSingleLoop = loopMode === "single";
+      const track = typeof sound.getCurrentBgmTrack === "function"
+        ? sound.getCurrentBgmTrack()
+        : (state && state.track ? state.track : null);
+      const trackCount = (state && typeof state.trackCount === "number")
+        ? state.trackCount
+        : (track ? track.total : (avail ? 1 : 0));
+      const isMulti = trackCount > 1;
+      if (btn) {
+        const showBtn = avail || on;
+        btn.classList.toggle("hidden", !showBtn);
+        btn.setAttribute("aria-pressed", String(on));
+        btn.classList.toggle("is-unavailable", !avail);
+        btn.dataset.bgmAvailable = avail ? "1" : "0";
+        btn.dataset.bgmTracks = String(trackCount);
+        btn.dataset.bgmLoopMode = loopMode;
+        if (!avail) {
+          btn.title = on
+            ? "背景音乐：开（当前皮肤暂无背景音乐，切到含 BGM 的皮肤将自动播放）"
+            : "当前皮肤暂无背景音乐";
+        } else if (on && state && state.pendingUnlock) {
+          btn.title = track
+            ? `背景音乐：开 · ${track.title} (${track.index + 1}/${track.total})（点击页面任意处解锁播放）`
+            : "背景音乐：开（点击页面任意处解锁播放）";
+        } else if (on) {
+          const modeHint = isSingleLoop ? " · 单曲无限循环" : "";
+          if (track && isMulti) {
+            btn.title = `背景音乐：开 · ${track.title} (${track.index + 1}/${track.total})${modeHint}，右键切歌`;
+          } else if (track) {
+            btn.title = `背景音乐：开 · ${track.title}${modeHint}（点击关闭）`;
+          } else {
+            btn.title = `背景音乐：开${modeHint}（点击关闭）`;
+          }
+        } else {
+          btn.title = isMulti
+            ? `背景音乐：关（共 ${trackCount} 首，点击开启）`
+            : "背景音乐：关（点击开启）";
+        }
+      }
+      if (nextBtn) {
+        const showNext = on && avail && isMulti;
+        nextBtn.classList.toggle("hidden", !showNext);
+        nextBtn.title = track && isMulti
+          ? `下一首背景音乐 · 当前：${track.title} (${track.index + 1}/${track.total})`
+          : "切换下一首背景音乐";
+      }
+      if (loopBtn) {
+        const showLoop = on && avail && isMulti;
+        loopBtn.classList.toggle("hidden", !showLoop);
+        loopBtn.classList.toggle("is-single", isSingleLoop);
+        loopBtn.setAttribute("aria-pressed", String(isSingleLoop));
+        loopBtn.dataset.loopMode = loopMode;
+        if (isSingleLoop) {
+          loopBtn.title = track
+            ? `单曲无限循环 · ${track.title}（点击切换歌单轮播）`
+            : "单曲无限循环（点击切换歌单轮播）";
+        } else {
+          loopBtn.title = "歌单轮播（点击切换单曲循环）";
+        }
+      }
+      if (icLoopPlaylist) icLoopPlaylist.classList.toggle("hidden", isSingleLoop);
+      if (icLoopSingle) icLoopSingle.classList.toggle("hidden", !isSingleLoop);
+      const showOnIcon = on && avail;
+      if (icOff) icOff.classList.toggle("hidden", showOnIcon);
+      if (icOn) icOn.classList.toggle("hidden", !showOnIcon);
+    }
+    function switchNextBgmTrack() {
+      if (typeof sound.nextBgmTrack !== "function") return null;
+      const next = sound.nextBgmTrack();
+      syncBgmBtn();
+      if (next) {
+        const isSingle = typeof sound.getBgmLoopMode === "function" && sound.getBgmLoopMode() === "single";
+        showToast(isSingle
+          ? `已切歌（单曲无限循环）：${next.title} (${next.index + 1}/${next.total})`
+          : `已切歌：${next.title} (${next.index + 1}/${next.total})`);
+      }
+      return next;
+    }
+    syncBgmBtn();
+    if (typeof sound.onBgmChange === "function") {
+      sound.onBgmChange(() => syncBgmBtn());
+    }
+    const bgmBtn = $("btn-bgm");
+    if (bgmBtn) {
+      bgmBtn.addEventListener("click", () => {
+        if (typeof sound.toggleBgm !== "function") return;
+        const on = sound.toggleBgm();
+        syncBgmBtn();
+        const avail = typeof sound.hasBgm === "function" ? sound.hasBgm() : false;
+        const track = typeof sound.getCurrentBgmTrack === "function" ? sound.getCurrentBgmTrack() : null;
+        if (!avail) {
+          showToast(on ? "背景音乐已开启（当前皮肤暂无背景音乐，切到含 BGM 的皮肤将自动播放）" : "背景音乐已关闭");
+        } else if (on && track && track.total > 1) {
+          showToast(`背景音乐已开启 · ${track.title} (${track.index + 1}/${track.total})`);
+        } else {
+          showToast(on ? "背景音乐已开启" : "背景音乐已关闭");
+        }
+      });
+      bgmBtn.addEventListener("contextmenu", (e) => {
+        const on = typeof sound.isBgmEnabled === "function" ? sound.isBgmEnabled() : false;
+        const state = typeof sound.getBgmState === "function" ? sound.getBgmState() : null;
+        if (!on || !state || !state.available || (state.trackCount || 0) <= 1) return;
+        e.preventDefault();
+        switchNextBgmTrack();
+      });
+    }
+    const bgmNextBtn = $("btn-bgm-next");
+    if (bgmNextBtn) {
+      bgmNextBtn.addEventListener("click", () => {
+        switchNextBgmTrack();
+      });
+    }
+    const bgmLoopBtn = $("btn-bgm-loop");
+    if (bgmLoopBtn) {
+      bgmLoopBtn.addEventListener("click", () => {
+        if (typeof sound.toggleBgmLoopMode !== "function") return;
+        const mode = sound.toggleBgmLoopMode();
+        syncBgmBtn();
+        showToast(mode === "single"
+          ? "已切换：单曲无限循环（无缝续播）"
+          : "已切换：歌单轮播");
       });
     }
 
@@ -3224,7 +3364,11 @@
       if (!savedCameraBeforeGame && typeof renderer.getCameraSnapshot === "function") {
         savedCameraBeforeGame = renderer.getCameraSnapshot();
       }
-      renderer.fitWorld(false);
+      if (typeof renderer.fitPanorama === "function") {
+        renderer.fitPanorama(false);
+      } else {
+        renderer.fitWorld(false);
+      }
 
       const stageWrap = $("stage-wrap");
       const gHud = $("game-hud");
@@ -3464,8 +3608,6 @@
       if (e.key === "/") { e.preventDefault(); searchInput.focus(); }
       else if (e.key === "n" || e.key === "N") {
         e.preventDefault();
-        renderer.triggerWhistle();
-        sound.playWhistle();
         drawer.open("whistle", "", {
           tab: "say",
           anchor: renderer.getEntityScreenPoint("collie"),

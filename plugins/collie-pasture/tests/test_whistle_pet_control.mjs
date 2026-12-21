@@ -643,6 +643,15 @@ test("Global themed skin copy, data-driven overhead bubbles, barn archive releas
     assert.ok(rendererSrc.includes("SpritesMod.getSkinCopy(skinId)"), "renderer.js barn plaque must consult SpritesMod.getSkinCopy(skinId)");
     const barnHitBlock = appSrc.match(/else if \(hit\.kind === "barn"\) \{[\s\S]*?\} else if \(hit\.kind === "island"\)/);
     assert.ok(barnHitBlock && barnHitBlock[0].includes("getActiveSkinCopy()"), "app.js barn hover tooltip must use getActiveSkinCopy()");
+
+    // 8. Keyboard shortcut N opens new-topic drawer silently without startling sheep via triggerWhistle
+    const keyNBlock = appSrc.match(/else if \(e\.key === "n" \|\| e\.key === "N"\) \{[\s\S]*?\n      \}/);
+    assert.ok(keyNBlock, "app.js must handle keyboard shortcut N");
+    assert.ok(keyNBlock[0].includes('drawer.open("whistle"'), "Shortcut N must open new-topic drawer");
+    assert.ok(!keyNBlock[0].includes("triggerWhistle"), "Shortcut N must NOT call renderer.triggerWhistle()");
+    assert.ok(!keyNBlock[0].includes("playWhistle"), "Shortcut N must NOT call sound.playWhistle()");
+    const btnWhistleBlock = appSrc.match(/\$\("btn-whistle"\)\.addEventListener\("click",[\s\S]*?\n    \}\);/);
+    assert.ok(btnWhistleBlock && btnWhistleBlock[0].includes("renderer.triggerWhistle()"), "Explicit #btn-whistle click must still trigger whistle rally");
   } finally {
     sprites.registerExternalSkins(prevSkins);
     globalThis.document = prevDoc;

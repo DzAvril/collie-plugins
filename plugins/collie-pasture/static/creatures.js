@@ -895,19 +895,26 @@
             ry = ob.y + Math.sin(ang) * (ory + 14);
           }
         }
-        // Keep >= 145px horizontal / 76px vertical from already-placed fan targets
+        // Keep >= 190px horizontal / 92px vertical from already-placed fan targets
         for (const p of placed) {
           const dx = rx - p.x;
           const dy = ry - p.y;
-          const nd = Math.hypot(dx / 150, dy / 78);
+          const nd = Math.hypot(dx / 192, dy / 92);
           if (nd < 1.0) {
-            const ang = nd > 0.01 ? Math.atan2(dy / 78, dx / 150) : (i * 1.1);
-            rx = p.x + Math.cos(ang) * 156;
-            ry = p.y + Math.sin(ang) * 82;
+            const ang = nd > 0.01 ? Math.atan2(dy / 92, dx / 192) : (i * 1.1);
+            rx = p.x + Math.cos(ang) * 198;
+            ry = p.y + Math.sin(ang) * 96;
           }
         }
-        rx = clamp(rx, 240, 1620);
-        ry = clamp(ry, 495, 920);
+        const LayoutMod = global.ColliePastureLayout;
+        if (LayoutMod && typeof LayoutMod.resolveCollision === "function") {
+          const safe = LayoutMod.resolveCollision(rx, ry, 34);
+          rx = safe.x;
+          ry = safe.y;
+        } else {
+          rx = clamp(rx, 140, 2644);
+          ry = clamp(ry, 640, 1470);
+        }
       }
       placed.push({ x: rx, y: ry });
       out.set(item.key, { x: Math.round(rx * 10) / 10, y: Math.round(ry * 10) / 10 });
@@ -923,14 +930,14 @@
    */
   const LABEL_LOCAL_OFFSETS = Object.freeze([
     [0, 0],
-    [0, -14],
-    [-28, 0],
-    [28, 0],
-    [-28, -16],
-    [28, -16],
-    [0, -26],
-    [-46, -10],
-    [46, -10],
+    [0, -16],
+    [-36, 0],
+    [36, 0],
+    [-36, -18],
+    [36, -18],
+    [0, -28],
+    [-54, -12],
+    [54, -12],
   ]);
 
   function resolveLabelRects(rects, fixedObstacles) {
@@ -938,8 +945,8 @@
     if (n === 0) return rects;
     const obs = Array.isArray(fixedObstacles) ? fixedObstacles : null;
     const obsLen = obs ? obs.length : 0;
-    const padX = 4;
-    const padY = 4;
+    const padX = 6;
+    const padY = 6;
     const hits = (ax, ay, aw, ah, b) => !(
       ax + aw + padX <= b.x ||
       ax >= b.x + b.w + padX ||

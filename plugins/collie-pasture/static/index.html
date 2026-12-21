@@ -163,6 +163,40 @@
                 <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
               </svg>
             </button>
+            <button id="btn-bgm" class="btn-icon btn-bgm is-unavailable" type="button" aria-pressed="false" title="当前皮肤暂无背景音乐" aria-label="切换背景音乐">
+              <svg id="bgm-icon-off" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 18V5l12-2v13"></path>
+                <circle cx="6" cy="18" r="3"></circle>
+                <circle cx="18" cy="16" r="3"></circle>
+                <line x1="3" y1="3" x2="21" y2="21"></line>
+              </svg>
+              <svg id="bgm-icon-on" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 18V5l12-2v13"></path>
+                <circle cx="6" cy="18" r="3"></circle>
+                <circle cx="18" cy="16" r="3"></circle>
+              </svg>
+            </button>
+            <button id="btn-bgm-next" class="btn-icon btn-bgm-next hidden" type="button" title="切换下一首背景音乐" aria-label="切换下一首背景音乐">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="5 4 15 12 5 20 5 4"></polygon>
+                <line x1="19" y1="5" x2="19" y2="19"></line>
+              </svg>
+            </button>
+            <button id="btn-bgm-loop" class="btn-icon btn-bgm-loop hidden" type="button" aria-pressed="false" title="歌单轮播（点击切换单曲循环）" aria-label="切换背景音乐循环模式">
+              <svg id="bgm-loop-icon-playlist" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="17 1 21 5 17 9"></polyline>
+                <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                <polyline points="7 23 3 19 7 15"></polyline>
+                <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+              </svg>
+              <svg id="bgm-loop-icon-single" class="hidden" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="17 1 21 5 17 9"></polyline>
+                <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                <polyline points="7 23 3 19 7 15"></polyline>
+                <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                <path d="M11 10h1v5"></path>
+              </svg>
+            </button>
             <div class="game-wrap">
               <button id="btn-game" class="btn-icon btn-game" type="button" aria-expanded="false" aria-controls="game-popover" aria-pressed="false" title="游乐模式（牧羊赶圈 / 跳山羊 / 草原数羊眼力王 · 纯前端零侵入）" aria-label="打开游乐模式菜单">
                 <svg class="game-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

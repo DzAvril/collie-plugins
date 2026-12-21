@@ -1,10 +1,16 @@
-/* Decoupled 2D World Camera abstraction (1920x1080 virtual world, smooth pan/zoom, followTarget extension). */
+/* Decoupled 2D World Camera abstraction (2784x1566 2x-area virtual world, smooth pan/zoom, followTarget extension). */
 (function (global) {
   "use strict";
 
-  const WORLD_W = 1920;
-  const WORLD_H = 1080;
-  const DEFAULT_MIN_SCALE = 0.45;
+  const WORLD_W = 2784;
+  const WORLD_H = 1566;
+  const REF_VIEW_W = 1920;
+  const REF_VIEW_H = 1080;
+  const COMFORT_SCALE_MIN = 0.78;
+  const COMFORT_SCALE_MAX = 1.05;
+  const DEFAULT_FOCUS_X_RATIO = 0.5;
+  const DEFAULT_FOCUS_Y_RATIO = 0.615;
+  const DEFAULT_MIN_SCALE = 0.25;
   const DEFAULT_MAX_SCALE = 2.4;
 
   function clamp(v, lo, hi) {
@@ -37,10 +43,43 @@
       initialized: false,
     };
 
-    function computeMinCoverScale() {
+    function computeMinZoomScale() {
       const sx = state.viewW / Math.max(1, state.worldW);
       const sy = state.viewH / Math.max(1, state.worldH);
-      return Math.max(state.minScale, Math.min(sx, sy) * 0.92);
+      return Math.max(state.minScale, Math.min(sx, sy));
+    }
+
+    function isExpandedWorld() {
+      return state.worldW > REF_VIEW_W + 1 || state.worldH > REF_VIEW_H + 1;
+    }
+
+    /**
+     * Compute the 1:1 comfortable character scale equivalent to framing the original 1920x1080 map.
+     * On 1440x900 with the 2784x1566 world this yields ~0.833 so sheep & nameplates stay full-sized
+     * while the 2x map extends beyond the viewport for panning/minimap exploration.
+     */
+    function computeDefaultScale() {
+      const refSx = state.viewW / REF_VIEW_W;
+      const refSy = state.viewH / REF_VIEW_H;
+      const refContain = Math.min(refSx, refSy);
+      const refCover = Math.max(refSx, refSy);
+      const refScale = refCover <= refContain * 1.18 ? refCover : refContain * 1.06;
+      if (!isExpandedWorld()) {
+        const sx = state.viewW / Math.max(1, state.worldW);
+        const sy = state.viewH / Math.max(1, state.worldH);
+        const contain = Math.min(sx, sy);
+        const cover = Math.max(sx, sy);
+        return clamp(cover <= contain * 1.18 ? cover : contain * 1.06, computeMinZoomScale(), state.maxScale);
+      }
+      const worldCover = Math.max(
+        state.viewW / Math.max(1, state.worldW),
+        state.viewH / Math.max(1, state.worldH)
+      );
+      return clamp(
+        Math.max(worldCover, clamp(refScale, COMFORT_SCALE_MIN, COMFORT_SCALE_MAX)),
+        computeMinZoomScale(),
+        state.maxScale
+      );
     }
 
     function clampTranslation(tx, ty, scale) {
@@ -51,14 +90,13 @@
       if (sw <= state.viewW) {
         nextTx = (state.viewW - sw) / 2;
       } else {
-        const marginX = Math.min(48, state.viewW * 0.04);
-        nextTx = clamp(tx, state.viewW - sw - marginX, marginX);
+        // Strict edge clamping: never expose black bars while panning
+        nextTx = clamp(tx, state.viewW - sw, 0);
       }
       if (sh <= state.viewH) {
         nextTy = (state.viewH - sh) / 2;
       } else {
-        const marginY = Math.min(48, state.viewH * 0.04);
-        nextTy = clamp(ty, state.viewH - sh - marginY, marginY);
+        nextTy = clamp(ty, state.viewH - sh, 0);
       }
       return { tx: nextTx, ty: nextTy };
     }
@@ -79,7 +117,7 @@
       } else if (prevW !== state.viewW || prevH !== state.viewH) {
         // Keep current world center anchored across resizes
         const center = screenToWorld(prevW / 2, prevH / 2);
-        const minS = computeMinCoverScale();
+        const minS = computeMinZoomScale();
         state.targetScale = clamp(state.targetScale, minS, state.maxScale);
         state.scale = clamp(state.scale, minS, state.maxScale);
         const cl = clampTranslation(
@@ -93,26 +131,51 @@
     }
 
     /**
-     * Frame the meadow cleanly: fills the viewport edge-to-edge (cover-like on near-16:9 screens)
-     * while guaranteeing all primary landmarks remain visible.
+     * Default landing & Space-reset view: 1:1 comfortable character scale centered on the active meadow courtyard.
+     * The 2784x1566 world extends naturally beyond the viewport for drag-pan, wheel zoom-out, and minimap navigation.
      */
     function fitWorld(animate) {
+      state.followTarget = null;
+      const s = computeDefaultScale();
+      const focusX = state.worldW * DEFAULT_FOCUS_X_RATIO;
+      const focusY = state.worldH * (isExpandedWorld() ? DEFAULT_FOCUS_Y_RATIO : 0.5);
+      const cl = clampTranslation(
+        state.viewW / 2 - focusX * s,
+        state.viewH / 2 - focusY * s,
+        s
+      );
+      state.targetScale = s;
+      state.targetTx = cl.tx;
+      state.targetTy = cl.ty;
+      if (!animate) {
+        state.scale = s;
+        state.tx = cl.tx;
+        state.ty = cl.ty;
+      }
+    }
+
+    /**
+     * Panoramic full-world framing (e.g., for mini-games that need the entire 2784x1566 arena visible at once).
+     */
+    function fitPanorama(animate) {
       state.followTarget = null;
       const sx = state.viewW / state.worldW;
       const sy = state.viewH / state.worldH;
       const contain = Math.min(sx, sy);
       const cover = Math.max(sx, sy);
-      // Prefer full-bleed cover when aspect ratio is close to 16:9 (up to 16% crop), else gentle contain-blend
-      const s = clamp(cover <= contain * 1.18 ? cover : contain * 1.06, state.minScale, state.maxScale);
-      const tx = (state.viewW - state.worldW * s) / 2;
-      const ty = (state.viewH - state.worldH * s) / 2;
+      const s = clamp(cover <= contain * 1.18 ? cover : contain * 1.06, computeMinZoomScale(), state.maxScale);
+      const cl = clampTranslation(
+        (state.viewW - state.worldW * s) / 2,
+        (state.viewH - state.worldH * s) / 2,
+        s
+      );
       state.targetScale = s;
-      state.targetTx = tx;
-      state.targetTy = ty;
+      state.targetTx = cl.tx;
+      state.targetTy = cl.ty;
       if (!animate) {
         state.scale = s;
-        state.tx = tx;
-        state.ty = ty;
+        state.tx = cl.tx;
+        state.ty = cl.ty;
       }
     }
 
@@ -121,7 +184,7 @@
       const p = pad ?? 90;
       const sx = (state.viewW - p * 2) / Math.max(220, rw);
       const sy = (state.viewH - p * 2) / Math.max(180, rh);
-      const nextScale = clamp(Math.min(sx, sy, 1.55), computeMinCoverScale(), state.maxScale);
+      const nextScale = clamp(Math.min(sx, sy, 1.35), computeMinZoomScale(), state.maxScale);
       const cl = clampTranslation(
         state.viewW / 2 - (rx + rw / 2) * nextScale,
         state.viewH / 2 - (ry + rh / 2) * nextScale,
@@ -134,7 +197,7 @@
 
     function focusWorldPoint(wx, wy, desiredScale) {
       const nextScale = desiredScale
-        ? clamp(desiredScale, computeMinCoverScale(), state.maxScale)
+        ? clamp(desiredScale, computeMinZoomScale(), state.maxScale)
         : state.targetScale;
       const cl = clampTranslation(
         state.viewW / 2 - wx * nextScale,
@@ -149,7 +212,7 @@
     function zoomBy(factor, screenCx, screenCy) {
       const px = screenCx ?? state.viewW / 2;
       const py = screenCy ?? state.viewH / 2;
-      const minS = computeMinCoverScale();
+      const minS = computeMinZoomScale();
       const nextScale = clamp(state.targetScale * factor, minS, state.maxScale);
       const wx = (px - state.targetTx) / state.targetScale;
       const wy = (py - state.targetTy) / state.targetScale;
@@ -258,7 +321,11 @@
       state,
       setWorldSize,
       setViewport,
+      computeDefaultScale,
+      computeMinZoomScale,
       fitWorld,
+      resetCamera: fitWorld,
+      fitPanorama,
       focusWorldRect,
       focusWorldPoint,
       zoomBy,
