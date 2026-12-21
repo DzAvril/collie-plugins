@@ -78,6 +78,13 @@ ALLOWED_AUDIO_FILE_KEYS: frozenset[str] = frozenset({
     "whistle",
 })
 
+DEFAULT_BGM_VOLUME = 0.20
+MIN_BGM_VOLUME = 0.05
+MAX_BGM_VOLUME = 0.50
+MAX_BGM_PLAYLIST_ITEMS = 20
+MAX_BGM_TITLE_LEN = 64
+MAX_SCORE_COMBO_ITEMS = 12
+
 ALLOWED_CSS_VARS: frozenset[str] = frozenset({
     "--bg",
     "--bg-2",
@@ -452,8 +459,60 @@ def _resolve_audio_url(skins_dir: Path, skin_id: str, raw_rel: Any) -> str | Non
     return _resolve_asset_url(skins_dir, skin_id, raw_rel, allowed_mimes=ALLOWED_AUDIO_MIME)
 
 
+def _clean_bgm_volume(val: Any) -> float:
+    if type(val) not in (int, float) or not math.isfinite(val):
+        return DEFAULT_BGM_VOLUME
+    return round(max(MIN_BGM_VOLUME, min(MAX_BGM_VOLUME, float(val))), 4)
+
+
+def _clean_bgm_title(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", val).strip()
+    return cleaned[:MAX_BGM_TITLE_LEN]
+
+
+def _sanitize_bgm_playlist(raw_audio: dict[str, Any], skins_dir: Path, skin_id: str) -> list[dict[str, str]]:
+    """Sanitize optional audio.bgm (str/obj/list) and audio.bgmList (list) into a deduped playlist."""
+    raw_entries: list[Any] = []
+    raw_bgm = raw_audio.get("bgm")
+    if isinstance(raw_bgm, (str, dict)):
+        raw_entries.append(raw_bgm)
+    elif isinstance(raw_bgm, list):
+        raw_entries.extend(raw_bgm)
+    raw_bgm_list = raw_audio.get("bgmList")
+    if isinstance(raw_bgm_list, list):
+        raw_entries.extend(raw_bgm_list)
+
+    playlist: list[dict[str, str]] = []
+    seen: dict[str, int] = {}
+    for entry in raw_entries:
+        if isinstance(entry, str):
+            raw_src: Any = entry
+            raw_title: Any = ""
+        elif isinstance(entry, dict):
+            raw_src = entry.get("src")
+            raw_title = entry.get("title")
+        else:
+            continue
+        url = _resolve_audio_url(skins_dir, skin_id, raw_src)
+        if not url:
+            continue
+        title = _clean_bgm_title(raw_title)
+        if url in seen:
+            idx = seen[url]
+            if not playlist[idx]["title"] and title:
+                playlist[idx]["title"] = title
+            continue
+        if len(playlist) >= MAX_BGM_PLAYLIST_ITEMS:
+            continue
+        seen[url] = len(playlist)
+        playlist.append({"src": url, "title": title})
+    return playlist
+
+
 def _sanitize_audio(raw_audio: Any, skins_dir: Path, skin_id: str) -> dict[str, Any] | None:
-    """Sanitize optional skin audio config: preset name + verified relative audio file paths."""
+    """Sanitize optional skin audio config: preset name + verified relative audio file paths + optional BGM playlist."""
     if not isinstance(raw_audio, dict):
         return None
     out: dict[str, Any] = {}
@@ -474,6 +533,22 @@ def _sanitize_audio(raw_audio: Any, skins_dir: Path, skin_id: str) -> dict[str, 
                 clean_files[ev] = url
         if clean_files:
             out["files"] = clean_files
+    raw_score_combo = raw_audio.get("scoreCombo")
+    if isinstance(raw_score_combo, list):
+        clean_combo: list[str] = []
+        for rel_path in raw_score_combo:
+            if len(clean_combo) >= MAX_SCORE_COMBO_ITEMS:
+                break
+            url = _resolve_audio_url(skins_dir, skin_id, rel_path)
+            if url:
+                clean_combo.append(url)
+        if clean_combo:
+            out["scoreCombo"] = clean_combo
+    bgm_playlist = _sanitize_bgm_playlist(raw_audio, skins_dir, skin_id)
+    if bgm_playlist:
+        out["bgm"] = bgm_playlist[0]["src"]
+        out["bgmPlaylist"] = bgm_playlist
+        out["bgmVolume"] = _clean_bgm_volume(raw_audio.get("bgmVolume"))
     return out or None
 
 
@@ -720,6 +795,58 @@ def _sanitize_scene(raw_scene: Any) -> dict[str, Any]:
         cc = _clean_color(raw_scene.get(color_key))
         if cc is not None:
             out[color_key] = cc
+
+    raw_landmarks = raw_scene.get("landmarks")
+    if isinstance(raw_landmarks, dict):
+        landmarks_out: dict[str, Any] = {}
+
+        def _clean_box(raw_box: Any, extra_xy_pairs: tuple[tuple[str, str], ...] = ()) -> dict[str, Any]:
+            if not isinstance(raw_box, dict):
+                return {}
+            res: dict[str, Any] = {}
+            for kx, ky in (("x", "y"), ("w", "h"), *extra_xy_pairs):
+                vx = _clean_num(raw_box.get(kx), 0, 1920)
+                vy = _clean_num(raw_box.get(ky), 0, 1080)
+                if vx is not None:
+                    res[kx] = vx
+                if vy is not None:
+                    res[ky] = vy
+            return res
+
+        for lm_key, pairs in (
+            ("barn", (("badgeX", "badgeY"),)),
+            ("bowl", (("badgeX", "badgeY"),)),
+            ("mailbox", (("footX", "footY"),)),
+        ):
+            cleaned = _clean_box(raw_landmarks.get(lm_key), pairs)
+            if cleaned:
+                landmarks_out[lm_key] = cleaned
+
+        raw_pen = raw_landmarks.get("pen")
+        if isinstance(raw_pen, dict):
+            pen_clean = _clean_box(raw_pen, (("signX", "signY"), ("roofSignX", "roofSignY"), ("badgeX", "badgeY")))
+            raw_spots = raw_pen.get("haySpots") if isinstance(raw_pen.get("haySpots"), list) else raw_pen.get("restSpots")
+            if isinstance(raw_spots, list):
+                spots_out = []
+                for sp in raw_spots[:4]:
+                    if not isinstance(sp, dict):
+                        continue
+                    sx = _clean_num(sp.get("x"), 0, 1920)
+                    sy = _clean_num(sp.get("y"), 0, 1080)
+                    if sx is None or sy is None:
+                        continue
+                    sc = _clean_num(sp.get("scale"), 0.35, 1.4)
+                    spot_obj: dict[str, Any] = {"x": sx, "y": sy}
+                    if sc is not None:
+                        spot_obj["scale"] = sc
+                    spots_out.append(spot_obj)
+                if spots_out:
+                    pen_clean["haySpots"] = spots_out
+            if pen_clean:
+                landmarks_out["pen"] = pen_clean
+
+        if landmarks_out:
+            out["landmarks"] = landmarks_out
 
     raw_labels = raw_scene.get("labels")
     if isinstance(raw_labels, dict):

@@ -195,6 +195,11 @@
     return bar;
   }
 
+  const TOPIC_INITIAL_VISIBLE_LIMIT = 16;
+  const TOPIC_HISTORY_PAGE_SIZE = 24;
+  const TOPIC_HISTORY_AUTO_LOAD_PX = 56;
+  const TOPIC_HISTORY_AUTO_DEBOUNCE_MS = 140;
+
   /**
    * Select chronological entries shown in the topic chat feed:
    * always includes the most recent `limit` entries PLUS any earlier entry that still has an active
@@ -1490,6 +1495,126 @@
       }
     }
 
+    const OPEN_READ_SYNC_DEBOUNCE_MS = 180;
+    let openReadSyncTimer = null;
+    let openReadSyncPending = null; // { penKey, maxEntryNum, readMs }
+
+    function parseEntryIdNumber(rawId) {
+      const m = String(rawId || "").trim().match(/^e(\d+)$/i);
+      return m ? Number(m[1]) : 0;
+    }
+
+    function extractDisplayedTopicCursor(pen, shownEntries) {
+      let maxEntryNum = 0;
+      let readMs = 0;
+      const list = Array.isArray(shownEntries) ? shownEntries : [];
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        if (!e) continue;
+        const en = parseEntryIdNumber(e.id);
+        if (en > maxEntryNum) maxEntryNum = en;
+        const ms = Date.parse(e.at || 0) || 0;
+        if (ms > readMs) readMs = ms;
+      }
+      if (list.length === 0 && pen) {
+        maxEntryNum = Math.max(maxEntryNum, Number(pen.maxEntryNum || 0));
+        readMs = Math.max(readMs, Number(pen.latestMsgMs || 0));
+      }
+      return { maxEntryNum, readMs, count: list.length };
+    }
+
+    function cancelOpenReadSyncTimer() {
+      if (openReadSyncTimer) {
+        clearTimeout(openReadSyncTimer);
+        openReadSyncTimer = null;
+      }
+      openReadSyncPending = null;
+    }
+
+    function syncOpenTopicReadNow(penKey, cursor) {
+      const k = String(penKey || "").trim();
+      if (!k || !store || typeof store.markTopicRead !== "function") return false;
+      const curEn = Math.max(0, Math.floor(Number(cursor && cursor.maxEntryNum) || 0));
+      const curMs = Math.max(0, Number(cursor && cursor.readMs) || 0);
+      const model = typeof store.getModel === "function" ? store.getModel() : null;
+      const pen = model && Array.isArray(model.allPens) ? model.allPens.find((p) => p.key === k) : null;
+      const hasUnread = Boolean(pen && pen.hasUnread);
+      const syncedEn = (penDomState && penDomState.penKey === k) ? Number(penDomState.lastSyncedEntryNum || 0) : 0;
+      const syncedMs = (penDomState && penDomState.penKey === k) ? Number(penDomState.lastSyncedMsgMs || 0) : 0;
+      if (!hasUnread && curEn <= syncedEn && curMs <= syncedMs) {
+        return false;
+      }
+      const changed = store.markTopicRead(k, curMs || undefined, {
+        maxEntryNum: curEn,
+        readMs: curMs,
+        clampToExplicit: true,
+      });
+      if (penDomState && penDomState.penKey === k) {
+        penDomState.lastSyncedEntryNum = Math.max(syncedEn, curEn);
+        penDomState.lastSyncedMsgMs = Math.max(syncedMs, curMs);
+      }
+      if (changed && actions && typeof actions.markTopicRead === "function") {
+        Promise.resolve(actions.markTopicRead(k, { maxEntryNum: curEn, readMs: curMs })).catch(() => {});
+      }
+      return changed;
+    }
+
+    function scheduleOpenTopicReadSync(penKey, cursor, opts) {
+      const k = String(penKey || "").trim();
+      if (!k || !currentView || (currentView.type !== "topic" && currentView.type !== "pen") || currentView.id !== k) {
+        return false;
+      }
+      const curEn = Math.max(0, Math.floor(Number(cursor && cursor.maxEntryNum) || 0));
+      const curMs = Math.max(0, Number(cursor && cursor.readMs) || 0);
+      if (openReadSyncPending && openReadSyncPending.penKey === k) {
+        openReadSyncPending.maxEntryNum = Math.max(openReadSyncPending.maxEntryNum, curEn);
+        openReadSyncPending.readMs = Math.max(openReadSyncPending.readMs, curMs);
+      } else {
+        openReadSyncPending = { penKey: k, maxEntryNum: curEn, readMs: curMs };
+      }
+      if (opts && opts.immediate) {
+        const snap = openReadSyncPending;
+        cancelOpenReadSyncTimer();
+        return syncOpenTopicReadNow(snap.penKey, snap);
+      }
+      if (openReadSyncTimer) clearTimeout(openReadSyncTimer);
+      openReadSyncTimer = setTimeout(() => {
+        openReadSyncTimer = null;
+        const snap = openReadSyncPending;
+        openReadSyncPending = null;
+        if (!snap || !currentView || (currentView.type !== "topic" && currentView.type !== "pen") || currentView.id !== snap.penKey) {
+          return;
+        }
+        syncOpenTopicReadNow(snap.penKey, snap);
+      }, OPEN_READ_SYNC_DEBOUNCE_MS);
+      return true;
+    }
+
+    function flushOpenTopicReadSync() {
+      const pending = openReadSyncPending;
+      cancelOpenReadSyncTimer();
+      if (!currentView || (currentView.type !== "topic" && currentView.type !== "pen") || !currentView.id) {
+        return false;
+      }
+      const k = currentView.id;
+      let maxEntryNum = 0;
+      let readMs = 0;
+      if (penDomState && penDomState.penKey === k) {
+        maxEntryNum = Math.max(maxEntryNum, Number(penDomState.lastDisplayedEntryNum || 0));
+        readMs = Math.max(readMs, Number(penDomState.lastDisplayedMsgMs || 0));
+      }
+      if (pending && pending.penKey === k) {
+        maxEntryNum = Math.max(maxEntryNum, Number(pending.maxEntryNum || 0));
+        readMs = Math.max(readMs, Number(pending.readMs || 0));
+      }
+      if (maxEntryNum <= 0 && readMs <= 0) {
+        const model = store && typeof store.getModel === "function" ? store.getModel() : null;
+        const pen = model && Array.isArray(model.allPens) ? model.allPens.find((p) => p.key === k) : null;
+        if (!pen || !pen.hasUnread) return false;
+      }
+      return syncOpenTopicReadNow(k, { maxEntryNum, readMs });
+    }
+
     function syncStickToBottomOnScroll() {
       if (selQuotePop?.classList?.contains("is-open")) {
         hideSelectionQuotePop();
@@ -1500,8 +1625,45 @@
         penDomState.syncPendingFloatBar();
       }
       if (Date.now() < programmaticScrollGuard) return;
-      const distFromBottom = Number(bodyEl.scrollHeight || 0) - Number(bodyEl.scrollTop || 0) - Number(bodyEl.clientHeight || 0);
+      const scrollTop = Number(bodyEl.scrollTop || 0);
+      const scrollHeight = Number(bodyEl.scrollHeight || 0);
+      const clientHeight = Number(bodyEl.clientHeight || 0);
+      const distFromBottom = scrollHeight - scrollTop - clientHeight;
       penDomState.stickToBottom = distFromBottom < 48;
+      if (
+        penDomState.stickToBottom
+        && currentView
+        && (currentView.type === "topic" || currentView.type === "pen")
+        && currentView.id === penDomState.penKey
+        && (
+          Number(penDomState.lastDisplayedEntryNum || 0) > Number(penDomState.lastSyncedEntryNum || 0)
+          || Number(penDomState.lastDisplayedMsgMs || 0) > Number(penDomState.lastSyncedMsgMs || 0)
+        )
+      ) {
+        scheduleOpenTopicReadSync(penDomState.penKey, {
+          maxEntryNum: penDomState.lastDisplayedEntryNum,
+          readMs: penDomState.lastDisplayedMsgMs,
+        });
+      }
+      if (
+        scrollHeight > clientHeight + 20
+        && scrollTop <= TOPIC_HISTORY_AUTO_LOAD_PX
+        && !penDomState.stickToBottom
+        && typeof penDomState.scheduleAutoLoadOlder === "function"
+      ) {
+        penDomState.scheduleAutoLoadOlder();
+      }
+    }
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && currentView && (currentView.type === "topic" || currentView.type === "pen") && penDomState && penDomState.penKey === currentView.id && penDomState.stickToBottom) {
+          scheduleOpenTopicReadSync(penDomState.penKey, {
+            maxEntryNum: penDomState.lastDisplayedEntryNum,
+            readMs: penDomState.lastDisplayedMsgMs,
+          });
+        }
+      });
     }
 
     if (bodyEl && typeof bodyEl.addEventListener === "function") {
@@ -2008,6 +2170,8 @@
     }
 
     function close() {
+      // Fallback read-cursor sync for all messages already displayed while the topic drawer was open
+      flushOpenTopicReadSync();
       endResizeDrag(false);
       closePaneStream();
       cleanupBarnSearch();
@@ -2051,6 +2215,8 @@
     }
 
     function open(type, id, opts) {
+      // Flush read-cursor of any previously open topic drawer before switching views
+      flushOpenTopicReadSync();
       endResizeDrag(false);
       closePaneStream();
       cleanupBarnSearch();
@@ -2078,15 +2244,11 @@
           nextOpts.highlightUnreadIds = new Set(prevPen.unreadEntryIds.map((x) => String(x)));
         }
         currentView = { type, id: id || "", opts: nextOpts };
-        if (prevPen) {
-          if (store && typeof store.setOpenTopicKey === "function") {
-            store.setOpenTopicKey(id);
-          }
-          if (store && typeof store.markTopicRead === "function") {
-            store.markTopicRead(id);
-          }
-        } else if (store && typeof store.setOpenTopicKey === "function") {
-          store.setOpenTopicKey("");
+        if (store && typeof store.setOpenTopicKey === "function") {
+          store.setOpenTopicKey(id);
+        }
+        if (prevPen && store && typeof store.markTopicRead === "function") {
+          store.markTopicRead(id);
         }
       } else {
         currentView = { type, id: id || "", opts: nextOpts };
@@ -4132,8 +4294,11 @@
       function buildPendingSig(curPen) {
         const curEntries = Array.isArray(curPen?.entries) ? curPen.entries : [];
         const pIds = activePendingSet(curPen);
+        const curLimit = penDomState && penDomState.penKey === penKey
+          ? penDomState.visibleLimit
+          : TOPIC_INITIAL_VISIBLE_LIMIT;
         const shownIds = new Set(
-          selectShownTopicEntries(curEntries, pIds, 16, sessionResolvedIds)
+          selectShownTopicEntries(curEntries, pIds, curLimit, sessionResolvedIds)
             .map((e) => String(e?.id || "").trim())
             .filter(Boolean)
         );
@@ -4157,8 +4322,11 @@
         const cards = [...(curPen.attentionCards || []), ...(curPen.reviewCards || [])];
         const curEntries = Array.isArray(curPen.entries) ? curPen.entries : [];
         const pIds = activePendingSet(curPen);
+        const curLimit = penDomState && penDomState.penKey === penKey
+          ? penDomState.visibleLimit
+          : TOPIC_INITIAL_VISIBLE_LIMIT;
         const shownEntryIdSet = new Set(
-          selectShownTopicEntries(curEntries, pIds, 16, sessionResolvedIds)
+          selectShownTopicEntries(curEntries, pIds, curLimit, sessionResolvedIds)
             .map((e) => String(e?.id || "").trim())
             .filter(Boolean)
         );
@@ -4287,11 +4455,17 @@
       bodyEl.appendChild(execDetails);
 
       // 3. Main View: Topic Conversation (oldest -> newest at bottom, incremental DOM diff preserving decoded images!)
+      const historyBar = el("div", "history-load-bar hidden");
+      historyBar.hidden = true;
+      historyBar.setAttribute("role", "status");
+      historyBar.setAttribute("aria-live", "polite");
+      bodyEl.appendChild(historyBar);
+
       const feed = el("div", "chat-feed");
       const entries = Array.isArray(pen.entries) ? pen.entries : [];
       const initialPendingMap = activePendingMap(pen);
       const initialPendingIds = new Set(initialPendingMap.keys());
-      const shownEntries = selectShownTopicEntries(entries, initialPendingIds, 16, sessionResolvedIds);
+      const shownEntries = selectShownTopicEntries(entries, initialPendingIds, TOPIC_INITIAL_VISIBLE_LIMIT, sessionResolvedIds);
       const renderedEntryKeys = [];
       const highlightUnreadIds = currentView && currentView.opts && currentView.opts.highlightUnreadIds instanceof Set
         ? currentView.opts.highlightUnreadIds
@@ -4479,11 +4653,210 @@
         }, 650);
       });
 
+      let autoLoadOlderTimer = null;
+      let lastHistoryBarSig = "";
+
+      function clearAutoLoadOlderTimer() {
+        if (autoLoadOlderTimer) {
+          clearTimeout(autoLoadOlderTimer);
+          autoLoadOlderTimer = null;
+        }
+      }
+
+      function resolveHistoryStatus(curPen) {
+        const curEntries = Array.isArray(curPen?.entries) ? curPen.entries : [];
+        const shownCount = penDomState && penDomState.penKey === penKey
+          ? penDomState.renderedEntryKeys.length
+          : renderedEntryKeys.length;
+        const bufferedOlderCount = Math.max(0, curEntries.length - shownCount);
+        const histState = (store && typeof store.getTopicHistoryState === "function")
+          ? store.getTopicHistoryState(penKey)
+          : null;
+        const canFetchRemote = Boolean(
+          !curPen?.isTimerOnly
+          && actions
+          && typeof actions.fetchTopicOlderHistory === "function"
+        );
+        const remoteHasMore = Boolean(canFetchRemote && histState && histState.hasMore);
+        const hasMore = bufferedOlderCount > 0 || remoteHasMore;
+        const isLoading = Boolean(penDomState && penDomState.penKey === penKey && penDomState.historyLoading);
+        const errText = (penDomState && penDomState.penKey === penKey && penDomState.historyError) ? String(penDomState.historyError) : "";
+        const visible = curEntries.length > 0 || hasMore || isLoading || Boolean(errText);
+        return {
+          visible,
+          hasMore,
+          bufferedOlderCount,
+          remoteHasMore,
+          histState,
+          isLoading,
+          errText,
+          totalLoaded: curEntries.length,
+          shownCount,
+        };
+      }
+
+      function syncHistoryBar(curPen) {
+        if (!historyBar) return;
+        const targetPen = curPen || resolvePenForView(
+          store && typeof store.getModel === "function" ? store.getModel() : model,
+          penKey,
+          currentView && currentView.id === penKey ? currentView.opts : null
+        ) || pen;
+        const st = resolveHistoryStatus(targetPen);
+        const mode = !st.visible ? "hidden" : st.isLoading ? "loading" : st.errText ? "error" : st.hasMore ? "more" : "done";
+        const sig = `${mode}:${st.errText}`;
+        if (sig === lastHistoryBarSig) return;
+        lastHistoryBarSig = sig;
+        if (mode === "hidden") {
+          historyBar.classList.add("hidden");
+          historyBar.hidden = true;
+          historyBar.dataset.state = "hidden";
+          historyBar.replaceChildren();
+          return;
+        }
+        historyBar.classList.remove("hidden");
+        historyBar.hidden = false;
+        historyBar.dataset.state = mode;
+        historyBar.replaceChildren();
+        if (mode === "loading") {
+          const btn = el("button", "history-load-btn is-loading", "正在加载更早历史…");
+          btn.type = "button";
+          btn.disabled = true;
+          btn.setAttribute("aria-busy", "true");
+          historyBar.appendChild(btn);
+        } else if (mode === "error") {
+          const btn = el("button", "history-load-btn is-error", "加载更早历史失败，点击重试");
+          btn.type = "button";
+          btn.title = st.errText;
+          btn.addEventListener("click", () => { loadOlderHistory({ fromUserClick: true }); });
+          historyBar.appendChild(btn);
+        } else if (mode === "more") {
+          const btn = el("button", "history-load-btn", "加载更早历史");
+          btn.type = "button";
+          btn.addEventListener("click", () => { loadOlderHistory({ fromUserClick: true }); });
+          historyBar.appendChild(btn);
+        } else {
+          const doneEl = el("span", "history-load-done", "已加载全部历史");
+          historyBar.appendChild(doneEl);
+        }
+      }
+
+      async function loadOlderHistory(opts) {
+        if (!penDomState || penDomState.penKey !== penKey) return false;
+        if (penDomState.historyLoading) return false;
+        clearAutoLoadOlderTimer();
+
+        const curModel = store && typeof store.getModel === "function" ? store.getModel() : model;
+        const curPen = resolvePenForView(curModel, penKey, currentView && currentView.id === penKey ? currentView.opts : null) || pen;
+        const st = resolveHistoryStatus(curPen);
+        if (!st.hasMore) {
+          syncHistoryBar(curPen);
+          return false;
+        }
+
+        penDomState.stickToBottom = false;
+        penDomState.hasExpandedHistory = true;
+        penDomState.historyError = "";
+
+        // Path A: Instant local reveal when store already holds older hydrated entries (e.g. from /api/super/topics/view)
+        if (st.bufferedOlderCount > 0) {
+          penDomState.pendingPrependAnchor = {
+            scrollHeight: Number(bodyEl.scrollHeight || 0),
+            scrollTop: Number(bodyEl.scrollTop || 0),
+          };
+          penDomState.visibleLimit = Math.max(penDomState.visibleLimit, st.shownCount) + TOPIC_HISTORY_PAGE_SIZE;
+          updatePenIncremental(curModel, penKey, { anchorPrepend: true });
+          return true;
+        }
+
+        // Path B: Remote paginated fetch via Collie Hub /api/super/earlier
+        if (!actions || typeof actions.fetchTopicOlderHistory !== "function") {
+          syncHistoryBar(curPen);
+          return false;
+        }
+        const cursor = String((st.histState && (st.histState.nextBefore || st.histState.oldestEntryId)) || "").trim();
+        if (!cursor) {
+          if (store && typeof store.prependTopicHistoryEntries === "function") {
+            store.prependTopicHistoryEntries(penKey, [], { hasMore: false, nextBefore: "" });
+          }
+          syncHistoryBar(curPen);
+          return false;
+        }
+
+        penDomState.historyLoading = true;
+        syncHistoryBar(curPen);
+        try {
+          const res = await actions.fetchTopicOlderHistory(curPen.title, {
+            before: cursor,
+            limit: TOPIC_HISTORY_PAGE_SIZE,
+            rootId: curPen.rootId || "",
+            isFreePasture: Boolean(curPen.isFreePasture),
+          });
+          if (!penDomState || penDomState.penKey !== penKey || !currentView || (currentView.type !== "topic" && currentView.type !== "pen") || currentView.id !== penKey) {
+            return false;
+          }
+          const fetched = Array.isArray(res?.entries) ? res.entries : [];
+          let nextHasMore = Boolean(res?.hasMore);
+          if (fetched.length === 0 && nextHasMore && st.histState && st.histState.knownTotalCount > 0 && st.totalLoaded >= st.histState.knownTotalCount) {
+            nextHasMore = false;
+          }
+          penDomState.historyLoading = false;
+          penDomState.historyError = "";
+
+          // Capture scroll anchor & expand visibleLimit BEFORE store.prependTopicHistoryEntries
+          // because store.recompute() may synchronously trigger updatePenIncremental via subscribers!
+          penDomState.pendingPrependAnchor = {
+            scrollHeight: Number(bodyEl.scrollHeight || 0),
+            scrollTop: Number(bodyEl.scrollTop || 0),
+          };
+          if (fetched.length > 0) {
+            penDomState.visibleLimit = Math.max(penDomState.visibleLimit, st.shownCount) + fetched.length;
+          }
+          if (store && typeof store.prependTopicHistoryEntries === "function") {
+            store.prependTopicHistoryEntries(penKey, fetched, {
+              hasMore: nextHasMore,
+              nextBefore: String(res?.nextBefore || cursor),
+              oldestId: String(res?.oldestId || cursor),
+            });
+          }
+          const latestModel = store && typeof store.getModel === "function" ? store.getModel() : curModel;
+          updatePenIncremental(latestModel, penKey, { anchorPrepend: true });
+          return fetched.length > 0;
+        } catch (err) {
+          if (!penDomState || penDomState.penKey !== penKey) return false;
+          penDomState.historyLoading = false;
+          penDomState.pendingPrependAnchor = null;
+          penDomState.historyError = err?.message || "加载失败";
+          syncHistoryBar(curPen);
+          return false;
+        }
+      }
+
+      function scheduleAutoLoadOlder() {
+        if (!penDomState || penDomState.penKey !== penKey) return;
+        if (penDomState.historyLoading || penDomState.historyError) return;
+        const curModel = store && typeof store.getModel === "function" ? store.getModel() : model;
+        const curPen = resolvePenForView(curModel, penKey, currentView && currentView.id === penKey ? currentView.opts : null) || pen;
+        const st = resolveHistoryStatus(curPen);
+        if (!st.hasMore) return;
+        if (autoLoadOlderTimer) return;
+        autoLoadOlderTimer = setTimeout(() => {
+          autoLoadOlderTimer = null;
+          if (!penDomState || penDomState.penKey !== penKey || penDomState.historyLoading) return;
+          if (Number(bodyEl.scrollTop || 0) <= TOPIC_HISTORY_AUTO_LOAD_PX && !penDomState.stickToBottom) {
+            loadOlderHistory({ fromScroll: true });
+          }
+        }, TOPIC_HISTORY_AUTO_DEBOUNCE_MS);
+      }
+
       const pendingSig = buildPendingSig(pen);
       const pendingCardIds = new Set([...(pen.attentionCards || []), ...(pen.reviewCards || [])].map((c) => String(c.id || "")));
+      const initialLatestId = entries.length ? String(entries[entries.length - 1]?.id || entries[entries.length - 1]?.at || "") : "";
+      const initialDisplayed = extractDisplayedTopicCursor(pen, shownEntries);
       penDomState = {
         penKey,
         stateBadge,
+        historyBar,
         feed,
         pendingWrap,
         pendingFloatBar,
@@ -4491,6 +4864,17 @@
         renderedEntryKeys,
         pendingSig,
         pendingCardIds,
+        visibleLimit: TOPIC_INITIAL_VISIBLE_LIMIT,
+        hasExpandedHistory: false,
+        lastTotalEntries: entries.length,
+        lastLatestEntryKey: initialLatestId,
+        lastDisplayedEntryNum: initialDisplayed.maxEntryNum,
+        lastDisplayedMsgMs: initialDisplayed.readMs,
+        lastSyncedEntryNum: pen.hasUnread ? 0 : initialDisplayed.maxEntryNum,
+        lastSyncedMsgMs: pen.hasUnread ? 0 : initialDisplayed.readMs,
+        historyLoading: false,
+        historyError: "",
+        pendingPrependAnchor: null,
         stickToBottom: true,
         lastSubText: subParts.join(" · "),
         lastStateCls: "badge " + (pen.state || ""),
@@ -4502,6 +4886,9 @@
         buildPendingSig,
         buildTopicPendingCards,
         syncPendingFloatBar,
+        syncHistoryBar,
+        loadOlderHistory,
+        scheduleAutoLoadOlder,
         onScrollEnd: () => {
           if (!locatingEntryId) return;
           clearPendingFloatTimer();
@@ -4511,12 +4898,17 @@
         },
         cleanupPendingFloat: () => {
           clearPendingFloatTimer();
+          clearAutoLoadOlderTimer();
           locatingEntryId = "";
           locatingUntil = 0;
         },
       };
+      syncHistoryBar(pen);
       // Auto-scroll to bottom so latest message & inline pending decision are immediately visible!
       scrollBodyToBottom({ settle: true });
+      if (pen.hasUnread) {
+        scheduleOpenTopicReadSync(penKey, initialDisplayed);
+      }
 
       // 4. Sticky Footer Multi-line Auto-Growing Composer with Native Image Paste / Drag-Drop / File Picker + Selection Quote Bar
       footEl.classList.remove("hidden");
@@ -6050,12 +6442,13 @@
       }
     }
 
-    function updatePenIncremental(model, penKey) {
+    function updatePenIncremental(model, penKey, opts) {
       if (!penDomState || penDomState.penKey !== penKey) return;
       const pen = resolvePenForView(model, penKey, currentView && currentView.id === penKey ? currentView.opts : null);
       if (!pen) return;
       const s = global.ColliePastureStore;
       const curPetName = getPetName(model);
+      const cfg = opts || {};
 
       // 1. Update header subtitle & badge ONLY when changed
       const msgEntries = Array.isArray(pen.entries) ? pen.entries : [];
@@ -6090,11 +6483,35 @@
       }
 
       // 2. Incrementally diff chat messages by entryKey (preserves existing DOM, inline 「补充一句」 draft, composer draft, scroll & unread pulse!)
-      const wasNearBottom = Boolean(penDomState.stickToBottom)
-        || (Number(bodyEl.scrollHeight || 0) - Number(bodyEl.scrollTop || 0) - Number(bodyEl.clientHeight || 0)) < 48;
+      const prependAnchor = penDomState.pendingPrependAnchor || (cfg.anchorPrepend ? {
+        scrollHeight: Number(bodyEl.scrollHeight || 0),
+        scrollTop: Number(bodyEl.scrollTop || 0),
+      } : null);
+      penDomState.pendingPrependAnchor = null;
+
+      const wasNearBottom = !prependAnchor && (
+        Boolean(penDomState.stickToBottom)
+        || (Number(bodyEl.scrollHeight || 0) - Number(bodyEl.scrollTop || 0) - Number(bodyEl.clientHeight || 0)) < 48
+      );
+
+      // Preserve already-loaded older history when new SSE/polling messages arrive at the tail!
+      const nextLatestKey = msgEntries.length ? String(msgEntries[msgEntries.length - 1]?.id || msgEntries[msgEntries.length - 1]?.at || "") : "";
+      if (!prependAnchor && (penDomState.hasExpandedHistory || !wasNearBottom) && nextLatestKey && penDomState.lastLatestEntryKey && nextLatestKey !== penDomState.lastLatestEntryKey) {
+        const prevIdx = msgEntries.findIndex((e) => String(e?.id || e?.at || "") === penDomState.lastLatestEntryKey);
+        if (prevIdx >= 0) {
+          const tailAdded = msgEntries.length - 1 - prevIdx;
+          if (tailAdded > 0) {
+            penDomState.visibleLimit = (Number(penDomState.visibleLimit) || TOPIC_INITIAL_VISIBLE_LIMIT) + tailAdded;
+          }
+        }
+      }
+      penDomState.lastTotalEntries = msgEntries.length;
+      if (nextLatestKey) penDomState.lastLatestEntryKey = nextLatestKey;
+
       const curPendingMap = penDomState.activePendingMap(pen);
       const curPendingIds = new Set(curPendingMap.keys());
-      const shownEntries = selectShownTopicEntries(msgEntries, curPendingIds, 16, penDomState.sessionResolvedIds);
+      const curLimit = Number(penDomState.visibleLimit) || TOPIC_INITIAL_VISIBLE_LIMIT;
+      const shownEntries = selectShownTopicEntries(msgEntries, curPendingIds, curLimit, penDomState.sessionResolvedIds);
       const nextKeys = shownEntries.map((e, idx) => penDomState.buildEntryKey(e, idx, msgEntries, curPendingIds, curPendingMap));
       const keysChanged =
         nextKeys.length !== penDomState.renderedEntryKeys.length ||
@@ -6136,6 +6553,19 @@
         penDomState.renderedEntryKeys = nextKeys;
       }
 
+      if (typeof penDomState.syncHistoryBar === "function") {
+        penDomState.syncHistoryBar(pen);
+      }
+
+      // Compensate scrollTop by exact scrollHeight delta when prepending older history
+      // so the message the user is reading stays pinned in place without jumping!
+      if (prependAnchor && bodyEl) {
+        const nextScrollHeight = Number(bodyEl.scrollHeight || 0);
+        const delta = nextScrollHeight - prependAnchor.scrollHeight;
+        programmaticScrollGuard = Date.now() + 260;
+        bodyEl.scrollTop = Math.max(0, prependAnchor.scrollTop + delta);
+      }
+
       // 3. Incrementally update orphan pending fallback container (empty whenever original message is in feed)
       const allPendingCards = [...(pen.attentionCards || []), ...(pen.reviewCards || [])];
       const nextPendingSig = penDomState.buildPendingSig(pen);
@@ -6165,9 +6595,27 @@
         }
       }
 
-      if ((appendedNew && wasNearBottom) || pendingAdded || (pendingUpdated && wasNearBottom) || (keysChanged && wasNearBottom)) {
+      if (!prependAnchor && ((appendedNew && wasNearBottom) || (pendingAdded && wasNearBottom) || (pendingUpdated && wasNearBottom) || (keysChanged && wasNearBottom))) {
         reposition();
         scrollBodyToBottom({ settle: true });
+      }
+      // Track latest displayed entry in the open drawer & auto-advance read_cursor (debounced) when viewing new arrivals
+      const displayedCursor = extractDisplayedTopicCursor(pen, shownEntries);
+      const prevDisplayedEn = Number(penDomState.lastDisplayedEntryNum || 0);
+      const prevDisplayedMs = Number(penDomState.lastDisplayedMsgMs || 0);
+      penDomState.lastDisplayedEntryNum = Math.max(prevDisplayedEn, displayedCursor.maxEntryNum);
+      penDomState.lastDisplayedMsgMs = Math.max(prevDisplayedMs, displayedCursor.readMs);
+      const hasNewerDisplayed = (
+        penDomState.lastDisplayedEntryNum > Number(penDomState.lastSyncedEntryNum || 0)
+        || penDomState.lastDisplayedMsgMs > Number(penDomState.lastSyncedMsgMs || 0)
+        || Boolean(pen.hasUnread)
+      );
+      const pageVisible = (typeof document === "undefined" || !document.hidden);
+      if (!prependAnchor && hasNewerDisplayed && pageVisible && (wasNearBottom || penDomState.stickToBottom)) {
+        scheduleOpenTopicReadSync(penKey, {
+          maxEntryNum: penDomState.lastDisplayedEntryNum,
+          readMs: penDomState.lastDisplayedMsgMs,
+        });
       }
       if (typeof penDomState.syncPendingFloatBar === "function") {
         penDomState.syncPendingFloatBar();
@@ -6209,6 +6657,7 @@
       toggleWide,
       setPopoverWidth,
       scrollToBottom: () => scrollBodyToBottom({ settle: true }),
+      loadOlderHistory: () => (penDomState && typeof penDomState.loadOlderHistory === "function" ? penDomState.loadOlderHistory({ fromApi: true }) : Promise.resolve(false)),
       isWide: () => {
         const { viewW } = getStageMetrics();
         return Boolean(currentView && isWidenableViewType(currentView.type) && resolvePopoverWidth(widthPref, viewW).isExpanded);

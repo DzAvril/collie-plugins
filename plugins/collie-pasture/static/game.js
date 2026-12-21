@@ -54,30 +54,31 @@
     passCooldownSec: 0.75,
   });
 
+  const WORLD_SCALE = 1.45;
+  const WORLD_W = 2784;
+  const WORLD_H = 1566;
+  const WORLD_CENTER_X = WORLD_W / 2;
+
   const ARENA_BOUNDS = Object.freeze({
-    minX: 235,
-    maxX: 1705,
-    minY: 472,
-    maxY: 942,
+    minX: 160,
+    maxX: 2620,
+    minY: 640,
+    maxY: 1470,
   });
 
-  // Right-hand barn / bamboo courtyard / village gate entrance zone (aligned across all 3 backdrops)
+  // Right-hand barn / bamboo courtyard / village gate / portal entrance zone (aligned across all skins in 2x world)
   const GOAL_ZONE = Object.freeze({
-    cx: 1656,
-    cy: 626,
-    rx: 94,
-    ry: 74,
-    funnelX: 1525,
-    bannerX: 1680,
-    bannerY: 476,
+    cx: 2401,
+    cy: 908,
+    rx: 136,
+    ry: 107,
+    funnelX: 2211,
+    bannerX: 2436,
+    bannerY: 690,
   });
 
-  // Soft keep-out boxes so player & sheep glide smoothly around top-left barn/trough without clipping
-  const ARENA_OBSTACLES = Object.freeze([
-    Object.freeze({ kind: "rect", x: 200, y: 460, w: 280, h: 196 }), // Left trough / table
-    Object.freeze({ kind: "rect", x: 235, y: 450, w: 505, h: 72 }),  // Upper-left barn front edge
-    Object.freeze({ kind: "rect", x: 1245, y: 455, w: 265, h: 74 }), // Windmill rock base
-  ]);
+  // Open wide-ground arena across all 4 wide maps (no invisible legacy static-landmark boxes)
+  const ARENA_OBSTACLES = Object.freeze([]);
 
   const SHEEP_TYPES = Object.freeze({
     normal: Object.freeze({
@@ -830,8 +831,8 @@
     let liveSyncedOnce = false;
     const caughtByType = { normal: 0, agile: 0, nap: 0 };
 
-    const startX = Number.isFinite(cfg.startX) ? cfg.startX : 780;
-    const startY = Number.isFinite(cfg.startY) ? cfg.startY : 725;
+    const startX = Number.isFinite(cfg.startX) ? cfg.startX : 1130;
+    const startY = Number.isFinite(cfg.startY) ? cfg.startY : 1140;
     const startSafe = resolveArenaPoint(startX, startY, 26, false);
 
     const player = {
@@ -878,7 +879,7 @@
       if (global.ColliePastureLayout && typeof global.ColliePastureLayout.depthScale === "function") {
         return global.ColliePastureLayout.depthScale(y);
       }
-      return clamp((Number(y) - 140) / (835 - 140), 0.50, 1.15);
+      return clamp((Number(y) - 203) / (1211 - 203), 0.50, 1.15);
     }
 
     function resolveRealSheepCharacter(topicKey) {
@@ -912,26 +913,26 @@
     function spawnOneSheep(kind, slotHint, usedIds) {
       const spec = SHEEP_TYPES[kind] || SHEEP_TYPES.normal;
       // Pick spawn position well clear of the right-hand goal zone and player
-      let sx = 640;
-      let sy = 700;
+      let sx = 980;
+      let sy = 1120;
       for (let attempt = 0; attempt < 18; attempt++) {
         const candX = slotHint && attempt === 0
           ? slotHint.x
-          : (480 + rng() * 880);
+          : (760 + rng() * 1240);
         const candY = slotHint && attempt === 0
           ? slotHint.y
-          : (535 + rng() * 355);
+          : (945 + rng() * 420);
         const safe = resolveArenaPoint(candX, candY, 34, false);
         const distGoal = Math.hypot(safe.x - GOAL_ZONE.cx, safe.y - GOAL_ZONE.cy);
         const distPlayer = Math.hypot(safe.x - player.x, safe.y - player.y);
         let overlap = false;
         for (let i = 0; i < sheep.length; i++) {
-          if (Math.hypot(safe.x - sheep[i].x, safe.y - sheep[i].y) < 92) {
+          if (Math.hypot(safe.x - sheep[i].x, safe.y - sheep[i].y) < 120) {
             overlap = true;
             break;
           }
         }
-        if (distGoal > 260 && (distPlayer > 140 || attempt > 8) && !overlap) {
+        if (distGoal > 340 && (distPlayer > 170 || attempt > 8) && !overlap) {
           sx = safe.x;
           sy = safe.y;
           break;
@@ -959,7 +960,7 @@
         y: sy,
         vx: 0,
         vy: 0,
-        dir: sx > 960 ? "SW" : "SE",
+        dir: sx > WORLD_CENTER_X ? "SW" : "SE",
         gaitPhase: rng() * 4,
         phase: rng() * Math.PI * 2,
         asleep: isNap,
@@ -979,7 +980,7 @@
     function createRealTopicSheep(ls) {
       const kind = mapTopicStateToKind(ls.state);
       const spec = SHEEP_TYPES[kind] || SHEEP_TYPES.normal;
-      const safe = resolveArenaPoint(Number(ls.x || 900), Number(ls.y || 720), 28, false);
+      const safe = resolveArenaPoint(Number(ls.x || 1380), Number(ls.y || 1150), 28, false);
       // Avoid instant zero-frame auto-capture if a real sheep happens to sit right inside the pen zone
       if (isInsideGoalZone(safe.x, safe.y, GOAL_ZONE)) {
         safe.x = Math.min(safe.x, GOAL_ZONE.funnelX - 65);
@@ -1005,7 +1006,7 @@
         y: safe.y,
         vx: 0,
         vy: 0,
-        dir: ls.dir || (safe.x > 960 ? "SW" : "SE"),
+        dir: ls.dir || (safe.x > WORLD_CENTER_X ? "SW" : "SE"),
         gaitPhase: rng() * 4,
         phase: Number.isFinite(ls.phase) ? ls.phase : rng() * Math.PI * 2,
         asleep: kind === "nap",
@@ -1146,12 +1147,12 @@
 
       // Deterministic pleasant initial spread for Wave 1 so first frame looks balanced & inviting
       const wave1Slots = [
-        { x: 980, y: 635 },
-        { x: 1120, y: 765 },
-        { x: 920, y: 830 },
-        { x: 1265, y: 685 },
-        { x: 1095, y: 565 },
-        { x: 645, y: 840 },
+        { x: 1360, y: 1055 },
+        { x: 1620, y: 1185 },
+        { x: 1260, y: 1280 },
+        { x: 1860, y: 1120 },
+        { x: 1520, y: 970 },
+        { x: 920,  y: 1295 },
       ];
       const usedIds = new Set(sheep.map((s) => s.characterId));
       for (let i = 0; i < kinds.length; i++) {
@@ -1379,7 +1380,7 @@
       );
       addSparkleBurst(GOAL_ZONE.cx - 18, GOAL_ZONE.cy - 18, spec.color, 9);
 
-      triggerSoundEvent(sound, "score", "playSheepBaa", { force: true });
+      triggerSoundEvent(sound, "score", "playSheepBaa", { force: true, combo });
       recordDailyProgress({ addCaught: 1, herdingScore: score }, storage);
 
       // Temporarily hide penned sheep inside the pen; they joyfully run back out after a short cooldown or next wave!
@@ -2123,8 +2124,8 @@
         const tw = ctx.measureText(waveBannerText).width;
         const bw = tw + 36;
         const bh = 36;
-        const bx = 960 - bw / 2;
-        const by = 112;
+        const bx = WORLD_CENTER_X - bw / 2;
+        const by = Math.round(112 * WORLD_SCALE);
         ctx.fillStyle = isNight ? "rgba(18, 28, 42, 0.88)" : "rgba(255, 252, 244, 0.94)";
         ctx.strokeStyle = theme.goalRingColor;
         ctx.lineWidth = 2;
@@ -2134,7 +2135,7 @@
         ctx.fillStyle = isNight ? "#f4f8ff" : "#1f2a24";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(waveBannerText, 960, by + bh / 2 + 0.5);
+        ctx.fillText(waveBannerText, WORLD_CENTER_X, by + bh / 2 + 0.5);
         ctx.restore();
       }
     }
@@ -2320,8 +2321,8 @@
     let isNewBest = false;
     let lastHudSig = "";
 
-    const startX = Number.isFinite(cfg.startX) ? cfg.startX : 878;
-    const startY = Number.isFinite(cfg.startY) ? cfg.startY : 670;
+    const startX = Number.isFinite(cfg.startX) ? cfg.startX : 1325;
+    const startY = Number.isFinite(cfg.startY) ? cfg.startY : 1140;
 
     const player = {
       x: startX,
@@ -2355,9 +2356,9 @@
 
     // Fallback playful sheep used when real pasture has fewer than LEAPFROG_MIN_SHEEP (0-2) active topic sheep
     const DEFAULT_PRACTICE_SHEEP = [
-      { key: "__practice_1", title: "贪玩小羊 A", x: 740, y: 780, scale: 0.92, dir: "SE", isPractice: true },
-      { key: "__practice_2", title: "贪玩小羊 B", x: 1060, y: 760, scale: 0.90, dir: "SW", isPractice: true },
-      { key: "__practice_3", title: "贪玩小羊 C", x: 1320, y: 700, scale: 0.82, dir: "SW", isPractice: true },
+      { key: "__practice_1", title: "贪玩小羊 A", x: 1080, y: 1220, scale: 0.92, dir: "SE", isPractice: true },
+      { key: "__practice_2", title: "贪玩小羊 B", x: 1520, y: 1185, scale: 0.90, dir: "SW", isPractice: true },
+      { key: "__practice_3", title: "贪玩小羊 C", x: 1920, y: 1130, scale: 0.82, dir: "SW", isPractice: true },
     ];
     function getPracticeSheepTemplates() {
       const theme = getGameTheme(LEAPFROG_GAME_ID, skinId);
@@ -2388,7 +2389,7 @@
     }
 
     function createRoamingSheepEntry(src, isReal) {
-      const safe = resolveArenaPoint(Number(src.x || 900), Number(src.y || 740), 26, false);
+      const safe = resolveArenaPoint(Number(src.x || 1380), Number(src.y || 1160), 26, false);
       const spd = pickRoamSpeed(src.state, !isReal);
       const ang = rng() * Math.PI * 2;
       const vx = Math.cos(ang) * spd * 0.72;
@@ -2577,7 +2578,7 @@
       if (global.ColliePastureLayout && typeof global.ColliePastureLayout.depthScale === "function") {
         return global.ColliePastureLayout.depthScale(y);
       }
-      return clamp((Number(y) - 140) / (835 - 140), 0.50, 1.15);
+      return clamp((Number(y) - 203) / (1211 - 203), 0.50, 1.15);
     }
 
     function addDustPuff(x, y, count, color) {
@@ -2784,7 +2785,7 @@
       });
       addStarBurst(sheepOb.x, sheepOb.y - 54, 8, "#ffd447");
 
-      triggerSoundEvent(sound, "score", "playSheepBaa", { force: true });
+      triggerSoundEvent(sound, "score", "playSheepBaa", { force: true, combo });
       emitHud(true);
       return { gain, combo, jumps };
     }
@@ -3543,7 +3544,7 @@
     }
 
     const singleSide = rng() < 0.5 ? 1 : -1;
-    const laneYs = [535, 595, 655, 718, 780, 842, 895];
+    const laneYs = [690, 810, 930, 1050, 1170, 1290, 1410];
     let spawnClock = 0.22;
     let feintsLeft = spec.feintMax > 0 ? randInt(1, spec.feintMax) : 0;
     const runners = [];
@@ -3552,8 +3553,8 @@
       const isDecoy = roles[i];
       const side = spec.twoWay ? (rng() < 0.5 ? 1 : -1) : singleSide; // 1 = L->R, -1 = R->L
       const laneIdx = (i + Math.floor(rng() * 3)) % laneYs.length;
-      const baseY = clamp(laneYs[laneIdx] + (rng() - 0.5) * 44, 512, 916);
-      const speed = spec.speedMin + rng() * (spec.speedMax - spec.speedMin);
+      const baseY = clamp(laneYs[laneIdx] + (rng() - 0.5) * 48, 640, 1465);
+      const speed = (spec.speedMin + rng() * (spec.speedMax - spec.speedMin)) * WORLD_SCALE;
       const hopAmp = rng() < spec.hopChance ? (18 + rng() * 24) : 0;
       const hopFreq = 3.2 + rng() * 2.4;
 
@@ -3561,14 +3562,14 @@
       let feintAtX = null;
       let feintDur = 0;
       if (feintsLeft > 0 && !isDecoy && i > 0 && i < total - 1 && rng() < 0.28) {
-        feintAtX = 720 + rng() * 480;
+        feintAtX = (0.375 + rng() * 0.25) * WORLD_W;
         feintDur = 0.42 + rng() * 0.22;
         feintsLeft -= 1;
       }
 
       const charInfo = (!isDecoy && cast.length > 0) ? cast[i % cast.length] : null;
-      const startX = side === 1 ? -96 : 2016;
-      const exitX = side === 1 ? 2024 : -104;
+      const startX = side === 1 ? -120 : (WORLD_W + 120);
+      const exitX = side === 1 ? (WORLD_W + 130) : -130;
 
       runners.push({
         id: `cnt_r${r}_${i + 1}`,
@@ -3654,7 +3655,7 @@
       if (global.ColliePastureLayout && typeof global.ColliePastureLayout.depthScale === "function") {
         return global.ColliePastureLayout.depthScale(y);
       }
-      return clamp((Number(y) - 140) / (835 - 140), 0.50, 1.15);
+      return clamp((Number(y) - 203) / (1211 - 203), 0.50, 1.15);
     }
 
     function addDustPuff(x, y, count, color) {
@@ -3864,10 +3865,10 @@
       phaseTimer = revealDurationSec;
 
       if (evalRes.grade === "perfect") {
-        addStarBurst(960, 480, 12, "#ffd447");
-        triggerSoundEvent(sound, "score", "playSheepBaa", { force: true });
+        addStarBurst(WORLD_CENTER_X, Math.round(480 * WORLD_SCALE), 12, "#ffd447");
+        triggerSoundEvent(sound, "score", "playSheepBaa", { force: true, combo });
       } else if (evalRes.grade === "close") {
-        addStarBurst(960, 500, 6, "#f5a623");
+        addStarBurst(WORLD_CENTER_X, Math.round(500 * WORLD_SCALE), 6, "#f5a623");
         triggerSoundEvent(sound, "sheep", "playPet", { force: true });
       } else {
         triggerSoundEvent(sound, "tumble", "playDogBark", { force: true });
@@ -4341,8 +4342,8 @@
         const hintText = theme.decoyHint || `混入队伍的${theme.decoyLabel || "干扰角色"}不计入真羊！`;
 
         ctx.save();
-        const cx = 960;
-        const cy = 365;
+        const cx = WORLD_CENTER_X;
+        const cy = Math.round(365 * WORLD_SCALE);
         const bw = 460;
         const bh = 166;
         ctx.fillStyle = isNight ? "rgba(16, 26, 42, 0.88)" : "rgba(255, 253, 246, 0.94)";
@@ -4369,8 +4370,8 @@
       } else if (phase === "running") {
         // Compact non-intrusive banner at upper meadow while stampede crosses
         ctx.save();
-        const cx = 960;
-        const cy = 152;
+        const cx = WORLD_CENTER_X;
+        const cy = Math.round(152 * WORLD_SCALE);
         const label = `第 ${round} / ${totalRounds} 轮 · 盯紧奔跑真羊（不算${theme.decoyLabel || "干扰角色"}）`;
         ctx.font = `700 15px ${FONT_SANS}`;
         const tw = ctx.measureText(label).width;

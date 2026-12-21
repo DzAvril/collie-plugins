@@ -211,6 +211,7 @@
     const CreaturesMod = global.ColliePastureCreatures;
     const LayoutMod = global.ColliePastureLayout;
 
+    const WORLD_SCALE = Number(LayoutMod.WORLD_SCALE) || (LayoutMod.WORLD_W / 1920);
     const camera = CameraMod.createCamera({ worldW: LayoutMod.WORLD_W, worldH: LayoutMod.WORLD_H });
     const weather = WeatherMod.createWeatherEngine("auto");
 
@@ -349,8 +350,8 @@
 
     const WORLD_CACHE_W = 1344;
     const WORLD_CACHE_H = 756;
-    const SKY_OCCLUSION_MASK_H = 280; // Native height of backdrop-fg-mask-*.webp (280/756 = 400/1080 world height)
-    const SKY_OCCLUSION_WORLD_H = 400;
+    const SKY_OCCLUSION_MASK_H = 280; // Native height of backdrop-fg-mask-*.webp (280/756 = 0.3704 of world height)
+    const SKY_OCCLUSION_WORLD_H = Math.round(LayoutMod.WORLD_H * (SKY_OCCLUSION_MASK_H / WORLD_CACHE_H));
     const worldBackdropCache = typeof document !== "undefined" ? document.createElement("canvas") : null;
     const worldBackdropCacheCtx = worldBackdropCache ? worldBackdropCache.getContext("2d") : null;
     if (worldBackdropCache) {
@@ -641,8 +642,8 @@
 
     function buildTreeCanopySprites(bgImg) {
       if (typeof document === "undefined" || !bgImg || !bgImg.naturalWidth) return null;
-      const sxScale = bgImg.naturalWidth / LayoutMod.WORLD_W;
-      const syScale = bgImg.naturalHeight / LayoutMod.WORLD_H;
+      const sxScale = bgImg.naturalWidth / 1920;
+      const syScale = bgImg.naturalHeight / 1080;
       const list = [];
       for (let i = 0; i < TREE_CANOPIES.length; i++) {
         const c = TREE_CANOPIES[i];
@@ -1365,6 +1366,29 @@
       return (cfg && cfg.scene) || null;
     }
 
+    function getActiveLandmarks() {
+      const lmOverride = getSkinScene()?.landmarks;
+      if (lmOverride && typeof LayoutMod.resolveLandmarks === "function") {
+        const resolved = LayoutMod.resolveLandmarks(lmOverride);
+        return {
+          silo: resolved.silo,
+          trough: resolved.trough,
+          windmill: resolved.windmill,
+          barn: resolved.barn,
+          mailbox: layout?.mailbox
+            ? { ...layout.mailbox, ...resolved.mailbox }
+            : resolved.mailbox,
+        };
+      }
+      return {
+        silo: layout?.silo || LayoutMod.LANDMARKS.silo,
+        trough: layout?.trough || LayoutMod.LANDMARKS.trough,
+        windmill: layout?.windmill || LayoutMod.LANDMARKS.windmill,
+        barn: layout?.barn || LayoutMod.LANDMARKS.barn,
+        mailbox: layout?.mailbox || LayoutMod.LANDMARKS.mailbox,
+      };
+    }
+
     function setSkin(nextSkinId, opts) {
       const resolved = SpritesMod && typeof SpritesMod.resolveSkinId === "function"
         ? SpritesMod.resolveSkinId(nextSkinId)
@@ -1505,10 +1529,11 @@
         ? SpritesMod.getSkinBubble(skinId, "rally")
         : "吹哨集合！";
       entityBubbles.set("collie", { text: rallyText, until: animClock + 3.5, accent: "#e3952a" });
+      const activeLm = getActiveLandmarks();
       const rallyObstacles = layout ? [
-        { x: layout.mailbox.footX, y: layout.mailbox.footY + 12, rx: 126, ry: 84 },
-        { x: layout.trough.badgeX, y: layout.trough.badgeY, rx: 125, ry: 58 },
-        { x: layout.barn.roofSignX, y: layout.barn.roofSignY, rx: 125, ry: 62 },
+        { x: activeLm.mailbox.footX, y: activeLm.mailbox.footY + 12, rx: 126, ry: 84 },
+        { x: activeLm.trough.badgeX, y: activeLm.trough.badgeY, rx: 125, ry: 58 },
+        { x: activeLm.barn.roofSignX, y: activeLm.barn.roofSignY, rx: 125, ry: 62 },
       ] : [];
       if (layout && Array.isArray(layout.sheepNodes)) {
         // Only non-sleeping (working/idle/attention) sheep rally; scheduled sleeping sheep stay curled up peacefully!
@@ -1871,6 +1896,16 @@
       renderOnce();
     }
 
+    function fitPanorama(animate) {
+      if (typeof camera.fitPanorama === "function") {
+        camera.fitPanorama(Boolean(animate));
+      } else {
+        camera.fitWorld(Boolean(animate));
+      }
+      if (animate) bumpHighFps(900);
+      renderOnce();
+    }
+
     function focusWorldRect(rx, ry, rw, rh) {
       camera.focusWorldRect(rx, ry, rw, rh, 90);
       bumpHighFps(1000);
@@ -2080,20 +2115,24 @@
         collieMode = pick.mode;
 
         const pickStandBeside = (tx, ty, scVal, extraGap) => {
-          const gapX = (extraGap || 104) * clamp(scVal || 0.9, 0.75, 1.05);
+          const gapX = (extraGap || 124) * clamp(scVal || 0.9, 0.75, 1.05);
           // Sticky side preference: keep Collie on its current left/right side of the sheep unless blocked!
           const prefSide = collie.followSide || (collie.x <= tx ? -1 : 1);
-          const p1x = clamp(tx + prefSide * gapX, 250, 1620);
-          const p1y = clamp(ty + 15, 480, 940);
+          const wb = LayoutMod.WALKABLE_BOUNDS;
+          const p1x = clamp(tx + prefSide * gapX, wb.minX + 28, wb.maxX - 28);
+          const p1y = clamp(ty + 18, wb.minY + 20, wb.maxY - 18);
           if (LayoutMod.isWalkable(p1x, p1y, 26)) {
             collie.followSide = prefSide;
             return { x: p1x, y: p1y };
           }
           const altSide = -prefSide;
-          const p2x = clamp(tx + altSide * gapX, 250, 1620);
-          const p2y = clamp(ty + 15, 480, 940);
+          const p2 = LayoutMod.resolveCollision(
+            clamp(tx + altSide * gapX, wb.minX + 28, wb.maxX - 28),
+            clamp(ty + 18, wb.minY + 20, wb.maxY - 18),
+            26
+          );
           collie.followSide = altSide;
-          return { x: p2x, y: p2y };
+          return { x: p2.x, y: p2.y };
         };
 
         let lookTargetPos = null;
@@ -2128,8 +2167,9 @@
             collie.ty = layout.collieHome.y;
           }
         } else if (pick.mode === "mailbox") {
-          collie.tx = layout.mailbox.footX + 76;
-          collie.ty = layout.mailbox.footY + 26;
+          const activeMb = getActiveLandmarks().mailbox;
+          collie.tx = activeMb.footX + 76;
+          collie.ty = activeMb.footY + 26;
         } else {
           // Leisurely central patrol (in Eco Mode with no router/attention/brief event, rest peacefully at home!)
           if (!effectsEnabled) {
@@ -2381,8 +2421,8 @@
             if (!aMov && !bMov) continue;
             const dxP = mb.x - ma.x;
             const dyP = mb.y - ma.y;
-            const minDx = 132;
-            const minDy = 68;
+            const minDx = 185;
+            const minDy = 84;
             const nd = Math.hypot(dxP / minDx, dyP / minDy);
             if (nd < 1.0) {
               const ang = nd > 0.001 ? Math.atan2(dyP / minDy, dxP / minDx) : (i * 1.7 + j);
@@ -2509,7 +2549,7 @@
             spawnParticle(
               "snow",
               Math.random() * LayoutMod.WORLD_W,
-              Math.random() * 980,
+              Math.random() * (LayoutMod.WORLD_H * 0.92),
               vx,
               vy,
               8.0 + Math.random() * 6.0,
@@ -2524,7 +2564,7 @@
             spawnParticle(
               "rain",
               Math.random() * (LayoutMod.WORLD_W + 260) - 80,
-              Math.random() * 920,
+              Math.random() * (LayoutMod.WORLD_H * 0.88),
               -(isStorm ? 145 : 112) * wState.windSpeed,
               (isStorm ? 780 : 660) + Math.random() * 190,
               0.7 + Math.random() * 0.75,
@@ -2551,8 +2591,8 @@
             const isYellow = Math.random() < 0.62;
             spawnParticle(
               "butterfly",
-              280 + Math.random() * 1360,
-              520 + Math.random() * 340,
+              LayoutMod.WALKABLE_BOUNDS.minX + Math.random() * (LayoutMod.WALKABLE_BOUNDS.maxX - LayoutMod.WALKABLE_BOUNDS.minX),
+              LayoutMod.WALKABLE_BOUNDS.minY + Math.random() * (LayoutMod.WALKABLE_BOUNDS.maxY - LayoutMod.WALKABLE_BOUNDS.minY),
               (Math.random() < 0.5 ? -1 : 1) * (20 + Math.random() * 16),
               (Math.random() - 0.5) * 10,
               9.0 + Math.random() * 5.0,
@@ -2566,7 +2606,7 @@
             spawnParticle(
               "dandelion",
               Math.random() * LayoutMod.WORLD_W,
-              280 + Math.random() * 620,
+              LayoutMod.WORLD_H * (0.26 + Math.random() * 0.58),
               (16 + Math.random() * 18) * wState.windSpeed,
               -3 + Math.random() * 8,
               6.0 + Math.random() * 3.5,
@@ -2584,7 +2624,7 @@
               -20 - Math.random() * 180,
               -(isStorm ? 145 : 112) * wState.windSpeed,
               (isStorm ? 780 : 660) + Math.random() * 190,
-              1.45,
+              1.45 * WORLD_SCALE,
               isStorm ? "rgba(196, 222, 248, 0.62)" : "rgba(206, 228, 245, 0.55)",
               isStorm ? 1.7 : 1.5
             );
@@ -2594,8 +2634,8 @@
           if (ecoCount < maxEco && countKind("ripple") < ecoSpec.ripples && Math.random() < dt * (isStorm ? 6.8 : 5.5)) {
             spawnParticle(
               "ripple",
-              220 + Math.random() * 1480,
-              520 + Math.random() * 460,
+              LayoutMod.WALKABLE_BOUNDS.minX + Math.random() * (LayoutMod.WALKABLE_BOUNDS.maxX - LayoutMod.WALKABLE_BOUNDS.minX),
+              LayoutMod.WALKABLE_BOUNDS.minY + Math.random() * (LayoutMod.WALKABLE_BOUNDS.maxY - LayoutMod.WALKABLE_BOUNDS.minY),
               0,
               0,
               0.82 + Math.random() * 0.35,
@@ -2617,7 +2657,7 @@
               -16 - Math.random() * 120,
               vx,
               vy,
-              13.0 + Math.random() * 5.0,
+              13.0 * WORLD_SCALE + Math.random() * 5.0,
               isNear ? "rgba(255, 255, 255, 0.90)" : "rgba(232, 244, 255, 0.62)",
               r
             );
@@ -2628,8 +2668,8 @@
           if (countKind("firefly") < (ecoSpec.fireflies || 11) && Math.random() < dt * 3.4) {
             spawnParticle(
               "firefly",
-              200 + Math.random() * 1540,
-              500 + Math.random() * 450,
+              LayoutMod.WORLD_W * (0.12 + Math.random() * 0.76),
+              LayoutMod.WORLD_H * (0.50 + Math.random() * 0.40),
               (Math.random() - 0.5) * 16,
               (Math.random() - 0.5) * 10,
               4.8 + Math.random() * 3.2,
@@ -2643,7 +2683,7 @@
             spawnParticle(
               "gold-dust",
               Math.random() * LayoutMod.WORLD_W,
-              220 + Math.random() * 680,
+              LayoutMod.WORLD_H * (0.20 + Math.random() * 0.64),
               (16 + Math.random() * 18) * wState.windSpeed,
               -3 + Math.random() * 8,
               5.5 + Math.random() * 3.2,
@@ -2657,7 +2697,7 @@
             spawnParticle(
               "mist",
               Math.random() * LayoutMod.WORLD_W,
-              280 + Math.random() * 620,
+              LayoutMod.WORLD_H * (0.26 + Math.random() * 0.58),
               (15 + Math.random() * 16) * wState.windSpeed,
               -2 + Math.random() * 5,
               6.5 + Math.random() * 3.8,
@@ -2669,7 +2709,7 @@
             spawnParticle(
               "dandelion",
               Math.random() * LayoutMod.WORLD_W,
-              300 + Math.random() * 580,
+              LayoutMod.WORLD_H * (0.28 + Math.random() * 0.54),
               (16 + Math.random() * 16) * wState.windSpeed,
               -2 + Math.random() * 6,
               6.0 + Math.random() * 3.0,
@@ -2735,16 +2775,16 @@
         } else if (p.kind === "rain") {
           p.x += p.vx * dt;
           p.y += p.vy * dt;
-          if (p.y > 1040) p.active = false;
+          if (p.y > LayoutMod.WORLD_H - 30) p.active = false;
         } else if (p.kind === "snow") {
           p.x += (p.vx + Math.sin(animClock * 1.5 + p.phase) * 22) * dt;
           p.y += p.vy * dt;
-          if (p.y > 1060 || p.x < -120 || p.x > LayoutMod.WORLD_W + 120) p.active = false;
+          if (p.y > LayoutMod.WORLD_H - 20 || p.x < -120 || p.x > LayoutMod.WORLD_W + 120) p.active = false;
         } else if (p.kind === "butterfly") {
           p.x += (p.vx + Math.sin(animClock * 1.6 + p.phase) * 18) * dt;
           p.y += (p.vy + Math.cos(animClock * 2.4 + p.phase) * 16) * dt;
-          if (p.x < 180 || p.x > 1740) p.vx = -p.vx;
-          if (p.y < 460 || p.y > 920) p.vy = -p.vy;
+          if (p.x < LayoutMod.WALKABLE_BOUNDS.minX || p.x > LayoutMod.WALKABLE_BOUNDS.maxX) p.vx = -p.vx;
+          if (p.y < LayoutMod.WALKABLE_BOUNDS.minY || p.y > LayoutMod.WALKABLE_BOUNDS.maxY) p.vy = -p.vy;
         } else if (p.kind === "firefly") {
           p.x += (p.vx + Math.sin(animClock * 1.4 + p.phase) * 14) * dt;
           p.y += (p.vy + Math.cos(animClock * 1.8 + p.phase) * 9) * dt;
@@ -2760,7 +2800,7 @@
         } else if (p.kind === "leaf") {
           p.x += (p.vx + Math.sin(animClock * 2.6 + p.phase) * 28) * dt;
           p.y += (p.vy + Math.cos(animClock * 3.2 + p.phase) * 18) * dt;
-          if (p.x < -140 || p.x > LayoutMod.WORLD_W + 140 || p.y > 1070) p.active = false;
+          if (p.x < -140 || p.x > LayoutMod.WORLD_W + 140 || p.y > LayoutMod.WORLD_H - 10) p.active = false;
         } else {
           p.x += p.vx * dt;
           p.y += (p.vy + Math.sin(animClock * 1.2 + p.phase) * 8) * dt;
@@ -2817,16 +2857,16 @@
         const rgb = `${Math.round(sr[0])}, ${Math.round(sr[1])}, ${Math.round(sr[2])}`;
         targetCtx.save();
         targetCtx.globalCompositeOperation = "screen";
-        const rayGrad = targetCtx.createLinearGradient(120, 0, 1080, 760);
+        const rayGrad = targetCtx.createLinearGradient(120 * WORLD_SCALE, 0, 1080 * WORLD_SCALE, 760 * WORLD_SCALE);
         rayGrad.addColorStop(0, `rgba(${rgb}, ${(wState.sunRaysAlpha * 0.76).toFixed(3)})`);
         rayGrad.addColorStop(0.55, `rgba(${rgb}, ${(wState.sunRaysAlpha * 0.28).toFixed(3)})`);
         rayGrad.addColorStop(1, `rgba(${rgb}, 0)`);
         targetCtx.fillStyle = rayGrad;
         targetCtx.beginPath();
         targetCtx.moveTo(0, 0);
-        targetCtx.lineTo(860, 0);
-        targetCtx.lineTo(1320, 960);
-        targetCtx.lineTo(280, 960);
+        targetCtx.lineTo(860 * WORLD_SCALE, 0);
+        targetCtx.lineTo(1320 * WORLD_SCALE, 960 * WORLD_SCALE);
+        targetCtx.lineTo(280 * WORLD_SCALE, 960 * WORLD_SCALE);
         targetCtx.closePath();
         targetCtx.fill();
         targetCtx.restore();
@@ -3064,9 +3104,9 @@
     function drawWindmillBlades(wState) {
       const wm = layout.windmill;
       const wmOverride = getSkinScene()?.windmillHub;
-      const hubX = wmOverride ? wmOverride.hubX : wm.hubX;
-      const hubY = wmOverride ? wmOverride.hubY : wm.hubY;
-      const bSize = wmOverride ? wmOverride.bladeSize : wm.bladeSize;
+      const hubX = wmOverride ? wmOverride.hubX * WORLD_SCALE : wm.hubX;
+      const hubY = wmOverride ? wmOverride.hubY * WORLD_SCALE : wm.hubY;
+      const bSize = wmOverride ? wmOverride.bladeSize * WORLD_SCALE : wm.bladeSize;
       const isNightWm = wState.nightAlpha > 0.5;
       const bladesImg = isNightWm && typeof assets.getBakedImage === "function"
         ? assets.getBakedImage("windmill-blades", "brightness(0.72) saturate(0.84)", false)
@@ -3090,7 +3130,8 @@
       const nowPerf = performance.now();
 
       // 1. Barn + Grain Silo (Default hidden overhead card -> hover popup + pinnable + tall 54px 24h bar chart!)
-      const silo = layout.silo;
+      const activeLm = getActiveLandmarks();
+      const silo = activeLm.silo;
       hitItems.push({ kind: "silo", id: "silo", data: model?.tokens, x: silo.x, y: silo.y, w: silo.w, h: silo.h });
       const tok = model?.tokens;
       const isSiloPinHover = hoveredTarget && hoveredTarget.kind === "overlay-pin" && hoveredTarget.id === "silo";
@@ -3190,7 +3231,7 @@
       }
 
       // 2. Dog Feeding Station (Default hidden overhead card -> hover popup + pinnable; bowl=5h, sack=7d!)
-      const tr = layout.trough;
+      const tr = activeLm.trough;
       hitItems.push({ kind: "trough", id: "trough", data: model?.quota, x: tr.x, y: tr.y, w: tr.w, h: tr.h });
       const q = model?.quota;
       const isTrPinHover = hoveredTarget && hoveredTarget.kind === "overlay-pin" && hoveredTarget.id === "trough";
@@ -3312,9 +3353,9 @@
       // 3. Windmill Tower + Exact-Hub Rotating Blades (pure scenic decoration: no plaque, no hover ring, no click/tooltip!)
       const wm = layout.windmill;
       const wmOverride = getSkinScene()?.windmillHub;
-      const hubX = wmOverride ? wmOverride.hubX : wm.hubX;
-      const hubY = wmOverride ? wmOverride.hubY : wm.hubY;
-      const bSize = wmOverride ? wmOverride.bladeSize : wm.bladeSize;
+      const hubX = wmOverride ? wmOverride.hubX * WORLD_SCALE : wm.hubX;
+      const hubY = wmOverride ? wmOverride.hubY * WORLD_SCALE : wm.hubY;
+      const bSize = wmOverride ? wmOverride.bladeSize * WORLD_SCALE : wm.bladeSize;
       const isNightWm = wState.nightAlpha > 0.5;
       const bladesImg = isNightWm && typeof assets.getBakedImage === "function"
         ? assets.getBakedImage("windmill-blades", "brightness(0.72) saturate(0.84)", false)
@@ -3329,7 +3370,7 @@
       }
 
       // 4. Right Wooden Sheep Shed (Barn Archive: historical topics + 12h archived Agents + Drag-to-Pen drop target)
-      const barn = layout.barn;
+      const barn = activeLm.barn;
       hitItems.push({ kind: "barn", id: "barn", data: model?.barnAgents, x: barn.x, y: barn.y, w: barn.w, h: barn.h });
       const isDragActive = Boolean(sheepDrag && sheepDrag.active);
       const isDragOverBarn = Boolean(isDragActive && sheepDrag.overBarn);
@@ -3686,10 +3727,10 @@
         tctx.font = `700 10.5px ${FONT_MONO}`;
         badgeW = Math.ceil(tctx.measureText(multiTxt).width + 10);
       }
-      const padX = isCollie ? 6 : 9;
-      const dotSpace = 12;
+      const padX = isCollie ? 7 : 10;
+      const dotSpace = 14;
       const pillW = Math.ceil(padX * 2 + dotSpace + textW + (badgeW ? badgeW + 6 : 0));
-      const pillH = 22;
+      const pillH = Math.max(22, Math.round(fontSize + 11));
 
       tmp.width = Math.ceil((pillW + pad * 2) * sc);
       tmp.height = Math.ceil((pillH + pad * 2) * sc);
@@ -3698,13 +3739,13 @@
       tctx.fillStyle = pal.pillBg;
       tctx.strokeStyle = strokeColor;
       tctx.lineWidth = lineWidth;
-      roundRect(tctx, pad, pad, pillW, pillH, 11);
+      roundRect(tctx, pad, pad, pillW, pillH, pillH / 2);
       tctx.fill();
       tctx.stroke();
 
       tctx.fillStyle = stateDotColor;
       tctx.beginPath();
-      tctx.arc(pad + padX + 4, pad + pillH / 2, isCollie ? 4 : 3.6, 0, Math.PI * 2);
+      tctx.arc(pad + padX + 4, pad + pillH / 2, isCollie ? 4.4 : 4.0, 0, Math.PI * 2);
       tctx.fill();
 
       tctx.fillStyle = pal.pillText;
@@ -3715,14 +3756,14 @@
 
       if (multiTxt) {
         const bx = pad + pillW - padX - badgeW + 2;
-        const by = pad + 3;
+        const by = pad + Math.round((pillH - 18) / 2);
         tctx.fillStyle = multiColor;
-        roundRect(tctx, bx, by, badgeW, 16, 8);
+        roundRect(tctx, bx, by, badgeW, 18, 9);
         tctx.fill();
         tctx.fillStyle = "#ffffff";
-        tctx.font = `700 10.5px ${FONT_MONO}`;
+        tctx.font = `700 11px ${FONT_MONO}`;
         tctx.textAlign = "center";
-        tctx.fillText(multiTxt, bx + badgeW / 2, by + 8.5);
+        tctx.fillText(multiTxt, bx + badgeW / 2, by + 9.5);
       }
 
       const entry = { canvas: tmp, w: pillW, h: pillH, pad };
@@ -3899,7 +3940,7 @@
         const multiCount = timerMulti || agentMulti;
         const multiTxt = multiCount ? `×${multiCount}` : "";
 
-        const fontSize = Math.round(12 * clamp(sc, 0.86, 1.04));
+        const fontSize = Math.round(15 * clamp(sc, 0.86, 1.05));
         const stateDotColor = sn.state === "attention"
           ? pal.amber
           : sn.state === "working"
@@ -4052,7 +4093,7 @@
         : (coatCfg.id === "border-collie" ? customNick : `${customNick}·${coatCfg.label}`);
       const labelTxt = `${petName} · ${ctxPct}%`;
       const strokeColor = ctxPct >= (r?.rotateAt || 80) ? pal.warn : (isSelected || isHovered ? pal.selectRing : pal.pillBorder);
-      const sprite = getPillSprite(labelTxt, "", 12, coatCfg.collar, strokeColor, 1.3, pal.ok, true, pal);
+      const sprite = getPillSprite(labelTxt, "", 15, coatCfg.collar, strokeColor, 1.4, pal.ok, true, pal);
       const lw = sprite ? sprite.w : 96;
       const lh = sprite ? sprite.h : 22;
       const lx = collie.x - lw / 2;
@@ -4138,7 +4179,7 @@
       const strokeColor = isSelected || isHovered
         ? "#2e90a8"
         : (peer.hasUnread ? "#f59e0b" : (isOnline ? "rgba(46, 144, 168, 0.72)" : pal.pillBorder));
-      const sprite = getPillSprite(pillLabel, "", 11, dotColor, strokeColor, 1.2, dotColor, isOnline, pal);
+      const sprite = getPillSprite(pillLabel, "", 14, dotColor, strokeColor, 1.3, dotColor, isOnline, pal);
       const lw = sprite ? sprite.w : 88;
       const lh = sprite ? sprite.h : 20;
       const lx = pm.x - lw / 2;
@@ -4293,18 +4334,19 @@
             const tw = effectsEnabled ? (0.45 + 0.55 * Math.sin(animClock * 1.9 + st[3])) : 0.75;
             ctx.globalAlpha = clamp(sAlpha * tw * 0.78, 0, 0.82);
             ctx.beginPath();
-            ctx.arc(st[0], st[1], st[2], 0, Math.PI * 2);
+            ctx.arc(st[0] * WORLD_SCALE, st[1] * WORLD_SCALE, st[2] * WORLD_SCALE, 0, Math.PI * 2);
             ctx.fill();
           }
         }
         if (mAlpha > 0.03 && moonGlowSprite) {
           const moonPos = getSkinScene()?.moon || { x: 1234, y: 108 };
-          const mx = moonPos.x;
-          const my = moonPos.y;
+          const mx = moonPos.x * WORLD_SCALE;
+          const my = moonPos.y * WORLD_SCALE;
+          const haloHalf = 96 * WORLD_SCALE;
           const breath = effectsEnabled ? (0.88 + 0.12 * Math.sin(animClock * 0.9)) : 0.92;
           ctx.globalCompositeOperation = "screen";
           ctx.globalAlpha = clamp(mAlpha * 0.36 * breath, 0, 0.42);
-          ctx.drawImage(moonGlowSprite, mx - 96, my - 96, 192, 192);
+          ctx.drawImage(moonGlowSprite, mx - haloHalf, my - haloHalf, haloHalf * 2, haloHalf * 2);
           ctx.globalCompositeOperation = "source-over";
         }
         ctx.restore();
@@ -4319,8 +4361,8 @@
       const cloudStyle = getSkinScene()?.cloudStyle || "watercolor";
       const cloudSet = getCloudSpriteSet(cloudMode, cloudStyle);
       if (cloudSet && cloudSet.length) {
-        const minSkyX = -260;
-        const maxSkyX = W + 260;
+        const minSkyX = -260 * WORLD_SCALE;
+        const maxSkyX = W + 260 * WORLD_SCALE;
         const span = maxSkyX - minSkyX;
         const baseOpacity = cloudMode === "night"
           ? 0.72
@@ -4338,13 +4380,15 @@
           const spr = cloudSet[cl.variant % cloudSet.length] || softMistSprite;
           if (!spr) continue;
           const density = clamp((cover - cl.minCover + 0.36) / 0.54, 0.45, 1.0);
-          const offset = ((cl.x - minSkyX) + cloudDriftClock * cl.speed) % span;
+          const offset = ((cl.x * WORLD_SCALE - minSkyX) + cloudDriftClock * cl.speed * WORLD_SCALE) % span;
           const cx = minSkyX + (offset < 0 ? offset + span : offset);
-          const cy = cl.y;
+          const cy = cl.y * WORLD_SCALE;
+          const cw = cl.w * WORLD_SCALE;
+          const ch = cl.h * WORLD_SCALE;
           if (lastVisibleCloudCount === 0) lastFirstCloudX = Number(cx.toFixed(2));
           lastVisibleCloudCount++;
           ctx.globalAlpha = clamp(cl.alpha * density * baseOpacity, 0.14, 0.90);
-          ctx.drawImage(spr, cx - cl.w * 0.5, cy - cl.h * 0.5, cl.w, cl.h);
+          ctx.drawImage(spr, cx - cw * 0.5, cy - ch * 0.5, cw, ch);
         }
         ctx.restore();
       }
@@ -4372,14 +4416,16 @@
       const fAlpha = Number(wState.fogAlpha || 0);
       if (fAlpha < 0.02 || !softMistSprite) return;
       const W = LayoutMod.WORLD_W;
-      const span = W + 920;
+      const span = W + 920 * WORLD_SCALE;
       ctx.save();
       for (let i = 0; i < FOG_BANDS.length; i++) {
         const fb = FOG_BANDS[i];
-        const drift = isWindAnimActive() ? cloudDriftClock * fb.speed : 0;
-        const cx = ((fb.x + drift) % span) - 460;
+        const drift = isWindAnimActive() ? cloudDriftClock * fb.speed * WORLD_SCALE : 0;
+        const cx = ((fb.x * WORLD_SCALE + drift) % span) - 460 * WORLD_SCALE;
+        const rx = fb.rx * WORLD_SCALE;
+        const ry = fb.ry * WORLD_SCALE;
         ctx.globalAlpha = clamp(fAlpha * fb.alpha, 0, 0.42);
-        ctx.drawImage(softMistSprite, cx - fb.rx, fb.y - fb.ry, fb.rx * 2, fb.ry * 2);
+        ctx.drawImage(softMistSprite, cx - rx, fb.y * WORLD_SCALE - ry, rx * 2, ry * 2);
       }
       ctx.restore();
     }
@@ -4394,8 +4440,8 @@
         const l = lanterns[i];
         const breath = 0.78 + 0.22 * Math.sin(animClock * 1.9 + l.phase);
         ctx.globalAlpha = clamp(lAlpha * 0.46 * breath, 0, 0.50);
-        const rad = l.r * (0.94 + 0.08 * breath);
-        ctx.drawImage(lanternGlowSprite, l.x - rad, l.y - rad, rad * 2, rad * 2);
+        const rad = l.r * WORLD_SCALE * (0.94 + 0.08 * breath);
+        ctx.drawImage(lanternGlowSprite, l.x * WORLD_SCALE - rad, l.y * WORLD_SCALE - rad, rad * 2, rad * 2);
       }
       ctx.restore();
     }
@@ -4424,10 +4470,10 @@
           const sway = Math.sin(treeSwayPhase * c.freqMul + c.phase) * 0.78 + Math.sin(treeSwayPhase * 0.55 + c.phase * 1.7) * 0.22;
           const shearX = clamp(dir * (tLean * 0.16 + tAmp * 0.145 * sway) * c.ampMul, -0.24, 0.24);
           ctx.save();
-          ctx.translate(c.pivotX, c.pivotY);
+          ctx.translate(c.pivotX * WORLD_SCALE, c.pivotY * WORLD_SCALE);
           if (typeof ctx.transform === "function") ctx.transform(1, 0, shearX, 1, 0, 0);
           else ctx.rotate(shearX * 0.45);
-          ctx.drawImage(spr, c.x - c.pivotX, c.y - c.pivotY, c.w, c.h);
+          ctx.drawImage(spr, (c.x - c.pivotX) * WORLD_SCALE, (c.y - c.pivotY) * WORLD_SCALE, c.w * WORLD_SCALE, c.h * WORLD_SCALE);
           ctx.restore();
         }
         ctx.restore();
@@ -4451,12 +4497,12 @@
           const shearX = clamp(dir * (tLean * 0.14 + tAmp * 0.13 * sway) * b.ampMul, -0.25, 0.25);
           if (i === 0) lastTreeSampleAngleDeg = Number((rotRad * 180 / Math.PI).toFixed(2));
           lastVisibleTreeBoughCount++;
-          const w = spr.width * b.scale;
-          const h = spr.height * b.scale;
-          const ox = b.pivotOx * b.scale;
-          const oy = b.pivotOy * b.scale;
+          const w = spr.width * b.scale * WORLD_SCALE;
+          const h = spr.height * b.scale * WORLD_SCALE;
+          const ox = b.pivotOx * b.scale * WORLD_SCALE;
+          const oy = b.pivotOy * b.scale * WORLD_SCALE;
           ctx.save();
-          ctx.translate(b.x, b.y);
+          ctx.translate(b.x * WORLD_SCALE, b.y * WORLD_SCALE);
           ctx.rotate(rotRad);
           if (typeof ctx.transform === "function") ctx.transform(1, 0, shearX, 1, 0, 0);
           ctx.drawImage(spr, -ox, -oy, w, h);
@@ -4493,8 +4539,8 @@
         if (foregroundOnly !== isFg) continue;
         const spr = sprites[t.kind] || sprites[0];
         if (!spr) continue;
-        const w = spr.width * t.scale;
-        const h = spr.height * t.scale;
+        const w = spr.width * t.scale * WORLD_SCALE;
+        const h = spr.height * t.scale * WORLD_SCALE;
         const gustWave = Math.sin(grassSwayPhase * 0.72 - dir * t.x * 0.0042 + t.phase * 0.6);
         const sway = Math.sin(grassSwayPhase * t.freqMul + t.phase);
         const shearX = clamp(
@@ -4503,7 +4549,7 @@
           0.42
         );
         ctx.save();
-        ctx.translate(t.x, t.y);
+        ctx.translate(t.x * WORLD_SCALE, t.y * WORLD_SCALE);
         if (typeof ctx.transform === "function") ctx.transform(1, 0, shearX, 1, 0, 0);
         else ctx.rotate(shearX * 0.5);
         ctx.drawImage(spr, -w * 0.5, -h, w, h);
@@ -4715,7 +4761,8 @@
           gameBridge.renderBackground(ctx, gameRenderEnv);
         }
         ctx.globalAlpha = 1;
-        renderEntities.push({ kind: 0, y: layout.mailbox.footY, ref: layout.mailbox });
+        const activeMb = getActiveLandmarks().mailbox;
+        renderEntities.push({ kind: 0, y: activeMb.footY, ref: activeMb });
         for (let i = 0; i < layout.sheepNodes.length; i++) {
           const sn = layout.sheepNodes[i];
           const m = sheepMotion.get(sn.key);
@@ -4911,7 +4958,7 @@
       if (!zoomedIn) return;
 
       const isNight = wState.nightAlpha > 0.5;
-      const camSig = `${isNight ? 1 : 0}|${Math.round(worldRect.x)}|${Math.round(worldRect.y)}|${Math.round(worldRect.w)}|${layout.sheepNodes.length}`;
+      const camSig = `${isNight ? 1 : 0}|${Math.round(worldRect.x)}|${Math.round(worldRect.y)}|${Math.round(worldRect.w)}|${Math.round(worldRect.h)}|${layout.sheepNodes.length}`;
       const now = performance.now();
       // Throttle minimap redraws to ~8fps (125ms) unless camera viewport or night mode changed!
       if (camSig === lastMinimapCamSig && (now - lastMinimapDrawAt) < 125) {
@@ -4957,15 +5004,21 @@
         }
       }
 
-      // Viewport rectangle
-      miniCtx.strokeStyle = pal.amber;
-      miniCtx.lineWidth = 1.6;
-      miniCtx.strokeRect(
-        clamp(worldRect.x * sx, 0, mw),
-        clamp(worldRect.y * sy, 0, mh),
-        clamp(worldRect.w * sx, 8, mw),
-        clamp(worldRect.h * sy, 8, mh)
-      );
+      // Viewport rectangle (high-contrast white halo + coral-red inner stroke so it pops on all day/night skins)
+      const vx1 = clamp(worldRect.x * sx, 1, mw - 9);
+      const vy1 = clamp(worldRect.y * sy, 1, mh - 9);
+      const vx2 = clamp((worldRect.x + worldRect.w) * sx, vx1 + 8, mw - 1);
+      const vy2 = clamp((worldRect.y + worldRect.h) * sy, vy1 + 8, mh - 1);
+      const vw = vx2 - vx1;
+      const vh = vy2 - vy1;
+      miniCtx.fillStyle = "rgba(255, 255, 255, 0.12)";
+      miniCtx.fillRect(vx1, vy1, vw, vh);
+      miniCtx.strokeStyle = "rgba(255, 255, 255, 0.94)";
+      miniCtx.lineWidth = 2.6;
+      miniCtx.strokeRect(vx1, vy1, vw, vh);
+      miniCtx.strokeStyle = "#ff5a45";
+      miniCtx.lineWidth = 1.5;
+      miniCtx.strokeRect(vx1, vy1, vw, vh);
     }
 
     function hitTest(wx, wy) {
@@ -5136,7 +5189,7 @@
           const w = camera.screenToWorld(sx, sy);
           sheepDrag.currX = w.x;
           sheepDrag.currY = w.y;
-          sheepDrag.overBarn = LayoutMod.isPointInBarnDropZone(w.x, w.y, layout.barn);
+          sheepDrag.overBarn = LayoutMod.isPointInBarnDropZone(w.x, w.y, getActiveLandmarks().barn);
           const clamped = typeof LayoutMod.clampTopicDropPosition === "function"
             ? LayoutMod.clampTopicDropPosition(w.x, w.y)
             : { x: w.x, y: w.y, scale: LayoutMod.depthScale(w.y) };
@@ -5618,6 +5671,8 @@
       isDragging: () => Boolean((sheepDrag && sheepDrag.active) || dragging),
       setSelected,
       fitWorld,
+      resetCamera: fitWorld,
+      fitPanorama,
       focusWorldRect,
       zoomBy,
       triggerWhistle,
@@ -5640,7 +5695,10 @@
           const pm = peerMotion.get(id) || (layout?.peerNodes || []).find((p) => p.id === id);
           if (pm) return camera.worldToScreen(pm.x, pm.y - 30);
         }
-        if (kind === "mailbox" && layout?.mailbox) return camera.worldToScreen(layout.mailbox.footX, layout.mailbox.footY - 50);
+        if (kind === "mailbox" && layout?.mailbox) {
+          const mb = getActiveLandmarks().mailbox;
+          return camera.worldToScreen(mb.footX, mb.footY - 50);
+        }
         return { x: viewW * 0.5, y: viewH * 0.45 };
       },
       getEntityScreenRect: (kind, id) => {

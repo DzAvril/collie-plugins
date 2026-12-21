@@ -201,11 +201,11 @@ test("Topic-first architecture: 1 Sheep = 1 Active Topic, zero grass signposts, 
   assert.equal(lay14.signposts.length, 0);
   assert.equal(lay14.sheepNodes.length, model14.meadowTopics.length);
 
-  // Scheduled topic sheep naps near the hillside windmill
+  // Scheduled topic sheep naps in the upper flat plaza band (strictly inside WALKABLE_GROUND_POLYGON)
   const schedNode = lay14.sheepNodes.find((n) => n.key === "话题-2");
   assert.ok(schedNode);
   assert.equal(schedNode.state, "scheduled");
-  assert.ok(schedNode.x > 1000 && schedNode.y < 640, `Scheduled sheep should rest near windmill, got (${schedNode.x},${schedNode.y})`);
+  assert.ok(schedNode.x >= 260 && schedNode.x <= 2524 && schedNode.y >= 640 && schedNode.y < 920, `Scheduled sheep should rest in upper flat plaza, got (${schedNode.x},${schedNode.y})`);
 
   // All sheep strictly inside walkable meadow with generous anti-overlap spacing
   for (const n of lay14.sheepNodes) {
@@ -1003,7 +1003,7 @@ test("R12: Completed topics graze on meadow + unread badge + manual pen/meadow p
   assert.ok(!JSON.parse(mem.get(store.STORAGE_MANUAL_PEN)).includes("topicA"));
 
   // Barn drop-zone geometry helper
-  assert.equal(layout.isPointInBarnDropZone(1750, 560), true);
+  assert.equal(layout.isPointInBarnDropZone(layout.LANDMARKS.barn.x + 120, layout.LANDMARKS.barn.y + 120), true);
   assert.equal(layout.isPointInBarnDropZone(500, 800), false);
 
   // 3. 3-tier depth layout: Foreground (working/attention) Y > Mid-ground (idle) Y > Far background (scheduled) Y
@@ -1111,10 +1111,11 @@ test("R12: Completed topics graze on meadow + unread badge + manual pen/meadow p
   simClock += 2100; // after 2s window
   assert.equal(sfxPrio.playSheepBaa(), true, "Sheep baa allowed again after 2s dog-priority window");
 
-  // 7d. Continuous one-point perspective linear gradient: far (~0.50x), mid (~0.69-0.81x), foreground (~1.00-1.12x)
-  const sFar = layout.depthScale(485);
-  const sMid = layout.depthScale(645);
-  const sFore = layout.depthScale(890);
+  // 7d. Continuous one-point perspective linear gradient (scaled to 2x world): far (~0.50x), mid (~0.69-0.78x), foreground (~1.02-1.14x)
+  const ws = layout.WORLD_SCALE || 1.45;
+  const sFar = layout.depthScale(Math.round(485 * ws));
+  const sMid = layout.depthScale(Math.round(645 * ws));
+  const sFore = layout.depthScale(Math.round(890 * ws));
   assert.ok(sFar >= 0.50 && sFar <= 0.56, `Far perspective scale expected 0.50..0.56, got ${sFar}`);
   assert.ok(sMid >= 0.68 && sMid <= 0.78, `Mid perspective scale expected 0.68..0.78, got ${sMid}`);
   assert.ok(sFore >= 1.02 && sFore <= 1.14, `Foreground perspective scale expected 1.02..1.14, got ${sFore}`);
@@ -1257,8 +1258,8 @@ test("R12: Completed topics graze on meadow + unread badge + manual pen/meadow p
     stateSnap: { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] },
   });
   const lay10 = layout.computeLayout(tenIdleModel, "topic", { stickySpots: sticky10 });
-  const leftCnt = lay10.sheepNodes.filter((n) => n.x < 750).length;
-  const rightCnt = lay10.sheepNodes.filter((n) => n.x > 1050).length;
+  const leftCnt = lay10.sheepNodes.filter((n) => n.x < layout.WORLD_W * 0.42).length;
+  const rightCnt = lay10.sheepNodes.filter((n) => n.x > layout.WORLD_W * 0.54).length;
   assert.ok(leftCnt >= 2 && rightCnt >= 4, `10 idle sheep must spread across left (${leftCnt}) and right (${rightCnt}) meadow`);
 
   // 7i. Automatic single-topic conversation hydration persists across SSE recomputes + race guard in drawer.js
@@ -4868,13 +4869,14 @@ test("R25: Drag topic sheep to custom meadow position — bounds/perspective cla
   assert.ok(edgeDrop.y >= layout.SHEEP_DROP_BOUNDS.minY && edgeDrop.y <= layout.SHEEP_DROP_BOUNDS.maxY);
 
   // Drop inside mailbox collider -> slides cleanly out of collider
-  const mbDrop = layout.clampTopicDropPosition(760, 630);
-  assert.ok(Math.hypot(mbDrop.x - 760, mbDrop.y - 630) >= 110, "Drop on mailbox must resolve outside collider");
+  const mb = layout.LANDMARKS.mailbox;
+  const mbDrop = layout.clampTopicDropPosition(mb.footX, mb.footY);
+  assert.ok(Math.hypot(mbDrop.x - mb.footX, mbDrop.y - mb.footY) >= 120, "Drop on mailbox must resolve outside collider");
 
-  // Perspective scale increases smoothly from far hill to foreground
-  const farSpot = layout.clampTopicDropPosition(980, 490);
-  const midSpot = layout.clampTopicDropPosition(980, 680);
-  const nearSpot = layout.clampTopicDropPosition(980, 910);
+  // Perspective scale increases smoothly from upper courtyard to foreground
+  const farSpot = layout.clampTopicDropPosition(1450, 935);
+  const midSpot = layout.clampTopicDropPosition(1450, 1140);
+  const nearSpot = layout.clampTopicDropPosition(1450, 1365);
   assert.ok(farSpot.scale < midSpot.scale && midSpot.scale < nearSpot.scale, "Perspective scale must increase with Y");
 
   // 2. Barn drop zone remains intact

@@ -151,6 +151,45 @@
     }
     return parseInt(s.replace(/^[a-z]+/i, ""), 10) || 0;
   }
+
+  /**
+   * Deduplicate and merge two arrays of topic entries in strict chronological order
+   * (oldest -> newest) without truncating history.
+   */
+  function mergeTopicEntriesChronological(existingEntries, incomingEntries) {
+    const byKey = new Map();
+    const put = (e) => {
+      if (!e || typeof e !== "object") return;
+      const eid = String(e.id || "").trim();
+      const key = eid || `${e.at || ""}:${e.role || ""}:${String(e.text || "")}`;
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, e);
+        return;
+      }
+      // Prefer richer object (full text / files / quote) while letting incoming refresh metadata
+      const prevScore = (prev.text ? String(prev.text).length : 0) + (Array.isArray(prev.files) ? prev.files.length * 10 : 0);
+      const nextScore = (e.text ? String(e.text).length : 0) + (Array.isArray(e.files) ? e.files.length * 10 : 0);
+      byKey.set(key, nextScore >= prevScore ? e : prev);
+    };
+    if (Array.isArray(existingEntries)) {
+      for (const e of existingEntries) put(e);
+    }
+    if (Array.isArray(incomingEntries)) {
+      for (const e of incomingEntries) put(e);
+    }
+    const merged = Array.from(byKey.values());
+    merged.sort((a, b) => {
+      const ta = Date.parse(a?.at || 0) || 0;
+      const tb = Date.parse(b?.at || 0) || 0;
+      if (ta !== tb) return ta - tb;
+      const na = entryIdNum(a?.id);
+      const nb = entryIdNum(b?.id);
+      if (na !== nb) return na - nb;
+      return String(a?.id || "").localeCompare(String(b?.id || ""));
+    });
+    return merged;
+  }
   const ENGINE_META = {
     claude: { label: "Claude", color: "#c96a4b", short: "C" },
     codex: { label: "Codex", color: "#3b8c66", short: "X" },
@@ -1244,7 +1283,7 @@
         stateLabel = "有待阅便签";
       }
 
-      // Collect topic conversation entries (merge super.entries + hydrated single-topic history, deduplicated, chronological, last 24)
+      // Collect topic conversation entries (merge super.entries + hydrated single-topic history, deduplicated, chronological, never truncated)
       const seenEntry = new Set();
       const rawEntries = [];
       const pushUniqueEntry = (e) => {
@@ -1264,8 +1303,13 @@
           for (const e of extra) pushUniqueEntry(e);
         }
       }
-      rawEntries.sort((a, b) => (Date.parse(a.at || 0) || 0) - (Date.parse(b.at || 0) || 0));
-      const topicEntries = rawEntries.slice(-24);
+      rawEntries.sort((a, b) => {
+        const ta = Date.parse(a.at || 0) || 0;
+        const tb = Date.parse(b.at || 0) || 0;
+        if (ta !== tb) return ta - tb;
+        return entryIdNum(a.id) - entryIdNum(b.id);
+      });
+      const topicEntries = rawEntries;
 
       // Primary engine color (subtle visual accent only — raw worker names stay hidden)
       const leadAgent = pen.agents.find(a => a.state === "attention")
@@ -1731,8 +1775,9 @@
     const peerLastRead = loadJsonMap(STORAGE_PEER_LAST_READ);
     const peerLatestMessages = {};
     const peerPreviewFetchedAt = new Map(); // peerId -> { activeAt, todayCount, at }
-    const hydratedTopicEntries = new Map(); // topicKey -> Entry[] (persisted in-memory across SSE ticks)
-    const hydratedTopicMeta = new Map();    // topicKey -> { fetchedAtMs, latestAt }
+    const hydratedTopicEntries = new Map(); // topicKey -> Entry[] (persisted in-memory across SSE ticks, merged chronologically)
+    const hydratedTopicMeta = new Map();    // topicKey -> { fetchedAtMs, latestAt, topicMeta }
+    const topicHistoryPaging = new Map();   // topicKey -> { nextBefore, hasMore, exhausted, loadedPages }
     const hydratedEntriesById = new Map();  // entryId -> Entry (full entries from topics/view & on-demand earlier/entry lookups)
     const initialBaselineMs = Date.now();
     const prevStatesByKey = new Map();
@@ -2031,21 +2076,39 @@
       return openTopicKey;
     }
 
-    function markTopicRead(topicKey, explicitReadMs) {
+    function markTopicRead(topicKey, explicitReadMs, opts) {
       const k = String(topicKey || "").trim();
       if (!k) return false;
+      const cfg = (opts && typeof opts === "object") ? opts : null;
       const existingPen = state.model?.allPens?.find((p) => p.key === k);
       const latestMs = existingPen ? Number(existingPen.latestMsgMs || 0) : 0;
       const maxEn = existingPen ? Number(existingPen.maxEntryNum || 0) : 0;
-      const ts = Math.max(Number(explicitReadMs || Date.now()), latestMs);
       const prevTs = Number(lastReadAt[k] || 0);
       const prevEn = entryIdNum(lastReadEntryId[k]);
       const hadUnreadDone = unreadFinishedTopics.has(k);
-      if (!hadUnreadDone && prevTs >= ts && prevEn >= maxEn && (!existingPen || !existingPen.hasUnread)) {
-        return false;
+
+      let targetTs;
+      let targetEn;
+      if (cfg && cfg.clampToExplicit) {
+        const expEn = entryIdNum(cfg.maxEntryNum) || (Number.isFinite(Number(cfg.maxEntryNum)) ? Math.max(0, Math.floor(Number(cfg.maxEntryNum))) : 0);
+        const expTs = Number.isFinite(Number(cfg.readMs)) && Number(cfg.readMs) > 0
+          ? Number(cfg.readMs)
+          : (Number.isFinite(Number(explicitReadMs)) && Number(explicitReadMs) > 0 ? Number(explicitReadMs) : 0);
+        targetEn = Math.max(prevEn, expEn > 0 ? expEn : 0);
+        targetTs = Math.max(prevTs, expTs > 0 ? expTs : (expEn > 0 ? latestMs : Math.max(Date.now(), latestMs)));
+        if (!hadUnreadDone && targetTs <= prevTs && targetEn <= prevEn) {
+          return false;
+        }
+      } else {
+        targetTs = Math.max(prevTs, Number(explicitReadMs || Date.now()), latestMs);
+        targetEn = Math.max(prevEn, maxEn);
+        if (!hadUnreadDone && prevTs >= targetTs && prevEn >= targetEn && (!existingPen || !existingPen.hasUnread)) {
+          return false;
+        }
       }
-      lastReadAt[k] = ts;
-      if (maxEn > prevEn) lastReadEntryId[k] = maxEn;
+
+      lastReadAt[k] = targetTs;
+      if (targetEn > prevEn) lastReadEntryId[k] = targetEn;
       unreadFinishedTopics.delete(k);
       saveJsonMap(STORAGE_LAST_READ, lastReadAt);
       saveJsonMap(STORAGE_LAST_READ_ENTRY, lastReadEntryId);
@@ -2064,7 +2127,7 @@
         hydratedEntriesById.set(eid, e);
         added++;
       }
-      while (hydratedEntriesById.size > 240) {
+      while (hydratedEntriesById.size > 1200) {
         const firstKey = hydratedEntriesById.keys().next().value;
         hydratedEntriesById.delete(firstKey);
       }
@@ -2080,10 +2143,12 @@
     function setHydratedTopicEntries(topicKey, entries, latestAt, topicMeta) {
       const k = String(topicKey || "").trim();
       if (!k) return false;
-      // Record ALL returned entries by ID BEFORE slicing so even older pending cards in long topics get full body!
+      // Record ALL returned entries by ID and merge chronologically with any already-loaded older history
+      // so refreshing or SSE hydration NEVER truncates or wipes earlier messages!
       recordHydratedEntries(entries);
-      const arr = Array.isArray(entries) ? entries.slice(-40) : [];
-      hydratedTopicEntries.set(k, arr);
+      const prev = hydratedTopicEntries.get(k) || [];
+      const merged = mergeTopicEntriesChronological(prev, Array.isArray(entries) ? entries : []);
+      hydratedTopicEntries.set(k, merged);
       const prevMeta = hydratedTopicMeta.get(k);
       hydratedTopicMeta.set(k, {
         fetchedAtMs: Date.now(),
@@ -2092,6 +2157,84 @@
       });
       recompute("topic-hydrated");
       return true;
+    }
+
+    function prependTopicHistoryEntries(topicKey, olderEntries, pageInfo) {
+      const k = String(topicKey || "").trim();
+      if (!k) return { addedCount: 0, totalCount: 0, hasMore: false, nextBefore: "" };
+      const incoming = Array.isArray(olderEntries) ? olderEntries : [];
+      recordHydratedEntries(incoming);
+      const prev = hydratedTopicEntries.get(k) || [];
+      const pen = state.model?.allPens?.find((p) => p.key === k || p.title === k) || null;
+      const base = mergeTopicEntriesChronological(pen && Array.isArray(pen.entries) ? pen.entries : [], prev);
+      const merged = mergeTopicEntriesChronological(base, incoming);
+      const addedCount = Math.max(0, merged.length - base.length);
+      hydratedTopicEntries.set(k, merged);
+
+      const prevPaging = topicHistoryPaging.get(k) || {};
+      const info = (pageInfo && typeof pageInfo === "object") ? pageInfo : {};
+      const hasMore = info.hasMore === undefined ? (prevPaging.hasMore !== false) : Boolean(info.hasMore);
+      const oldestEntry = merged.find((e) => e && e.id && /^e\d+$/i.test(String(e.id).trim())) || merged[0] || null;
+      const nextBefore = String(info.nextBefore || info.oldestId || prevPaging.nextBefore || (oldestEntry && oldestEntry.id) || "").trim();
+      topicHistoryPaging.set(k, {
+        nextBefore,
+        hasMore,
+        exhausted: !hasMore,
+        loadedPages: (Number(prevPaging.loadedPages) || 0) + 1,
+      });
+      recompute("topic-history-prepended");
+      return {
+        addedCount,
+        totalCount: merged.length,
+        hasMore,
+        nextBefore,
+      };
+    }
+
+    function getTopicHistoryState(topicKey) {
+      const k = String(topicKey || "").trim();
+      if (!k) {
+        return {
+          loadedCount: 0,
+          knownTotalCount: 0,
+          hasMore: false,
+          nextBefore: "",
+          exhausted: true,
+          oldestEntryId: "",
+          hydrated: false,
+        };
+      }
+      const pen = state.model?.allPens?.find((p) => p.key === k || p.title === k) || null;
+      const cached = hydratedTopicEntries.get(k) || [];
+      const combined = mergeTopicEntriesChronological(pen && Array.isArray(pen.entries) ? pen.entries : [], cached);
+      const loadedCount = combined.length;
+      const oldestWithId = combined.find((e) => e && e.id && /^e\d+$/i.test(String(e.id).trim())) || combined[0] || null;
+      const oldestEntryId = String(oldestWithId && oldestWithId.id || "").trim();
+      const histItem = Array.isArray(state.historyTopics)
+        ? state.historyTopics.find((h) => h && (String(h.topic || "").trim() === k || String(h.title || "").trim() === k))
+        : null;
+      const knownTotalCount = Math.max(0, Number(histItem && (histItem.entries ?? histItem.entryCount ?? histItem.count)) || 0);
+      const paging = topicHistoryPaging.get(k) || null;
+      const hydrated = hydratedTopicMeta.has(k);
+      const nextBefore = String((paging && paging.nextBefore) || oldestEntryId || "").trim();
+
+      let exhausted = Boolean(paging && paging.exhausted);
+      if (!exhausted && hydrated && knownTotalCount > 0 && loadedCount >= knownTotalCount) {
+        exhausted = true;
+      }
+      if (!exhausted && hydrated && loadedCount === 0 && !nextBefore) {
+        exhausted = true;
+      }
+      const hasMore = !exhausted && Boolean(nextBefore);
+      return {
+        loadedCount,
+        knownTotalCount,
+        hasMore,
+        nextBefore,
+        exhausted,
+        oldestEntryId,
+        hydrated,
+      };
     }
 
     function getHydratedTopicEntries(topicKey) {
@@ -2243,7 +2386,8 @@
               releasedDirty = true;
               needsReflow = true;
             }
-            if (!unreadFinishedTopics.has(tp.key)) {
+            const activelyViewingOpenDrawer = tp.key === openTopicKey && !(typeof document !== "undefined" && document.hidden);
+            if (!activelyViewingOpenDrawer && !unreadFinishedTopics.has(tp.key)) {
               unreadFinishedTopics.add(tp.key);
               unreadDirty = true;
               needsReflow = true;
@@ -2615,6 +2759,8 @@
       markTopicRead,
       setHydratedEntries,
       setHydratedTopicEntries,
+      prependTopicHistoryEntries,
+      getTopicHistoryState,
       getHydratedTopicEntries,
       getHydratedTopicMeta,
       needsTopicHydration,
@@ -3007,6 +3153,7 @@
     formatAutoPenLabel,
     shouldAutoPenIdleTopic,
     entryIdNum,
+    mergeTopicEntriesChronological,
     normalizeEngine,
     engineMeta,
     identityDisplayName,

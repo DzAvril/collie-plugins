@@ -3,179 +3,345 @@
 (function (global) {
   "use strict";
 
-  const WORLD_W = 1920;
-  const WORLD_H = 1080;
+  const WORLD_SCALE = 1.45;
+  const WORLD_W = 2784; // 1920 * 1.45 (exact 16:9, ~2.10x world area)
+  const WORLD_H = 1566; // 1080 * 1.45
 
   const MAX_SHEEP_PER_TOPIC = 6;
   const MAX_TOTAL_VISIBLE_SHEEP = 24;
 
   // Continuous one-point perspective linear scale anchored to backdrop horizon geometry:
   // scale(y) = clamp((y - PERSPECTIVE_HORIZON_Y) / (PERSPECTIVE_REF_Y - PERSPECTIVE_HORIZON_Y), 0.50, 1.15)
-  // Smooth continuous values: y=485 -> 0.50x (far hill), y=620 -> 0.69x (barn/mid), y=700 -> 0.81x (mid-front), y=850 -> 1.02x (foreground), y=920 -> 1.12x
-  const PERSPECTIVE_HORIZON_Y = 140;
-  const PERSPECTIVE_REF_Y = 835;
+  // Scaled proportionally with WORLD_SCALE=1.45 so depthScale preserves identical perspective ratio across the 2x map.
+  const PERSPECTIVE_HORIZON_Y = 203;
+  const PERSPECTIVE_REF_Y = 1211;
   const DEPTH_SCALE_MIN = 0.50;
   const DEPTH_SCALE_MAX = 1.15;
 
   /**
-   * Exact pixel coordinates measured against 1920x1080 scaled day & night backdrops.
+   * Exact pixel coordinates measured against 16:9 day & night backdrops, scaled to 2784x1566 world space.
    */
   const LANDMARKS = Object.freeze({
     silo: {
-      x: 278, y: 218, w: 444, h: 308,
-      badgeX: 505, badgeY: 222,
+      x: 403, y: 316, w: 644, h: 447,
+      badgeX: 732, badgeY: 322,
     },
     trough: {
-      x: 212, y: 504, w: 256, h: 146,
-      badgeX: 336, badgeY: 462,
+      x: 307, y: 731, w: 371, h: 212,
+      badgeX: 487, badgeY: 670,
     },
     windmill: {
-      x: 1264, y: 174, w: 176, h: 256,
-      hubX: 1332, hubY: 228,
-      bladeSize: 226,
-      badgeX: 1352, badgeY: 438,
+      x: 1833, y: 252, w: 255, h: 371,
+      hubX: 1931, hubY: 331,
+      bladeSize: 328,
+      badgeX: 1960, badgeY: 635,
     },
     barn: {
-      x: 1604, y: 444, w: 308, h: 234,
-      roofSignX: 1762, roofSignY: 472,
+      x: 2326, y: 644, w: 447, h: 339,
+      roofSignX: 2555, roofSignY: 684,
       haySpots: [
-        { x: 1732, y: 618, scale: 0.72 },
-        { x: 1812, y: 626, scale: 0.74 },
+        { x: 2511, y: 896, scale: 0.72 },
+        { x: 2627, y: 908, scale: 0.74 },
       ],
     },
     // Roadside mailbox planted naturally at the sunny dirt-road fork
     mailbox: {
-      footX: 760, footY: 636,
-      x: 716, y: 504, w: 92, h: 138,
+      footX: 1102, footY: 922,
+      x: 1038, y: 731, w: 133, h: 200,
     },
   });
 
   /**
-   * Walkable meadow boundary & solid obstacle colliders.
-   * Used for sheep repulsion clamping AND reserved as collision extension points for future walkable farmer avatar.
+   * Resolve active world-space landmarks (2784x1566) with optional skin.json `scene.landmarks` overrides
+   * (specified in 1920x1080 design coordinates, matching `windmillHub` / `moon` / `lanterns`).
+   * Supported keys: `barn` (-> silo), `bowl` (-> trough), `pen` (-> barn archive gate/shed + haySpots), `mailbox`.
+   * When omitted or empty, returns built-in `LANDMARKS` untouched.
+   */
+  function resolveLandmarks(sceneLandmarks) {
+    if (!sceneLandmarks || typeof sceneLandmarks !== "object") return LANDMARKS;
+    const hasAny = Boolean(sceneLandmarks.barn || sceneLandmarks.bowl || sceneLandmarks.pen || sceneLandmarks.mailbox);
+    if (!hasAny) return LANDMARKS;
+
+    const num = (v) => {
+      if (v === null || v === undefined || v === "") return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const sc = (v) => Math.round(v * WORLD_SCALE * 10) / 10;
+
+    let silo = LANDMARKS.silo;
+    if (sceneLandmarks.barn && typeof sceneLandmarks.barn === "object") {
+      const b = sceneLandmarks.barn;
+      const x = num(b.x) !== null ? sc(num(b.x)) : silo.x;
+      const y = num(b.y) !== null ? sc(num(b.y)) : silo.y;
+      const w = num(b.w) !== null ? sc(num(b.w)) : silo.w;
+      const h = num(b.h) !== null ? sc(num(b.h)) : silo.h;
+      const badgeX = num(b.badgeX) !== null
+        ? sc(num(b.badgeX))
+        : (num(b.x) !== null || num(b.w) !== null ? Math.round((x + w * 0.51) * 10) / 10 : silo.badgeX);
+      const badgeY = num(b.badgeY) !== null
+        ? sc(num(b.badgeY))
+        : (num(b.y) !== null ? Math.round((y + 6) * 10) / 10 : silo.badgeY);
+      silo = { x, y, w, h, badgeX, badgeY };
+    }
+
+    let trough = LANDMARKS.trough;
+    if (sceneLandmarks.bowl && typeof sceneLandmarks.bowl === "object") {
+      const b = sceneLandmarks.bowl;
+      const x = num(b.x) !== null ? sc(num(b.x)) : trough.x;
+      const y = num(b.y) !== null ? sc(num(b.y)) : trough.y;
+      const w = num(b.w) !== null ? sc(num(b.w)) : trough.w;
+      const h = num(b.h) !== null ? sc(num(b.h)) : trough.h;
+      const badgeX = num(b.badgeX) !== null
+        ? sc(num(b.badgeX))
+        : (num(b.x) !== null || num(b.w) !== null ? Math.round((x + w * 0.485) * 10) / 10 : trough.badgeX);
+      const badgeY = num(b.badgeY) !== null
+        ? sc(num(b.badgeY))
+        : (num(b.y) !== null ? Math.round(Math.max(24, y - 60) * 10) / 10 : trough.badgeY);
+      trough = { x, y, w, h, badgeX, badgeY };
+    }
+
+    let barn = LANDMARKS.barn;
+    if (sceneLandmarks.pen && typeof sceneLandmarks.pen === "object") {
+      const p = sceneLandmarks.pen;
+      const x = num(p.x) !== null ? sc(num(p.x)) : barn.x;
+      const y = num(p.y) !== null ? sc(num(p.y)) : barn.y;
+      const w = num(p.w) !== null ? sc(num(p.w)) : barn.w;
+      const h = num(p.h) !== null ? sc(num(p.h)) : barn.h;
+      const rawSignX = num(p.signX) ?? num(p.roofSignX) ?? num(p.badgeX);
+      const rawSignY = num(p.signY) ?? num(p.roofSignY) ?? num(p.badgeY);
+      const roofSignX = rawSignX !== null ? sc(rawSignX) : Math.round((x + w * 0.512) * 10) / 10;
+      const roofSignY = rawSignY !== null ? sc(rawSignY) : Math.round((y + h * 0.118) * 10) / 10;
+
+      const rawSpots = Array.isArray(p.haySpots) ? p.haySpots : (Array.isArray(p.restSpots) ? p.restSpots : null);
+      let haySpots;
+      if (rawSpots && rawSpots.length > 0) {
+        haySpots = rawSpots
+          .map((sp) => {
+            if (!sp || typeof sp !== "object") return null;
+            const sx = num(sp.x);
+            const sy = num(sp.y);
+            if (sx === null || sy === null) return null;
+            const wx = sc(sx);
+            const wy = sc(sy);
+            const spScale = num(sp.scale) !== null
+              ? Number(clamp(num(sp.scale), 0.35, 1.4).toFixed(3))
+              : Number(clamp(depthScale(wy), 0.50, 0.90).toFixed(3));
+            return { x: wx, y: wy, scale: spScale };
+          })
+          .filter(Boolean);
+        if (haySpots.length === 1) {
+          haySpots.push({
+            x: Math.round((haySpots[0].x + 96) * 10) / 10,
+            y: Math.round((haySpots[0].y + 10) * 10) / 10,
+            scale: haySpots[0].scale,
+          });
+        }
+      }
+      if (!haySpots || haySpots.length === 0) {
+        const s0y = Math.round((y + h * 0.743) * 10) / 10;
+        const s1y = Math.round((y + h * 0.779) * 10) / 10;
+        haySpots = [
+          { x: Math.round((x + w * 0.414) * 10) / 10, y: s0y, scale: Number(clamp(depthScale(s0y), 0.52, 0.88).toFixed(3)) },
+          { x: Math.round((x + w * 0.673) * 10) / 10, y: s1y, scale: Number(clamp(depthScale(s1y), 0.52, 0.88).toFixed(3)) },
+        ];
+      }
+      barn = { x, y, w, h, roofSignX, roofSignY, haySpots };
+    }
+
+    let mailbox = LANDMARKS.mailbox;
+    if (sceneLandmarks.mailbox && typeof sceneLandmarks.mailbox === "object") {
+      const m = sceneLandmarks.mailbox;
+      const w = num(m.w) !== null ? sc(num(m.w)) : mailbox.w;
+      const h = num(m.h) !== null ? sc(num(m.h)) : mailbox.h;
+      const fxRaw = num(m.footX);
+      const fyRaw = num(m.footY);
+      const xRaw = num(m.x);
+      const yRaw = num(m.y);
+      const footX = fxRaw !== null ? sc(fxRaw) : (xRaw !== null ? Math.round((sc(xRaw) + w * 0.48) * 10) / 10 : mailbox.footX);
+      const footY = fyRaw !== null ? sc(fyRaw) : (yRaw !== null ? Math.round((sc(yRaw) + h * 0.955) * 10) / 10 : mailbox.footY);
+      const x = xRaw !== null ? sc(xRaw) : Math.round((footX - w * 0.48) * 10) / 10;
+      const y = yRaw !== null ? sc(yRaw) : Math.round((footY - h * 0.955) * 10) / 10;
+      mailbox = { footX, footY, x, y, w, h };
+    }
+
+    return {
+      silo,
+      trough,
+      windmill: LANDMARKS.windmill,
+      barn,
+      mailbox,
+    };
+  }
+
+  /**
+   * Universal flat walkable ground safe polygon (2784x1566 world coords, clockwise, convex & star-shaped).
+   * Covers the full lower-middle 65% wide flat ground across all 4 wide-ground maps:
+   * - Horizontal: full width x ∈ [100, 2684]
+   * - Vertical: from distant-landmark base y = 610 down to foreground y = 1500
+   * - Top-left / top-right corners gently beveled only to clear upper sky & distant corner silhouettes.
+   */
+  const WALKABLE_GROUND_POLYGON = Object.freeze([
+    Object.freeze({ x: 260,  y: 610 }),  // (0.093, 0.390) upper-left wide plaza below horizon/sky
+    Object.freeze({ x: 2524, y: 610 }),  // (0.907, 0.390) upper-right wide plaza below horizon/sky
+    Object.freeze({ x: 2684, y: 740 }),  // (0.964, 0.473) far-right upper flat ground (gentle corner bevel)
+    Object.freeze({ x: 2684, y: 1500 }), // (0.964, 0.958) far-right foreground flat ground
+    Object.freeze({ x: 100,  y: 1500 }), // (0.036, 0.958) far-left foreground flat ground
+    Object.freeze({ x: 100,  y: 740 }),  // (0.036, 0.473) far-left upper flat ground (gentle corner bevel)
+  ]);
+  const WALKABLE_GROUND_CENTER = Object.freeze({ x: 1392, y: 1080 });
+
+  /**
+   * Axis-aligned bounding envelope of WALKABLE_GROUND_POLYGON.
+   * Fine-grained containment is always enforced against WALKABLE_GROUND_POLYGON + COLLIDERS.
    */
   const WALKABLE_BOUNDS = Object.freeze({
-    minX: 185,
-    maxX: 1690,
-    minY: 455,
-    maxY: 965,
+    minX: 100,
+    maxX: 2684,
+    minY: 610,
+    maxY: 1500,
   });
 
   /**
-   * Safe grass bounds for user-dragged topic sheep placement (strictly below horizon/sky/top-HUD and clear of viewport edges).
+   * Safe grass bounds for user-dragged topic sheep placement (full lower-middle wide flat ground).
    */
   const SHEEP_DROP_BOUNDS = Object.freeze({
-    minX: 220,
-    maxX: 1655,
-    minY: 472,
-    maxY: 942,
+    minX: 112,
+    maxX: 2672,
+    minY: 618,
+    maxY: 1492,
   });
 
+  /**
+   * Active foreground obstacle colliders shared across all wide-ground maps.
+   * Only the dynamically rendered roadside mailbox post blocks ground placement;
+   * old narrow-map static foliage/building boxes were removed so all 4 wide maps stay open edge-to-edge.
+   */
   const COLLIDERS = Object.freeze([
-    { id: "barn-silo", kind: "rect", x: 245, y: 200, w: 500, h: 332 },
-    { id: "water-trough", kind: "rect", x: 205, y: 495, w: 270, h: 162 },
-    { id: "windmill-hill", kind: "rect", x: 1230, y: 160, w: 240, h: 292 },
-    { id: "windmill-rocks", kind: "rect", x: 1245, y: 465, w: 275, h: 78 },
-    { id: "sheep-shed", kind: "rect", x: 1565, y: 430, w: 355, h: 275 },
-    { id: "mailbox-post", kind: "circle", x: 760, y: 630, r: 112 },
-    { id: "left-foliage", kind: "rect", x: 0, y: 0, w: 215, h: 780 },
-    { id: "bottom-right-bush", kind: "rect", x: 1660, y: 840, w: 260, h: 240 },
+    { id: "mailbox-post", kind: "circle", x: 1102, y: 914, r: 128 },
   ]);
 
   /**
-   * Scenic dirt-road & slope waypoints for Border Collie's natural patrol.
+   * Scenic patrol waypoints for Border Collie spanning the full wide flat ground.
    */
   const PATROL_WAYPOINTS = Object.freeze([
-    { x: 878, y: 654 }, // Sunny central road fork (home)
-    { x: 645, y: 718 }, // Mid-left dirt road bend
-    { x: 455, y: 810 }, // Foreground-left sunlit road
-    { x: 735, y: 760 }, // Foreground meadow edge
-    { x: 1095, y: 615 }, // Road crossing toward windmill
-    { x: 1185, y: 505 }, // Mid-right path up to windmill
-    { x: 965, y: 585 }, // Central valley lookout
+    { x: 1360, y: 1088 }, // Sunny central courtyard road fork (home)
+    { x: 840,  y: 1210 }, // Mid-left open meadow
+    { x: 460,  y: 1310 }, // Far-left sunlit ground
+    { x: 1280, y: 1340 }, // Foreground central meadow
+    { x: 1920, y: 1210 }, // Mid-right open meadow
+    { x: 2340, y: 1140 }, // Far-right sunlit clearing
+    { x: 1560, y: 780 },  // Upper-middle plaza lookout
   ]);
 
   /**
-   * 3-Tier Depth-Layered Spatial Zones (1920x1080 world coords, clear of all landmarks & colliders):
-   *  - Far Background (y ~ 468..536, scale ~0.73x..0.78x): WINDMILL_NAP_SLOTS — scheduled/timer napping sheep
-   *  - Mid-ground (y ~ 588..668, scale ~0.82x..0.88x): IDLE_GRAZE_SLOTS — completed/idle head-down grazing sheep
-   *  - Foreground (y ~ 815..928, scale ~0.99x..1.07x): ATTENTION_SLOTS & MEADOW_ROAM_SLOTS — working & attention sheep closest to camera
+   * 3-Tier Depth-Layered Spatial Zones (2784x1566 wide flat ground, strictly inside WALKABLE_GROUND_POLYGON):
+   *  - Upper Plaza (y ~ 680..850): WINDMILL_NAP_SLOTS — scheduled/timer napping sheep
+   *  - Mid-Ground Full-Width Meadow (y ~ 920..1240): IDLE_GRAZE_SLOTS — completed/idle grazing sheep (30 spacious slots across full width)
+   *  - Foreground Wide Meadow (y ~ 1300..1455): ATTENTION_SLOTS & MEADOW_ROAM_SLOTS — working & attention sheep
    */
   const WINDMILL_NAP_SLOTS = Object.freeze([
-    { id: "wm-1", x: 1135, y: 478, rx: 22, ry: 12 },
-    { id: "wm-2", x: 935, y: 492, rx: 22, ry: 12 },
-    { id: "wm-3", x: 790, y: 482, rx: 22, ry: 12 },
-    { id: "wm-4", x: 1265, y: 534, rx: 22, ry: 12 },
-    { id: "wm-5", x: 1045, y: 522, rx: 22, ry: 12 },
-    { id: "wm-6", x: 1450, y: 540, rx: 22, ry: 12 },
-    { id: "wm-7", x: 880, y: 538, rx: 22, ry: 12 },
-    { id: "wm-8", x: 1360, y: 526, rx: 22, ry: 12 },
+    { id: "wm-1",  x: 560,  y: 700, rx: 32, ry: 14 },
+    { id: "wm-2",  x: 860,  y: 690, rx: 32, ry: 14 },
+    { id: "wm-3",  x: 1160, y: 685, rx: 32, ry: 14 },
+    { id: "wm-4",  x: 1460, y: 685, rx: 32, ry: 14 },
+    { id: "wm-5",  x: 1760, y: 690, rx: 32, ry: 14 },
+    { id: "wm-6",  x: 2060, y: 700, rx: 32, ry: 14 },
+    { id: "wm-7",  x: 2340, y: 720, rx: 30, ry: 14 },
+    { id: "wm-8",  x: 710,  y: 790, rx: 32, ry: 14 },
+    { id: "wm-9",  x: 1380, y: 785, rx: 32, ry: 14 },
+    { id: "wm-10", x: 1680, y: 790, rx: 32, ry: 14 },
+    { id: "wm-11", x: 1980, y: 795, rx: 32, ry: 14 },
+    { id: "wm-12", x: 2280, y: 805, rx: 30, ry: 14 },
   ]);
 
-  // 16 spacious, naturally staggered mid-ground slots spanning LEFT, CENTER, and RIGHT open meadow
-  // (every slot >=135px horizontal / >=68px vertical separation & strictly clear of mailbox/barn/trough!)
+  // 30 spacious, brick-staggered mid-ground slots spanning full LEFT, CENTER, and RIGHT wide flat ground
   const IDLE_GRAZE_SLOTS = Object.freeze([
-    { id: "idle-1",  x: 1265, y: 604, rx: 28, ry: 14 },
-    { id: "idle-2",  x: 560,  y: 638, rx: 28, ry: 14 },
-    { id: "idle-3",  x: 1470, y: 668, rx: 28, ry: 14 },
-    { id: "idle-4",  x: 1055, y: 626, rx: 28, ry: 14 },
-    { id: "idle-5",  x: 1320, y: 716, rx: 28, ry: 14 },
-    { id: "idle-6",  x: 455,  y: 718, rx: 28, ry: 14 },
-    { id: "idle-7",  x: 1410, y: 598, rx: 28, ry: 14 },
-    { id: "idle-8",  x: 965,  y: 592, rx: 28, ry: 14 },
-    { id: "idle-9",  x: 1155, y: 706, rx: 28, ry: 14 },
-    { id: "idle-10", x: 645,  y: 742, rx: 28, ry: 14 },
-    { id: "idle-11", x: 1515, y: 746, rx: 28, ry: 14 },
-    { id: "idle-12", x: 895,  y: 718, rx: 28, ry: 14 },
-    { id: "idle-13", x: 350,  y: 752, rx: 28, ry: 14 },
-    { id: "idle-14", x: 1035, y: 756, rx: 28, ry: 14 },
-    { id: "idle-15", x: 1225, y: 762, rx: 28, ry: 14 },
-    { id: "idle-16", x: 1390, y: 764, rx: 28, ry: 14 },
+    // Row 1 (y ~ 930..948, full width avoiding mailbox at 1102,914)
+    { id: "idle-1",  x: 250,  y: 940, rx: 34, ry: 16 },
+    { id: "idle-2",  x: 520,  y: 936, rx: 36, ry: 16 },
+    { id: "idle-3",  x: 790,  y: 942, rx: 36, ry: 16 },
+    { id: "idle-4",  x: 1360, y: 934, rx: 36, ry: 16 },
+    { id: "idle-5",  x: 1630, y: 938, rx: 36, ry: 16 },
+    { id: "idle-6",  x: 1900, y: 934, rx: 36, ry: 16 },
+    { id: "idle-7",  x: 2170, y: 940, rx: 36, ry: 16 },
+    { id: "idle-8",  x: 2450, y: 946, rx: 34, ry: 16 },
+    // Row 2 (y ~ 1035..1055, brick-staggered across full width)
+    { id: "idle-9",  x: 380,  y: 1046, rx: 36, ry: 16 },
+    { id: "idle-10", x: 640,  y: 1040, rx: 36, ry: 16 },
+    { id: "idle-11", x: 900,  y: 1050, rx: 36, ry: 16 },
+    { id: "idle-12", x: 1240, y: 1054, rx: 36, ry: 16 },
+    { id: "idle-13", x: 1500, y: 1044, rx: 36, ry: 16 },
+    { id: "idle-14", x: 1760, y: 1048, rx: 36, ry: 16 },
+    { id: "idle-15", x: 2020, y: 1042, rx: 36, ry: 16 },
+    { id: "idle-16", x: 2290, y: 1048, rx: 36, ry: 16 },
+    { id: "idle-17", x: 2540, y: 1052, rx: 32, ry: 15 },
+    // Row 3 (y ~ 1142..1160, full width)
+    { id: "idle-18", x: 230,  y: 1152, rx: 34, ry: 16 },
+    { id: "idle-19", x: 490,  y: 1148, rx: 36, ry: 16 },
+    { id: "idle-20", x: 750,  y: 1154, rx: 36, ry: 16 },
+    { id: "idle-21", x: 1010, y: 1146, rx: 36, ry: 16 },
+    { id: "idle-22", x: 1270, y: 1152, rx: 36, ry: 16 },
+    { id: "idle-23", x: 1530, y: 1148, rx: 36, ry: 16 },
+    { id: "idle-24", x: 1790, y: 1154, rx: 36, ry: 16 },
+    { id: "idle-25", x: 2050, y: 1148, rx: 36, ry: 16 },
+    { id: "idle-26", x: 2310, y: 1154, rx: 36, ry: 16 },
+    { id: "idle-27", x: 2560, y: 1158, rx: 32, ry: 15 },
+    // Row 4 (y ~ 1235..1248, lower-mid accents)
+    { id: "idle-28", x: 620,  y: 1242, rx: 36, ry: 16 },
+    { id: "idle-29", x: 1390, y: 1238, rx: 36, ry: 16 },
+    { id: "idle-30", x: 2180, y: 1242, rx: 36, ry: 16 },
   ]);
 
   const ATTENTION_SLOTS = Object.freeze([
-    { id: "attn-1", x: 955, y: 842, rx: 30, ry: 16 },
-    { id: "attn-2", x: 740, y: 862, rx: 30, ry: 16 },
-    { id: "attn-3", x: 1175, y: 856, rx: 30, ry: 16 },
-    { id: "attn-4", x: 855, y: 912, rx: 30, ry: 16 },
-    { id: "attn-5", x: 1080, y: 914, rx: 30, ry: 16 },
+    { id: "attn-1", x: 1392, y: 1348, rx: 38, ry: 16 },
+    { id: "attn-2", x: 1080, y: 1354, rx: 38, ry: 16 },
+    { id: "attn-3", x: 1705, y: 1352, rx: 38, ry: 16 },
+    { id: "attn-4", x: 780,  y: 1368, rx: 36, ry: 16 },
+    { id: "attn-5", x: 2010, y: 1364, rx: 36, ry: 16 },
+    { id: "attn-6", x: 1235, y: 1434, rx: 36, ry: 16 },
+    { id: "attn-7", x: 1550, y: 1436, rx: 36, ry: 16 },
+    { id: "attn-8", x: 1865, y: 1430, rx: 36, ry: 16 },
   ]);
 
   const MEADOW_ROAM_SLOTS = Object.freeze([
-    { id: "roam-1", x: 1075, y: 846, rx: 86, ry: 30 },
-    { id: "roam-2", x: 780, y: 856, rx: 84, ry: 30 },
-    { id: "roam-3", x: 1320, y: 852, rx: 82, ry: 30 },
-    { id: "roam-4", x: 560, y: 878, rx: 78, ry: 28 },
-    { id: "roam-5", x: 930, y: 916, rx: 84, ry: 24 },
-    { id: "roam-6", x: 1200, y: 916, rx: 82, ry: 24 },
-    { id: "roam-7", x: 670, y: 916, rx: 76, ry: 24 },
-    { id: "roam-8", x: 1445, y: 868, rx: 74, ry: 28 },
+    { id: "roam-1",  x: 1420, y: 1345, rx: 190, ry: 52 },
+    { id: "roam-2",  x: 980,  y: 1355, rx: 185, ry: 52 },
+    { id: "roam-3",  x: 1860, y: 1350, rx: 185, ry: 52 },
+    { id: "roam-4",  x: 560,  y: 1365, rx: 175, ry: 50 },
+    { id: "roam-5",  x: 2260, y: 1360, rx: 175, ry: 50 },
+    { id: "roam-6",  x: 1200, y: 1430, rx: 180, ry: 38 },
+    { id: "roam-7",  x: 1640, y: 1432, rx: 180, ry: 38 },
+    { id: "roam-8",  x: 780,  y: 1438, rx: 165, ry: 36 },
+    { id: "roam-9",  x: 2060, y: 1434, rx: 165, ry: 36 },
+    { id: "roam-10", x: 320,  y: 1375, rx: 145, ry: 48 },
+    { id: "roam-11", x: 2480, y: 1370, rx: 145, ry: 48 },
   ]);
 
   const MACHINE_CAMP_SLOTS = Object.freeze([
-    { id: "camp-hub", grazeX: 1180, grazeY: 735, rx: 185, ry: 82 },
-    { id: "camp-remote-1", grazeX: 590, grazeY: 828, rx: 155, ry: 68 },
-    { id: "camp-remote-2", grazeX: 1475, grazeY: 790, rx: 148, ry: 68 },
-    { id: "camp-remote-3", grazeX: 1030, grazeY: 560, rx: 140, ry: 52 },
+    { id: "camp-hub",      grazeX: 1392, grazeY: 1160, rx: 310, ry: 120 },
+    { id: "camp-remote-1", grazeX: 560,  grazeY: 1260, rx: 280, ry: 110 },
+    { id: "camp-remote-2", grazeX: 2220, grazeY: 1220, rx: 280, ry: 110 },
+    { id: "camp-remote-3", grazeX: 1392, grazeY: 790,  rx: 260, ry: 78 },
   ]);
 
-  // Dedicated sunlit foreground-left Visitor Meadow for online peer dogs (clear of sheep, trough, camps & mailbox).
+  // Dedicated sunlit foreground-left Visitor Meadow for online peer dogs (strictly inside safe ground polygon).
   // Horizontally staggered from PEER_OFFLINE_SLOTS so unread bubbles above online peers never cover offline peers.
   const PEER_VISITOR_SLOTS = Object.freeze([
-    { id: "peer-1", x: 298, y: 892, rx: 22, ry: 10 },
-    { id: "peer-2", x: 434, y: 932, rx: 22, ry: 10 },
-    { id: "peer-3", x: 520, y: 846, rx: 20, ry: 10 },
-    { id: "peer-4", x: 366, y: 824, rx: 18, ry: 8 },
-    { id: "peer-5", x: 222, y: 950, rx: 18, ry: 8 },
-    { id: "peer-6", x: 234, y: 822, rx: 18, ry: 8 },
+    { id: "peer-1", x: 320, y: 1288, rx: 32, ry: 14 },
+    { id: "peer-2", x: 465, y: 1365, rx: 30, ry: 14 },
+    { id: "peer-3", x: 560, y: 1275, rx: 28, ry: 14 },
+    { id: "peer-4", x: 350, y: 1435, rx: 26, ry: 12 },
+    { id: "peer-5", x: 240, y: 1385, rx: 26, ry: 12 },
+    { id: "peer-6", x: 515, y: 1440, rx: 26, ry: 12 },
   ]);
 
-  // Low-key quiet fence-side rest strip for offline/paused paired peers (well below water-trough & horizontally staggered from online slots).
+  // Low-key quiet rest strip for offline/paused paired peers (strictly inside safe ground polygon & horizontally staggered from online slots).
   const PEER_OFFLINE_SLOTS = Object.freeze([
-    { id: "peer-off-1", x: 516, y: 764, rx: 6, ry: 4 },
-    { id: "peer-off-2", x: 380, y: 756, rx: 6, ry: 4 },
-    { id: "peer-off-3", x: 244, y: 764, rx: 6, ry: 4 },
-    { id: "peer-off-4", x: 540, y: 836, rx: 6, ry: 4 },
+    { id: "peer-off-1", x: 530, y: 1215, rx: 8, ry: 4 },
+    { id: "peer-off-2", x: 380, y: 1210, rx: 8, ry: 4 },
+    { id: "peer-off-3", x: 235, y: 1220, rx: 8, ry: 4 },
+    { id: "peer-off-4", x: 645, y: 1240, rx: 8, ry: 4 },
   ]);
 
   const PEER_COAT_ORDER = Object.freeze([
@@ -222,9 +388,9 @@
         } else {
           const extra = onlineIdx - PEER_VISITOR_SLOTS.length;
           base = {
-            x: 245 + (extra % 4) * 58,
-            y: 845 + Math.floor(extra / 4) * 44,
-            rx: 20,
+            x: 638 + (extra % 4) * 76,
+            y: 1272 + Math.floor(extra / 4) * 52,
+            rx: 22,
             ry: 10,
           };
         }
@@ -235,8 +401,8 @@
         } else {
           const extra = offlineIdx - PEER_OFFLINE_SLOTS.length;
           base = {
-            x: 224 + (extra % 3) * 44,
-            y: 792 + Math.floor(extra / 3) * 34,
+            x: 626 + (extra % 3) * 62,
+            y: 1255 + Math.floor(extra / 3) * 44,
             rx: 6,
             ry: 4,
           };
@@ -252,21 +418,21 @@
       const PEER_SEP_Y = 68;
       for (let iter = 0; iter < 18; iter++) {
         let moved = false;
-        // Mailbox clearance (>= 135px)
-        const mbx = mailbox.footX ?? 760;
-        const mby = mailbox.footY ?? 636;
+        // Mailbox clearance (>= 165px)
+        const mbx = mailbox.footX ?? LANDMARKS.mailbox.footX;
+        const mby = mailbox.footY ?? LANDMARKS.mailbox.footY;
         const mdx = px - mbx;
         const mdy = py - mby;
         const mdist = Math.hypot(mdx, mdy) || 1;
-        if (mdist < 135) {
-          px += (mdx / mdist) * (135 - mdist + 4);
-          py += (mdy / mdist) * (135 - mdist + 4);
+        if (mdist < 165) {
+          px += (mdx / mdist) * (165 - mdist + 4);
+          py += (mdy / mdist) * (165 - mdist + 4);
           moved = true;
         }
         // Machine camp ellipse clearance
         for (const isl of islands) {
-          const rx = (isl.rx || 140) + 46;
-          const ry = (isl.ry || 64) + 34;
+          const rx = (isl.rx || 180) + 54;
+          const ry = (isl.ry || 80) + 40;
           const dx = (px - isl.centerX) / rx;
           const dy = (py - isl.centerY) / ry;
           const d = Math.hypot(dx, dy);
@@ -278,13 +444,13 @@
             moved = true;
           }
         }
-        // Sheep clearance (>= 104px so unread greeting bubbles stay clear of nearby sheep)
+        // Sheep clearance (>= 115px)
         for (const sn of sheepNodes) {
           const dx = px - sn.x;
           const dy = py - sn.y;
           const dist = Math.hypot(dx, dy) || 1;
-          if (dist < 104) {
-            const push = (104 - dist) + 4;
+          if (dist < 115) {
+            const push = (115 - dist) + 4;
             px += (dx / dist) * push;
             py += (dy / dist) * push;
             moved = true;
@@ -304,8 +470,8 @@
           }
         }
         const safe = resolveCollision(
-          clamp(px, WALKABLE_BOUNDS.minX + 26, 548),
-          clamp(py, 742, WALKABLE_BOUNDS.maxY - 10),
+          clamp(px, WALKABLE_BOUNDS.minX + 26, 980),
+          clamp(py, 1140, WALKABLE_BOUNDS.maxY - 14),
           24
         );
         px = safe.x;
@@ -346,40 +512,40 @@
    * so it never covers any sheep or pushes any overhead topic pill upward!
    */
   function computeMachinePlaquePosition(island, campSheep) {
-    const cx = Number(island?.centerX ?? 960);
-    const cy = Number(island?.centerY ?? 720);
-    const ry = Number(island?.ry ?? 76);
+    const cx = Number(island?.centerX ?? 1440);
+    const cy = Number(island?.centerY ?? 1185);
+    const ry = Number(island?.ry ?? 96);
     let maxSheepY = cy + ry * 0.55;
     if (Array.isArray(campSheep) && campSheep.length) {
       for (const s of campSheep) {
         if (Number.isFinite(s.y) && s.y > maxSheepY) maxSheepY = s.y;
       }
     }
-    const y = clamp(Math.max(cy + ry + 26, maxSheepY + 34), 520, 995);
+    const y = clamp(Math.max(cy + ry + 30, maxSheepY + 42), 680, 1520);
     return { x: Math.round(cx), y: Math.round(y) };
   }
   const TOPIC_SLOTS = Object.freeze([
-    { id: "center-front", signX: 1035, signY: 735, grazeX: 1155, grazeY: 780, rx: 175, ry: 82 },
-    { id: "mid-right-slope", signX: 1190, signY: 582, grazeX: 1320, grazeY: 602, rx: 145, ry: 55 },
-    { id: "lower-left-grass", signX: 590, signY: 832, grazeX: 720, grazeY: 866, rx: 165, ry: 72 },
-    { id: "right-meadow", signX: 1395, signY: 702, grazeX: 1485, grazeY: 772, rx: 155, ry: 78 },
-    { id: "lower-center", signX: 985, signY: 886, grazeX: 1145, grazeY: 912, rx: 175, ry: 56 },
-    { id: "mid-left-knoll", signX: 540, signY: 588, grazeX: 625, grazeY: 572, rx: 110, ry: 44 },
-    { id: "upper-valley", signX: 915, signY: 522, grazeX: 1010, grazeY: 514, rx: 115, ry: 42 },
-    { id: "far-right-front", signX: 1435, signY: 868, grazeX: 1540, grazeY: 886, rx: 120, ry: 52 },
-    { id: "roadside-south", signX: 410, signY: 888, grazeX: 505, grazeY: 908, rx: 110, ry: 50 },
-    { id: "hill-west", signX: 795, signY: 506, grazeX: 870, grazeY: 494, rx: 95, ry: 38 },
+    { id: "center-front",     signX: 1360, signY: 1140, grazeX: 1475, grazeY: 1180, rx: 260, ry: 110 },
+    { id: "mid-right-slope",  signX: 1860, signY: 1060, grazeX: 2020, grazeY: 1090, rx: 230, ry: 90 },
+    { id: "lower-left-grass", signX: 620,  signY: 1260, grazeX: 780,  grazeY: 1295, rx: 250, ry: 95 },
+    { id: "right-meadow",     signX: 2220, signY: 1165, grazeX: 2360, grazeY: 1215, rx: 210, ry: 95 },
+    { id: "lower-center",     signX: 1340, signY: 1350, grazeX: 1510, grazeY: 1385, rx: 250, ry: 72 },
+    { id: "mid-left-knoll",   signX: 460,  signY: 980,  grazeX: 590,  grazeY: 1015, rx: 220, ry: 85 },
+    { id: "upper-valley",     signX: 1350, signY: 720,  grazeX: 1470, grazeY: 750,  rx: 230, ry: 75 },
+    { id: "far-right-front",  signX: 2180, signY: 1345, grazeX: 2320, grazeY: 1380, rx: 210, ry: 72 },
+    { id: "roadside-south",   signX: 280,  signY: 1340, grazeX: 410,  grazeY: 1375, rx: 185, ry: 72 },
+    { id: "hill-west",        signX: 820,  signY: 740,  grazeX: 940,  grazeY: 770,  rx: 210, ry: 70 },
   ]);
 
   // Free pasture (__free__, unclassified sheep) sits organically in the open foreground meadow (well clear of mailbox)
   const FREE_PASTURE_SLOT = Object.freeze({
     id: "free-meadow",
-    signX: 835,
-    signY: 858,
-    grazeX: 915,
-    grazeY: 895,
-    rx: 150,
-    ry: 62,
+    signX: 1210,
+    signY: 1280,
+    grazeX: 1325,
+    grazeY: 1320,
+    rx: 195,
+    ry: 72,
   });
 
   function clamp(v, lo, hi) {
@@ -405,17 +571,147 @@
     return Number(clamp(raw, DEPTH_SCALE_MIN, DEPTH_SCALE_MAX).toFixed(4));
   }
 
+  function closestPointOnSegment(px, py, ax, ay, bx, by) {
+    const abx = bx - ax;
+    const aby = by - ay;
+    const lenSq = abx * abx + aby * aby;
+    if (lenSq <= 1e-6) return { x: ax, y: ay, distSq: (px - ax) * (px - ax) + (py - ay) * (py - ay) };
+    const t = clamp(((px - ax) * abx + (py - ay) * aby) / lenSq, 0, 1);
+    const cx = ax + abx * t;
+    const cy = ay + aby * t;
+    const dx = px - cx;
+    const dy = py - cy;
+    return { x: cx, y: cy, distSq: dx * dx + dy * dy };
+  }
+
   /**
-   * Check whether a world point (wx, wy) is inside the walkable open meadow (outside building colliders).
+   * Ray-casting test against WALKABLE_GROUND_POLYGON (optionally requiring inward clearance `margin`).
+   */
+  function isPointInGroundPolygon(wx, wy, margin, poly) {
+    const pts = Array.isArray(poly) && poly.length >= 3 ? poly : WALKABLE_GROUND_POLYGON;
+    const x = Number(wx);
+    const y = Number(wy);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i].x, yi = pts[i].y;
+      const xj = pts[j].x, yj = pts[j].y;
+      const intersect = ((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / ((yj - yi) || 1e-9) + xi);
+      if (intersect) inside = !inside;
+    }
+    if (!inside) return false;
+    const m = Math.max(0, Number(margin || 0));
+    if (m <= 0) return true;
+    const mSq = m * m;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const cp = closestPointOnSegment(x, y, pts[j].x, pts[j].y, pts[i].x, pts[i].y);
+      if (cp.distSq < mSq) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Project any world coordinate cleanly into WALKABLE_GROUND_POLYGON with inward clearance `margin`.
+   * Because WALKABLE_GROUND_POLYGON is star-shaped around WALKABLE_GROUND_CENTER, inward pull toward
+   * the interior center is strictly guaranteed to land inside the safe flat ground!
+   */
+  function clampToGroundPolygon(wx, wy, margin) {
+    const inset = clamp(Number(margin || 0), 0, 42);
+    let x = Number.isFinite(Number(wx)) ? Number(wx) : WALKABLE_GROUND_CENTER.x;
+    let y = Number.isFinite(Number(wy)) ? Number(wy) : WALKABLE_GROUND_CENTER.y;
+
+    if (isPointInGroundPolygon(x, y, inset)) {
+      return { x, y };
+    }
+
+    // Find closest boundary point on the polygon
+    let best = null;
+    for (let i = 0, j = WALKABLE_GROUND_POLYGON.length - 1; i < WALKABLE_GROUND_POLYGON.length; j = i++) {
+      const a = WALKABLE_GROUND_POLYGON[j];
+      const b = WALKABLE_GROUND_POLYGON[i];
+      const cp = closestPointOnSegment(x, y, a.x, a.y, b.x, b.y);
+      if (!best || cp.distSq < best.distSq) best = cp;
+    }
+
+    if (!isPointInGroundPolygon(x, y, 0)) {
+      // Outside: snap to nearest boundary point, then pull cleanly inside toward interior center
+      const cx = WALKABLE_GROUND_CENTER.x;
+      const cy = WALKABLE_GROUND_CENTER.y;
+      const dx = cx - best.x;
+      const dy = cy - best.y;
+      const d = Math.hypot(dx, dy) || 1;
+      // Compute a step toward center guaranteed to satisfy the inward margin (idempotent on re-clamp!)
+      let step = Math.min(d * 0.5, inset + 4);
+      x = best.x + (dx / d) * step;
+      y = best.y + (dy / d) * step;
+      for (let k = 0; k < 6 && !isPointInGroundPolygon(x, y, inset); k++) {
+        step = Math.min(d, step + Math.max(4, inset * 0.5));
+        x = best.x + (dx / d) * step;
+        y = best.y + (dy / d) * step;
+      }
+    } else if (inset > 0 && best) {
+      // Inside but within margin of an edge: nudge cleanly inward until margin is satisfied
+      const cx = WALKABLE_GROUND_CENTER.x;
+      const cy = WALKABLE_GROUND_CENTER.y;
+      const dx = x - best.x;
+      const dy = y - best.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 0.5) {
+        const push = inset - d + 0.5;
+        const candX = x + (dx / d) * push;
+        const candY = y + (dy / d) * push;
+        if (isPointInGroundPolygon(candX, candY, inset)) {
+          x = candX;
+          y = candY;
+        } else {
+          const cdx = cx - x;
+          const cdy = cy - y;
+          const cd = Math.hypot(cdx, cdy) || 1;
+          for (let s = 4; s <= Math.min(cd, inset * 3); s += 4) {
+            const tx = x + (cdx / cd) * s;
+            const ty = y + (cdy / cd) * s;
+            if (isPointInGroundPolygon(tx, ty, inset)) {
+              x = tx;
+              y = ty;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Star-shaped safety guard: binary-step toward interior center if sharp corner still fell outside
+    if (!isPointInGroundPolygon(x, y, 0)) {
+      const cx = WALKABLE_GROUND_CENTER.x;
+      const cy = WALKABLE_GROUND_CENTER.y;
+      for (let t = 0.08; t <= 1.0; t += 0.08) {
+        const tx = x + (cx - x) * t;
+        const ty = y + (cy - y) * t;
+        if (isPointInGroundPolygon(tx, ty, 0)) {
+          x = tx;
+          y = ty;
+          break;
+        }
+      }
+    }
+    return { x, y };
+  }
+
+  /**
+   * Check whether a world point (wx, wy) is inside the flat walkable ground polygon and clear of solid colliders.
    */
   function isWalkable(wx, wy, radius) {
     const r = Number(radius || 0);
     if (
-      wx - r < WALKABLE_BOUNDS.minX ||
-      wx + r > WALKABLE_BOUNDS.maxX ||
-      wy - r < WALKABLE_BOUNDS.minY ||
-      wy + r > WALKABLE_BOUNDS.maxY
+      wx < WALKABLE_BOUNDS.minX ||
+      wx > WALKABLE_BOUNDS.maxX ||
+      wy < WALKABLE_BOUNDS.minY ||
+      wy > WALKABLE_BOUNDS.maxY
     ) {
+      return false;
+    }
+    const edgeInset = Math.min(r * 0.45, 18);
+    if (!isPointInGroundPolygon(wx, wy, edgeInset)) {
       return false;
     }
     for (const c of COLLIDERS) {
@@ -429,15 +725,17 @@
   }
 
   /**
-   * Push a world coordinate gently out of any solid obstacle and into walkable bounds.
-   * Clean extension point shared by sheep repulsion, Collie movement, and future farmer avatar.
+   * Push a world coordinate gently out of any solid obstacle and strictly inside WALKABLE_GROUND_POLYGON.
+   * Clean extension point shared by sheep repulsion, Collie movement, drag-drop, and whistle rally.
    */
   function resolveCollision(wx, wy, radius) {
     const r = Number(radius || 18);
-    let x = clamp(wx, WALKABLE_BOUNDS.minX + r, WALKABLE_BOUNDS.maxX - r);
-    let y = clamp(wy, WALKABLE_BOUNDS.minY + r, WALKABLE_BOUNDS.maxY - r);
+    const polyInset = Math.min(r * 0.45, 18);
+    let pt = clampToGroundPolygon(wx, wy, polyInset);
+    let x = pt.x;
+    let y = pt.y;
 
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < 3; pass++) {
       for (const c of COLLIDERS) {
         if (c.kind === "circle") {
           const dx = x - c.x;
@@ -445,10 +743,21 @@
           const d = Math.hypot(dx, dy);
           const minD = c.r + r;
           if (d < minD) {
-            const nx = d > 0.01 ? dx / d : 1;
-            const ny = d > 0.01 ? dy / d : 0;
-            x = c.x + nx * minD;
-            y = c.y + ny * minD;
+            // Try radial push first; if it would exit the safe ground polygon, escape cleanly toward polygon center!
+            const nx = d > 0.01 ? dx / d : 0.72;
+            const ny = d > 0.01 ? dy / d : 0.69;
+            const candX = c.x + nx * (minD + 0.8);
+            const candY = c.y + ny * (minD + 0.8);
+            if (isPointInGroundPolygon(candX, candY, polyInset)) {
+              x = candX;
+              y = candY;
+            } else {
+              const cdx = WALKABLE_GROUND_CENTER.x - c.x;
+              const cdy = WALKABLE_GROUND_CENTER.y - c.y;
+              const cd = Math.hypot(cdx, cdy) || 1;
+              x = c.x + (cdx / cd) * (minD + 1.0);
+              y = c.y + (cdy / cd) * (minD + 1.0);
+            }
           }
         } else {
           const left = c.x - r;
@@ -461,15 +770,16 @@
             const dt = Math.abs(y - top);
             const db = Math.abs(bottom - y);
             const m = Math.min(dl, dr, dt, db);
-            if (m === db) y = bottom;
-            else if (m === dt) y = top;
-            else if (m === dl) x = left;
-            else x = right;
+            if (m === db) y = bottom + 0.5;
+            else if (m === dt) y = top - 0.5;
+            else if (m === dl) x = left - 0.5;
+            else x = right + 0.5;
           }
         }
       }
-      x = clamp(x, WALKABLE_BOUNDS.minX + r, WALKABLE_BOUNDS.maxX - r);
-      y = clamp(y, WALKABLE_BOUNDS.minY + r, WALKABLE_BOUNDS.maxY - r);
+      pt = clampToGroundPolygon(x, y, polyInset);
+      x = pt.x;
+      y = pt.y;
     }
     return { x, y };
   }
@@ -565,9 +875,9 @@
           const dx = b.x - a.x;
           const dy = b.y - a.y;
           const avgScale = (a.scale + b.scale) * 0.5;
-          // Generous elliptical separation: >= 120px horizontal & >= 64px vertical even at far perspective scale
-          const minDx = Math.max(132, 198 * avgScale);
-          const minDy = Math.max(70, 104 * avgScale);
+          // Generous elliptical separation for 2x world: >= 188px horizontal & >= 84px vertical even at far perspective scale
+          const minDx = Math.max(188, 240 * avgScale);
+          const minDy = Math.max(84, 114 * avgScale);
           const nx = dx / minDx;
           const ny = dy / minDy;
           const dist = Math.hypot(nx, ny);
@@ -641,19 +951,19 @@
 
   function pickBestStickySpot(state, occupiedList, keyHash) {
     const pool = state === "scheduled" ? WINDMILL_NAP_SLOTS : IDLE_GRAZE_SLOTS;
-    // Build candidate list: all primary slots + full walkable meadow grid for high-density overflow (zero obstacle-edge pileups!)
+    // Build candidate list: all primary slots + full walkable ground polygon grid for high-density overflow (zero obstacle/wall pileups!)
     const candidates = pool.map((s) => ({ x: s.x, y: s.y, rx: s.rx, ry: s.ry }));
     if (occupiedList.length >= pool.length) {
       if (state === "scheduled") {
-        for (let gx = 780; gx <= 1500; gx += 120) {
-          for (let gy = 472; gy <= 548; gy += 36) {
-            if (isWalkable(gx, gy, 32)) candidates.push({ x: gx, y: gy, rx: 22, ry: 12 });
+        for (let gx = 300; gx <= 2480; gx += 180) {
+          for (let gy = 660; gy <= 880; gy += 64) {
+            if (isWalkable(gx, gy, 32)) candidates.push({ x: gx, y: gy, rx: 30, ry: 14 });
           }
         }
       } else {
-        for (let gx = 340; gx <= 1530; gx += 118) {
-          for (let gy = 590; gy <= 770; gy += 45) {
-            if (isWalkable(gx, gy, 36)) candidates.push({ x: gx, y: gy, rx: 28, ry: 14 });
+        for (let gx = 180; gx <= 2600; gx += 180) {
+          for (let gy = 900; gy <= 1360; gy += 74) {
+            if (isWalkable(gx, gy, 36)) candidates.push({ x: gx, y: gy, rx: 36, ry: 16 });
           }
         }
       }
@@ -666,7 +976,7 @@
       const cand = candidates[(startIdx + step) % candidates.length];
       let minDist = Infinity;
       for (const occ of occupiedList) {
-        const d = Math.hypot((cand.x - occ.x) / 138, (cand.y - occ.y) / 68);
+        const d = Math.hypot((cand.x - occ.x) / 195, (cand.y - occ.y) / 88);
         if (d < minDist) minDist = d;
       }
       if (minDist > bestScore) {
@@ -680,20 +990,20 @@
 
   function slotForIndex(idx) {
     if (idx < TOPIC_SLOTS.length) return TOPIC_SLOTS[idx];
-    // Deterministic organic overflow slot in the wide central/lower meadow
+    // Deterministic organic overflow slot across the full wide flat ground
     const extra = idx - TOPIC_SLOTS.length;
     const angle = extra * 2.39996;
-    const gx = clamp(1060 + Math.cos(angle) * (240 + extra * 26), 440, 1540);
-    const gy = clamp(745 + Math.sin(angle) * (120 + extra * 14), 520, 920);
+    const gx = clamp(1392 + Math.cos(angle) * (460 + extra * 48), 220, 2560);
+    const gy = clamp(1080 + Math.sin(angle) * (220 + extra * 24), 680, 1440);
     const c = resolveCollision(gx, gy, 48);
     return {
       id: `extra-${extra}`,
-      signX: clamp(c.x - 68, 300, 1560),
-      signY: clamp(c.y - 24, 480, 920),
+      signX: clamp(c.x - 86, 180, 2560),
+      signY: clamp(c.y - 28, 660, 1440),
       grazeX: c.x,
       grazeY: c.y,
-      rx: 120,
-      ry: 58,
+      rx: 185,
+      ry: 82,
     };
   }
 
@@ -701,45 +1011,45 @@
     if (state === "scheduled") {
       const idx = counters.sched++;
       if (idx < WINDMILL_NAP_SLOTS.length) return WINDMILL_NAP_SLOTS[idx];
-      // Overflow scheduled sheep stay clustered in the far hillside meadow
+      // Overflow scheduled sheep stay inside upper flat plaza
       const extra = idx - WINDMILL_NAP_SLOTS.length;
       const ang = extra * 2.1 + 0.5;
-      const c = resolveCollision(1240 + Math.cos(ang) * (175 + extra * 26), 545 + Math.sin(ang) * (42 + extra * 10), 38);
-      return { id: `wm-extra-${extra}`, x: c.x, y: clamp(c.y, 490, 610), rx: 22, ry: 12 };
+      const c = resolveCollision(1392 + Math.cos(ang) * (420 + extra * 58), 760 + Math.sin(ang) * (72 + extra * 14), 38);
+      return { id: `wm-extra-${extra}`, x: c.x, y: clamp(c.y, 650, 890), rx: 30, ry: 14 };
     }
     if (state === "attention") {
       const idx = counters.attn++;
       if (idx < ATTENTION_SLOTS.length) return ATTENTION_SLOTS[idx];
       const extra = idx - ATTENTION_SLOTS.length;
-      const c = resolveCollision(960 + ((extra % 2 === 0 ? 1 : -1) * (150 + extra * 48)), 855 + (extra % 2) * 48, 38);
-      return { id: `attn-extra-${extra}`, x: c.x, y: clamp(c.y, 820, 930), rx: 30, ry: 16 };
+      const c = resolveCollision(1392 + ((extra % 2 === 0 ? 1 : -1) * (240 + (extra * 88) % 920)), 1345 + (extra % 2) * 76, 38);
+      return { id: `attn-extra-${extra}`, x: c.x, y: clamp(c.y, 1280, 1455), rx: 38, ry: 18 };
     }
     if (state === "idle") {
       const idx = counters.idle++;
       if (idx < IDLE_GRAZE_SLOTS.length) return IDLE_GRAZE_SLOTS[idx];
-      // Overflow idle sheep stay in the mid-ground left/right grazing band
+      // Overflow idle sheep stay in the broad mid-ground flat clearing across full width
       const extra = idx - IDLE_GRAZE_SLOTS.length;
       const side = extra % 2 === 0 ? 1 : -1;
-      const c = resolveCollision(960 + side * (220 + (extra * 45) % 360), 705 + (extra % 3) * 28, 38);
-      return { id: `idle-extra-${extra}`, x: c.x, y: clamp(c.y, 665, 785), rx: 30, ry: 16 };
+      const c = resolveCollision(1392 + side * (280 + (extra * 96) % 980), 960 + (extra % 4) * 84, 38);
+      return { id: `idle-extra-${extra}`, x: c.x, y: clamp(c.y, 900, 1340), rx: 36, ry: 16 };
     }
     const idx = counters.roam++;
     if (idx < MEADOW_ROAM_SLOTS.length) return MEADOW_ROAM_SLOTS[idx];
     const extra = idx - MEADOW_ROAM_SLOTS.length;
-    const c = resolveCollision(960 + ((extra % 2 === 0 ? 1 : -1) * (130 + (extra * 65) % 420)), 848 + (extra % 2) * 52, 38);
-    return { id: `roam-extra-${extra}`, x: c.x, y: clamp(c.y, 820, 930), rx: 80, ry: 28 };
+    const c = resolveCollision(1392 + ((extra % 2 === 0 ? 1 : -1) * (220 + (extra * 104) % 980)), 1335 + (extra % 2) * 82, 38);
+    return { id: `roam-extra-${extra}`, x: c.x, y: clamp(c.y, 1245, 1455), rx: 155, ry: 48 };
   }
 
   /**
-   * Clamp & collision-resolve a user-dragged topic sheep drop point into valid meadow grass bounds
-   * with continuous perspective depthScale adaptation (never allows placing in sky/HUD or inside landmarks).
+   * Clamp & collision-resolve a user-dragged topic sheep drop point strictly inside WALKABLE_GROUND_POLYGON
+   * with continuous perspective depthScale adaptation (never allows placing on cliffs/walls/sky/HUD or inside landmarks).
    */
   function clampTopicDropPosition(wx, wy, opts) {
     const bounds = (opts && opts.bounds) || SHEEP_DROP_BOUNDS;
     const rawX = Number(wx);
     const rawY = Number(wy);
-    const cx = clamp(Number.isFinite(rawX) ? rawX : 960, bounds.minX, bounds.maxX);
-    const cy = clamp(Number.isFinite(rawY) ? rawY : 740, bounds.minY, bounds.maxY);
+    const cx = clamp(Number.isFinite(rawX) ? rawX : WALKABLE_GROUND_CENTER.x, bounds.minX, bounds.maxX);
+    const cy = clamp(Number.isFinite(rawY) ? rawY : WALKABLE_GROUND_CENTER.y, bounds.minY, bounds.maxY);
     const safe = resolveCollision(cx, cy, 36);
     const x = Math.round(clamp(safe.x, bounds.minX, bounds.maxX) * 10) / 10;
     const y = Math.round(clamp(safe.y, bounds.minY, bounds.maxY) * 10) / 10;
@@ -747,12 +1057,12 @@
   }
 
   /**
-   * Generous hit-box for dragging a sheep into the right-side wooden 羊圈 shed.
+   * Generous hit-box for dragging a sheep into the right-side wooden 羊圈 shed / portal.
    */
   function isPointInBarnDropZone(wx, wy, barnRect) {
     const b = barnRect || LANDMARKS.barn;
     if (!b) return false;
-    const pad = 52;
+    const pad = 76;
     return wx >= b.x - pad && wx <= b.x + b.w + pad && wy >= b.y - pad && wy <= b.y + b.h + pad;
   }
 
@@ -832,6 +1142,7 @@
       const customPositions = (opts && opts.customPositions) || (model && model.customSheepPositions) || null;
       const occupiedIdle = Array.from(sticky.idle.values());
       const occupiedSched = Array.from(sticky.scheduled.values());
+      const occupiedStickyAll = [...occupiedIdle, ...occupiedSched];
 
       // Seed occupied lists with user custom-placed sheep so newly auto-placed sheep avoid landing directly on top of them
       if (customPositions && typeof customPositions === "object") {
@@ -840,6 +1151,7 @@
           if (!cp || !Number.isFinite(Number(cp.x)) || !Number.isFinite(Number(cp.y))) continue;
           const st = topic.state || (topic.attentionTotal > 0 ? "attention" : topic.workingCount > 0 ? "working" : topic.hasWaitingTimer ? "scheduled" : "idle");
           const clamped = clampTopicDropPosition(cp.x, cp.y);
+          occupiedStickyAll.push({ x: clamped.x, y: clamped.y });
           if (st === "scheduled") occupiedSched.push({ x: clamped.x, y: clamped.y });
           else if (st === "idle") occupiedIdle.push({ x: clamped.x, y: clamped.y });
         }
@@ -867,9 +1179,10 @@
           const occ = st === "scheduled" ? occupiedSched : occupiedIdle;
           let spot = map.get(topic.key);
           if (!spot) {
-            spot = pickBestStickySpot(st, occ, h);
+            spot = pickBestStickySpot(st, occupiedStickyAll, h);
             map.set(topic.key, spot);
             occ.push(spot);
+            occupiedStickyAll.push(spot);
           }
           safe = { x: spot.x, y: spot.y };
           roamRx = spot.rx;
@@ -888,16 +1201,16 @@
         const facing = st === "attention" ? (safe.x >= collieHome.x ? -1 : 1) : ((h & 1) === 0 ? 1 : -1);
         const dir = facing >= 0 ? "SE" : "SW";
         const focusRect = {
-          x: Math.max(120, safe.x - 180),
-          y: Math.max(380, safe.y - 135),
-          w: 360,
-          h: 270,
+          x: Math.max(0, safe.x - 240),
+          y: Math.max(420, safe.y - 180),
+          w: 480,
+          h: 360,
         };
         const depthBand = customPlaced
           ? null
           : (st === "scheduled"
-            ? [465, 548]
-            : (st === "idle" ? [584, 712] : [795, 935]));
+            ? [650, 890]
+            : (st === "idle" ? [900, 1265] : [1260, 1465]));
         sheepNodes.push({
           kind: "topic",
           key: topic.key,
@@ -949,10 +1262,10 @@
         const slot = machineSlotForIndex(mIdx);
         const list = byMachine.get(m.id) || [];
         const focusRect = {
-          x: Math.max(120, slot.grazeX - slot.rx - 70),
-          y: Math.max(380, slot.grazeY - slot.ry - 60),
-          w: slot.rx * 2 + 140,
-          h: slot.ry * 2 + 120,
+          x: Math.max(0, slot.grazeX - slot.rx - 90),
+          y: Math.max(420, slot.grazeY - slot.ry - 80),
+          w: slot.rx * 2 + 180,
+          h: slot.ry * 2 + 160,
         };
         islands.push({
           machine: m,
@@ -1001,7 +1314,7 @@
             dir: facing >= 0 ? "SE" : "SW",
             phase: ((h % 628) / 100),
             flockExtra: 0,
-            focusRect: { x: safe.x - 160, y: safe.y - 120, w: 320, h: 240 },
+            focusRect: { x: safe.x - 220, y: safe.y - 165, w: 440, h: 330 },
           });
         });
       });
@@ -1038,6 +1351,7 @@
       sheepNodes,
       peerNodes,
       walkableBounds: WALKABLE_BOUNDS,
+      walkableGroundPolygon: WALKABLE_GROUND_POLYGON,
       colliders: COLLIDERS,
     };
   }
@@ -1098,11 +1412,15 @@
   }
 
   const api = Object.freeze({
+    WORLD_SCALE,
     WORLD_W,
     WORLD_H,
     MAX_SHEEP_PER_TOPIC,
     MAX_TOTAL_VISIBLE_SHEEP,
     LANDMARKS,
+    resolveLandmarks,
+    WALKABLE_GROUND_POLYGON,
+    WALKABLE_GROUND_CENTER,
     WALKABLE_BOUNDS,
     SHEEP_DROP_BOUNDS,
     COLLIDERS,
@@ -1117,6 +1435,8 @@
     pickPeerCoat,
     computePeerNodes,
     depthScale,
+    isPointInGroundPolygon,
+    clampToGroundPolygon,
     isWalkable,
     resolveCollision,
     clampTopicDropPosition,

@@ -99,6 +99,8 @@
 {
   "audio": {
     "preset": "arcade8bit",
+    "bgm": "audio/bgm.mp3",
+    "bgmVolume": 0.20,
     "files": {
       "hero": "audio/hero-action.mp3",
       "sheep": "audio/sheep-hello.wav",
@@ -111,6 +113,12 @@
 }
 ```
 
+- **可选背景音乐与多曲歌单（`audio.bgm` / `audio.bgmList` & `audio.bgmVolume`）**：
+  - 支持单曲与多曲歌单（100% 向后兼容）：
+    - 单曲写法：`"bgm": "audio/bgm.mp3"`（无缝单曲循环）；
+    - 多曲写法：`audio.bgm` 为数组或新增 `audio.bgmList` 数组（最多 20 首），元素支持字符串 `"audio/bgm-1.mp3"` 或对象 `{"src": "audio/bgm-1.mp3", "title": "Ground Stage BGM"}`（`title` 最长 64 字符）；若同时配置 `bgm` 与 `bgmList`，后端会自动合并去重并输出 `bgmPlaylist`（`audio.bgm` 始终指向首曲以兼容旧读取）；
+    - 歌单内每一项均受相同 `.mp3` / `.wav` / `.ogg` / `.m4a` 扩展名白名单与 `realpath` 沙箱校验；
+  - `bgmVolume`：可选基准音量（`0.05`–`0.5`，默认 `0.20`），前端支持独立 BGM 开关（默认静音、严格单曲懒加载、多曲 shuffle-bag 不重复随机轮播、480ms 平滑淡入淡出与手动切歌、播放提示音效时自动避让 ducking、页面切后台自动暂停）。
 - **解析优先级**：皮肤自定义音频文件（`audio.files.<event>`）> 皮肤声明的风格合成预设（`audio.preset`）> 默认草原原版音效（未声明 `audio` 的旧皮肤 100% 向后兼容）；单个文件加载失败时自动平滑回退至 `preset` 或默认音效。
 - **内置 5 套零体积 WebAudio 风格预设（`audio.preset`）**：
   - `"shanshui"`：中国山水古风（五声古琴拨弦、清雅竹笛、玉磬轻鸣，内置山水画皮肤已默认启用）；
