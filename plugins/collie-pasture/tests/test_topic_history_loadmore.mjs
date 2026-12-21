@@ -518,3 +518,27 @@ test("Topic popover UI: scrolling near top auto-triggers debounced older-history
   drawer.close();
 });
 
+test("Topic history pagination: fetchTopicOlderHistory sets hasMore=false when nextCursor === cursor (stuck cursor guard)", async () => {
+  const body = {
+    entries: [
+      { id: "e50", role: "collie", topic: "StuckTopic", text: "same oldest", at: "2026-12-20T10:00:00Z" },
+    ],
+    has_older: true,
+    oldest_id: "e50",
+    newest_id: "e50",
+  };
+  const { actionsMod } = createEnv(async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    text: async () => JSON.stringify(body),
+    json: async () => body,
+  }));
+  const res = await actionsMod.fetchTopicOlderHistory("StuckTopic", {
+    before: "e50",
+    limit: 10,
+  });
+  assert.equal(res.hasMore, false, "Stuck cursor (nextCursor === cursor) must force hasMore=false");
+  assert.equal(res.scannedPages, 1);
+});
+

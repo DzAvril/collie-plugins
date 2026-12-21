@@ -502,10 +502,8 @@
       const nextCursor = String(page.oldestId || "").trim();
       if (!hasOlder || !nextCursor || nextCursor === cursor || pageEntries.length === 0) {
         cursor = nextCursor || cursor;
-        if (!hasOlder || !nextCursor || nextCursor === cursor || pageEntries.length === 0) {
-          if (!hasOlder || !nextCursor || pageEntries.length === 0) hasOlder = false;
-          break;
-        }
+        hasOlder = false;
+        break;
       }
       cursor = nextCursor;
     }

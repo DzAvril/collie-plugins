@@ -1592,6 +1592,8 @@
         : (track ? track.total : (avail ? 1 : 0));
       const isMulti = trackCount > 1;
       if (btn) {
+        const showBtn = avail || on;
+        btn.classList.toggle("hidden", !showBtn);
         btn.setAttribute("aria-pressed", String(on));
         btn.classList.toggle("is-unavailable", !avail);
         btn.dataset.bgmAvailable = avail ? "1" : "0";
@@ -1628,7 +1630,7 @@
           : "切换下一首背景音乐";
       }
       if (loopBtn) {
-        const showLoop = on && avail;
+        const showLoop = on && avail && isMulti;
         loopBtn.classList.toggle("hidden", !showLoop);
         loopBtn.classList.toggle("is-single", isSingleLoop);
         loopBtn.setAttribute("aria-pressed", String(isSingleLoop));

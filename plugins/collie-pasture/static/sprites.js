@@ -323,7 +323,7 @@
       } else {
         continue;
       }
-      if (!src || src.length > 320 || /[\s\x00-\x1f\\?#]/.test(src)) continue;
+      if (!isSafeAudioUrl(src)) continue;
       if (seen.has(src)) {
         const idx = seen.get(src);
         if (!list[idx].title && title) {

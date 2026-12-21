@@ -411,3 +411,55 @@ test("Drawer open unread sync: switching directly from TopicA to TopicB flushes 
   assert.equal(pen1.unreadCount, 0, "Direct topic switch must flush Topic1 displayed cursor e305");
   drawer.close();
 });
+
+test("Drawer open unread sync: syncOpenTopicReadNow updates synced cursor before store.markTopicRead to avoid re-entrant timer & close redraw", () => {
+  const t0 = Date.now() - 30_000;
+  const t1 = t0 + 10_000;
+
+  const origSetTimeout = globalThis.setTimeout;
+  const scheduledDelays = [];
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    scheduledDelays.push(ms);
+    return origSetTimeout(fn, ms, ...args);
+  };
+
+  try {
+    const { liveStore, drawer } = createHarness({
+      router: { alive: true, status: "idle" },
+      topics: [{ topic: "NoReenter", root_id: "rNR", latest_at: new Date(t0).toISOString() }],
+      entries: [
+        { id: "e400", role: "collie", topic: "NoReenter", text: "第一条", at: new Date(t0).toISOString() },
+      ],
+      workers: [],
+    });
+
+    drawer.open("topic", "NoReenter");
+    liveStore.state.superSnap = {
+      ...liveStore.state.superSnap,
+      topics: [{ topic: "NoReenter", root_id: "rNR", latest_at: new Date(t1).toISOString() }],
+      entries: [
+        ...liveStore.state.superSnap.entries,
+        { id: "e401", role: "collie", topic: "NoReenter", text: "新消息触发同步", at: new Date(t1).toISOString() },
+      ],
+    };
+    liveStore.recompute("sse-arrive");
+
+    // Clear recorded delays before flushing via close()
+    scheduledDelays.length = 0;
+    let markReadCalls = 0;
+    const origMark = liveStore.markTopicRead.bind(liveStore);
+    liveStore.markTopicRead = (...args) => {
+      markReadCalls += 1;
+      return origMark(...args);
+    };
+
+    drawer.close();
+    assert.equal(markReadCalls, 1, "close() must invoke markTopicRead once");
+    assert.ok(
+      !scheduledDelays.includes(180),
+      `syncOpenTopicReadNow must not re-entrantly schedule an extra 180ms sync timer, got delays: ${JSON.stringify(scheduledDelays)}`
+    );
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});

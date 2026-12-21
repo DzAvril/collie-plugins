@@ -85,6 +85,11 @@
 - **`palettes`**：`light` / `dark` 两组 Canvas 标牌/徽章配色（部分填写即可，缺失项自动继承默认配色）。
 - **`scene`**：
   - 坐标与风格：`windmillHub`、`moon`、`lanterns`、`foliageStyle`（`"meadow" | "shanshui" | "cartoon" | "none"`）、`cloudStyle`（`"watercolor" | "ink" | "cartoon"`）、`leafStyle`（`"meadow" | "bamboo"`）、`gameBadgeAccent`（`"ok" | "attn"`）；
+  - `landmarks`（可选场景地标锚点/包围盒配置，按自定义背景位置校准设施点击热区与标牌锚点）：
+    - `barn`：`{ x, y, w, h, badgeX?, badgeY? }`（主控谷仓热区与徽章锚点）；
+    - `bowl`：`{ x, y, w, h, badgeX?, badgeY? }`（食槽/饲料盆热区与徽章锚点）；
+    - `mailbox`：`{ x, y, w, h, footX?, footY? }`（邮箱热区与落脚点锚点）；
+    - `pen`：`{ x, y, w, h, signX?, signY?, roofSignX?, roofSignY?, badgeX?, badgeY?, haySpots?: [{ x, y, scale? }] }`（休息羊圈热区、标牌/屋顶牌锚点与草垛休息位，兼容别名 `restSpots`）；
   - `labels`：全局设施与主题文案自定义，支持键包括：`siloCard`、`siloTooltip`、`troughCard`、`troughTooltip`、`troughDesc`、`barn`、`barnTooltip`、`barnDropHover`、`barnDropHint`、`mailbox`、`mailboxTooltip`、`pending`、`postcardBrand`、`scene`、`meadow`、`topicUnit`、`topicCounter`、`sheepUnit`、`sheepLabel`、`sheepCounter`、`hero`、`rally`。
 - **`facilities` / `ui`（可选顶层文案别名）**：当未在 `scene.labels` 中显式设置对应键时自动作为回退别名：
   - `facilities`：支持 `pen` / `barn`（映射至 `barn`）、`scene` / `meadow`（映射至 `scene`）、`silo`（`siloCard`）、`trough`（`troughCard`）、`mailbox`（`mailbox`），字段值可为字符串或 `{ label / name }` 对象；
@@ -101,6 +106,7 @@
     "preset": "arcade8bit",
     "bgm": "audio/bgm.mp3",
     "bgmVolume": 0.20,
+    "scoreCombo": ["audio/combo-1.mp3", "audio/combo-2.mp3", "audio/combo-3.mp3"],
     "files": {
       "hero": "audio/hero-action.mp3",
       "sheep": "audio/sheep-hello.wav",
@@ -119,6 +125,9 @@
     - 多曲写法：`audio.bgm` 为数组或新增 `audio.bgmList` 数组（最多 20 首），元素支持字符串 `"audio/bgm-1.mp3"` 或对象 `{"src": "audio/bgm-1.mp3", "title": "Ground Stage BGM"}`（`title` 最长 64 字符）；若同时配置 `bgm` 与 `bgmList`，后端会自动合并去重并输出 `bgmPlaylist`（`audio.bgm` 始终指向首曲以兼容旧读取）；
     - 歌单内每一项均受相同 `.mp3` / `.wav` / `.ogg` / `.m4a` 扩展名白名单与 `realpath` 沙箱校验；
   - `bgmVolume`：可选基准音量（`0.05`–`0.5`，默认 `0.20`），前端支持独立 BGM 开关（默认静音、严格单曲懒加载、多曲 shuffle-bag 不重复随机轮播、480ms 平滑淡入淡出与手动切歌、播放提示音效时自动避让 ducking、页面切后台自动暂停）。
+- **可选连击递增得分音效（`audio.scoreCombo`）**：
+  - 接受最多 12 个包内音频相对路径组成的字符串数组（如 `["audio/combo-1.mp3", "audio/combo-2.mp3", ...]`），每项均受 `.mp3` / `.wav` / `.ogg` / `.m4a` 白名单与 `realpath` 沙箱校验；
+  - 在小游戏连续得分（如跳山羊连跳、牧羊连进）时按当前连击次数递增选取音阶播放（超出数组长度后保持末项），并在新一击触发时平滑淡出前一条连击音以防叠音失真；未声明或加载失败时自动回退至 `audio.files.score` / `audio.preset`。
 - **解析优先级**：皮肤自定义音频文件（`audio.files.<event>`）> 皮肤声明的风格合成预设（`audio.preset`）> 默认草原原版音效（未声明 `audio` 的旧皮肤 100% 向后兼容）；单个文件加载失败时自动平滑回退至 `preset` 或默认音效。
 - **内置 5 套零体积 WebAudio 风格预设（`audio.preset`）**：
   - `"shanshui"`：中国山水古风（五声古琴拨弦、清雅竹笛、玉磬轻鸣，内置山水画皮肤已默认启用）；

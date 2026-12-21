@@ -1544,15 +1544,15 @@
       if (!hasUnread && curEn <= syncedEn && curMs <= syncedMs) {
         return false;
       }
+      if (penDomState && penDomState.penKey === k) {
+        penDomState.lastSyncedEntryNum = Math.max(syncedEn, curEn);
+        penDomState.lastSyncedMsgMs = Math.max(syncedMs, curMs);
+      }
       const changed = store.markTopicRead(k, curMs || undefined, {
         maxEntryNum: curEn,
         readMs: curMs,
         clampToExplicit: true,
       });
-      if (penDomState && penDomState.penKey === k) {
-        penDomState.lastSyncedEntryNum = Math.max(syncedEn, curEn);
-        penDomState.lastSyncedMsgMs = Math.max(syncedMs, curMs);
-      }
       if (changed && actions && typeof actions.markTopicRead === "function") {
         Promise.resolve(actions.markTopicRead(k, { maxEntryNum: curEn, readMs: curMs })).catch(() => {});
       }

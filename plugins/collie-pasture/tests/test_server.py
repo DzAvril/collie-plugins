@@ -2086,6 +2086,162 @@ class TestExternalSkinsPlugin(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_external_skin_audio_http_byte_range_support(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="collie-pasture-audio-range-"))
+        skins_dir = tmp / "skins"
+        skin_id = "range-audio-skin"
+        skin_dir = skins_dir / skin_id
+        (skin_dir / "audio").mkdir(parents=True)
+        (skin_dir / "bg.png").write_bytes(self.TINY_PNG)
+        audio_bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"  # 36 bytes
+        (skin_dir / "audio" / "bgm.mp3").write_bytes(audio_bytes)
+        (skin_dir / "skin.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "id": skin_id,
+                "name": "Range Audio Skin",
+                "backdrops": {"day": "bg.png"},
+                "audio": {"bgm": "audio/bgm.mp3"},
+            }),
+            encoding="utf-8",
+        )
+
+        try:
+            with mock.patch.dict(os.environ, {skins_loader.SKINS_ENV_VAR: str(skins_dir)}):
+                app = server.Application(
+                    tmp,
+                    {"host": "127.0.0.1", "port": 0, "default_view": "topic"},
+                    "f" * 64,
+                )
+                httpd = server.PastureServer(("127.0.0.1", 0), app)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+                t.start()
+                try:
+                    def req(method: str, path: str, headers: dict | None = None):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                        try:
+                            conn.request(method, path, headers=headers or {})
+                            r = conn.getresponse()
+                            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+                        finally:
+                            conn.close()
+
+                    asset_hdrs = {
+                        "X-Forwarded-Prefix": server.PREFIX,
+                        "Sec-Fetch-Site": "same-origin",
+                    }
+                    with mock.patch("proxy_guard.trusted_hub", return_value=True):
+                        # 1. Full 200 on audio/* includes Accept-Ranges: bytes
+                        st, hdrs, body = req("GET", f"/skins/{skin_id}/audio/bgm.mp3", asset_hdrs)
+                        self.assertEqual(st, 200)
+                        self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+                        self.assertEqual(body, audio_bytes)
+                        etag = hdrs.get("etag")
+                        self.assertTrue(etag)
+
+                        # Image asset does NOT advertise Accept-Ranges
+                        st_img, hdrs_img, _ = req("GET", f"/skins/{skin_id}/bg.png", asset_hdrs)
+                        self.assertEqual(st_img, 200)
+                        self.assertIsNone(hdrs_img.get("accept-ranges"))
+
+                        # 2. Explicit range bytes=0-9 -> 206 Partial Content
+                        st, hdrs, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=0-9"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+                        self.assertEqual(hdrs.get("content-range"), "bytes 0-9/36")
+                        self.assertEqual(hdrs.get("content-length"), "10")
+                        self.assertEqual(body, b"0123456789")
+
+                        # 3. Open-ended range bytes=30- -> 206 to EOF
+                        st, hdrs, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=30-"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("content-range"), "bytes 30-35/36")
+                        self.assertEqual(body, b"UVWXYZ")
+
+                        # 4. Suffix range bytes=-4 -> 206 last 4 bytes
+                        st, hdrs, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=-4"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("content-range"), "bytes 32-35/36")
+                        self.assertEqual(body, b"WXYZ")
+
+                        # 5. Clamped end range bytes=32-999 -> 206 clamped to EOF
+                        st, hdrs, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=32-999"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("content-range"), "bytes 32-35/36")
+                        self.assertEqual(body, b"WXYZ")
+
+                        # 6. Unsatisfiable ranges -> 416 Range Not Satisfiable
+                        for bad_range in ("bytes=36-", "bytes=100-200", "bytes=10-5", "bytes=-0"):
+                            st, hdrs, body = req(
+                                "GET",
+                                f"/skins/{skin_id}/audio/bgm.mp3",
+                                {**asset_hdrs, "Range": bad_range},
+                            )
+                            self.assertEqual(st, 416, f"Expected 416 for {bad_range}")
+                            self.assertEqual(hdrs.get("content-range"), "bytes */36")
+                            self.assertEqual(hdrs.get("accept-ranges"), "bytes")
+                            self.assertEqual(body, b"")
+
+                        # 7. Multi-range or unknown unit falls back cleanly to 200 full body
+                        for ignored_range in ("bytes=0-1, 2-3", "items=0-5", "bytes=-"):
+                            st, hdrs, body = req(
+                                "GET",
+                                f"/skins/{skin_id}/audio/bgm.mp3",
+                                {**asset_hdrs, "Range": ignored_range},
+                            )
+                            self.assertEqual(st, 200, f"Expected 200 fallback for {ignored_range}")
+                            self.assertEqual(body, audio_bytes)
+
+                        # 8. If-Range matching ETag -> 206; mismatched -> 200 full body
+                        st, _, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=0-3", "If-Range": etag},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(body, b"0123")
+
+                        st, _, body = req(
+                            "GET",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=0-3", "If-Range": '"stale-etag"'},
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertEqual(body, audio_bytes)
+
+                        # 9. HEAD with Range -> 206 with Content-Length and empty body
+                        st, hdrs, body = req(
+                            "HEAD",
+                            f"/skins/{skin_id}/audio/bgm.mp3",
+                            {**asset_hdrs, "Range": "bytes=0-9"},
+                        )
+                        self.assertEqual(st, 206)
+                        self.assertEqual(hdrs.get("content-range"), "bytes 0-9/36")
+                        self.assertEqual(hdrs.get("content-length"), "10")
+                        self.assertEqual(body, b"")
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class TestTopicHistoryAssetsAndBoundary(unittest.TestCase):
     def test_history_loadmore_assets_and_readonly_boundary(self):

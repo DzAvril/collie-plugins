@@ -955,7 +955,8 @@
 
       if (trackGain.gain) {
         if (isFirstPass) {
-          const fi = Math.max(0, Number(fadeInSec) || 0);
+          const maxFi = Math.max(0, bodyDur - 0.02);
+          const fi = Math.min(maxFi, Math.max(0, Number(fadeInSec) || 0));
           if (fi > 0.005) {
             setVal(trackGain.gain, 0, startCtxTime);
             rampLin(trackGain.gain, 1, startCtxTime + fi);
@@ -1252,6 +1253,10 @@
         };
 
         if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+          bgmPlaying = false;
+          bgmPendingUnlock = true;
+          bindFirstGestureUnlock();
+          notifyBgmChange();
           Promise.resolve(ctx.resume()).then(finishLaunch).catch(() => {
             if (reqSeq !== bgmSeamlessSeq || !bgmEnabled || bgmUrl !== track.src) return;
             bgmPlaying = false;
@@ -1732,8 +1737,11 @@
     }
 
     function onFirstGesture() {
-      if (enabled) unlock();
-      if (bgmEnabled && bgmPendingUnlock) resumeBgmFromGesture();
+      if (enabled) {
+        unlock();
+      } else if (bgmEnabled && bgmPendingUnlock) {
+        resumeBgmFromGesture();
+      }
       if (
         winObj &&
         typeof winObj.removeEventListener === "function" &&

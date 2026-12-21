@@ -1100,3 +1100,234 @@ test("BGM seamless WebAudio engine: lazy single decode, dual-track equal-power s
   assert.equal(fallbackEngine.getBgmState().playing, true);
   assert.equal(fallbackEngine.getBgmState().seamlessActive, false);
 });
+
+test("PR #12 review fixes: suspended WebAudio autoplay unlock (BGM on / SFX off), no duplicate gesture resume, fi clamp, sprites isSafeAudioUrl & topbar visibility", async () => {
+  // 1. sprites.js normalizeBgmPlaylist enforces isSafeAudioUrl(src)
+  const regSafe = sprites.registerExternalSkins([
+    {
+      id: "bgm-url-guard",
+      name: "BGM URL Guard",
+      backdrops: { day: "./skins/bgm-url-guard/bg.webp" },
+      audio: {
+        bgm: "https://evil.example/track.mp3",
+        bgmList: [
+          "//cdn.evil.example/a.mp3",
+          "./skins/pack/../../etc/passwd.mp3",
+          "./skins/pack/audio/not-audio.png",
+          "javascript:alert(1).mp3",
+          { src: "./skins/pack/audio/safe-1.mp3", title: "Safe 1" },
+          { src: "./audio/safe-2.ogg", title: "Safe 2" },
+        ],
+      },
+    },
+  ]);
+  const sanitized = regSafe[0].audio.bgmPlaylist;
+  assert.deepEqual(
+    sanitized.map((t) => ({ src: t.src, title: t.title })),
+    [
+      { src: "./skins/pack/audio/safe-1.mp3", title: "Safe 1" },
+      { src: "./audio/safe-2.ogg", title: "Safe 2" },
+    ],
+    "normalizeBgmPlaylist must reject external URLs, .. traversal, and non-audio extensions"
+  );
+  sprites.registerExternalSkins([]);
+
+  // 2. Suspended WebAudio ctx.resume() hanging outside user gesture (BGM ON, SFX OFF)
+  const bufShort = createSyntheticAudioBuffer(40, 8000, () => 0.7);
+  let resumeCalls = 0;
+  let allowResume = false;
+  class HangingSuspendedAudioContext {
+    constructor() {
+      this.state = "suspended";
+      this.currentTime = 0;
+      this.sampleRate = 8000;
+      this.destination = {};
+      this.sources = [];
+      this.gains = [];
+    }
+    resume() {
+      resumeCalls += 1;
+      if (!allowResume) {
+        // Simulate Chrome/Safari hanging pending promise outside user gesture
+        return new Promise(() => {});
+      }
+      this.state = "running";
+      return Promise.resolve();
+    }
+    decodeAudioData() {
+      return Promise.resolve(bufShort);
+    }
+    createGain() {
+      const events = [];
+      const gain = {
+        value: 1,
+        events,
+        setValueAtTime(v, t) { this.value = v; events.push({ op: "set", v, t }); },
+        linearRampToValueAtTime(v, t) { this.value = v; events.push({ op: "lin", v, t }); },
+        setValueCurveAtTime(curve, t, dur) { events.push({ op: "curve", curve, t, dur }); },
+        cancelScheduledValues(t) { events.push({ op: "cancel", t }); },
+      };
+      const node = { gain, connect() {}, disconnect() {} };
+      this.gains.push(node);
+      return node;
+    }
+    createBufferSource() {
+      const src = {
+        buffer: null,
+        started: false,
+        start(when, offset) { this.started = true; this.when = when; this.offset = offset; },
+        stop() {},
+        connect() {},
+        disconnect() {},
+      };
+      this.sources.push(src);
+      return src;
+    }
+  }
+
+  const win1 = createEventTarget();
+  const doc1 = Object.assign(createEventTarget(), { hidden: false, visibilityState: "visible" });
+  const timers1 = createFakeTimers();
+  const storage1 = createMemoryStorage({
+    [soundMod.BGM_STORAGE_KEY]: "1",
+    [soundMod.BGM_LOOP_STORAGE_KEY]: "single",
+  });
+  const engine1 = soundMod.createSoundEngine({
+    storage: storage1,
+    now: timers1.now,
+    setTimeout: timers1.setTimeout,
+    clearTimeout: timers1.clearTimeout,
+    setInterval: timers1.setInterval,
+    clearInterval: timers1.clearInterval,
+    createAudio: createFakeAudioFactory().createAudio,
+    AudioContext: HangingSuspendedAudioContext,
+    fetch: () => Promise.resolve({ ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) }),
+    window: win1,
+    document: doc1,
+    bgmFadeMs: 200,
+    bgmCrossfadeSec: 2.0,
+  });
+  assert.equal(engine1.isEnabled(), false, "SFX must be disabled");
+  assert.equal(engine1.isBgmEnabled(), true, "BGM must be enabled from storage");
+  engine1.setSkinAudio({ bgm: "./skins/pack/audio/solo.mp3", bgmVolume: 0.25 });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(engine1.getBgmState().pendingUnlock, true, "Must set bgmPendingUnlock=true before hanging ctx.resume()");
+  assert.equal(engine1.getBgmState().playing, false);
+
+  // First user click unlocks AudioContext and launches seamless BGM
+  allowResume = true;
+  win1.dispatch("pointerdown");
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(engine1.getBgmState().playing, true, "First user gesture must unlock and start seamless BGM");
+  assert.equal(engine1.getBgmState().pendingUnlock, false);
+
+  // 3. When BOTH SFX and BGM are enabled, onFirstGesture must not invoke resumeBgmFromGesture twice
+  const win2 = createEventTarget();
+  const doc2 = Object.assign(createEventTarget(), { hidden: false, visibilityState: "visible" });
+  const audioFactory2 = createFakeAudioFactory({ rejectNextPlay: true });
+  const engine2 = soundMod.createSoundEngine({
+    storage: createMemoryStorage({
+      [soundMod.STORAGE_KEY]: "1",
+      [soundMod.BGM_STORAGE_KEY]: "1",
+    }),
+    now: timers1.now,
+    setTimeout: timers1.setTimeout,
+    clearTimeout: timers1.clearTimeout,
+    setInterval: timers1.setInterval,
+    clearInterval: timers1.clearInterval,
+    createAudio: audioFactory2.createAudio,
+    AudioContext: createFakeAudioContextCtor(),
+    window: win2,
+    document: doc2,
+    bgmFadeMs: 100,
+  });
+  engine2.setSkinAudio({
+    bgmPlaylist: [
+      { src: "./skins/pack/audio/1.mp3", title: "One" },
+      { src: "./skins/pack/audio/2.mp3", title: "Two" },
+    ],
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(engine2.getBgmState().pendingUnlock, true);
+  const elBeforeGesture = audioFactory2.created[0];
+  const playsBefore = elBeforeGesture.playCalls;
+  win2.dispatch("pointerdown");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(
+    elBeforeGesture.playCalls - playsBefore,
+    1,
+    "onFirstGesture must call resumeBgmFromGesture only once when both SFX and BGM are enabled"
+  );
+
+  // 4. scheduleSeamlessPass clamps fi to Math.max(0, bodyDur - 0.02) to avoid NotSupportedError overlap
+  const veryShortBuf = createSyntheticAudioBuffer(2.5, 8000, () => 0.8);
+  let overlapError = null;
+  let observedRampEnd = null;
+  let observedCurveStart = null;
+  class StrictCurveAudioContext {
+    constructor() {
+      this.state = "running";
+      this.currentTime = 1.0;
+      this.sampleRate = 8000;
+      this.destination = {};
+    }
+    resume() { return Promise.resolve(); }
+    decodeAudioData() { return Promise.resolve(veryShortBuf); }
+    createGain() {
+      let lastRampEnd = -Infinity;
+      const gain = {
+        value: 1,
+        setValueAtTime(v) { this.value = v; },
+        linearRampToValueAtTime(v, t) {
+          this.value = v;
+          lastRampEnd = t;
+          observedRampEnd = t;
+        },
+        setValueCurveAtTime(_curve, t) {
+          observedCurveStart = t;
+          if (lastRampEnd >= t) {
+            overlapError = new Error("NotSupportedError: overlapping automation curve");
+            throw overlapError;
+          }
+        },
+        cancelScheduledValues() {},
+      };
+      return { gain, connect() {}, disconnect() {} };
+    }
+    createBufferSource() {
+      return { buffer: null, start() {}, stop() {}, connect() {}, disconnect() {} };
+    }
+  }
+  const engine3 = soundMod.createSoundEngine({
+    storage: createMemoryStorage({ [soundMod.BGM_LOOP_STORAGE_KEY]: "single" }),
+    now: timers1.now,
+    setTimeout: timers1.setTimeout,
+    clearTimeout: timers1.clearTimeout,
+    setInterval: timers1.setInterval,
+    clearInterval: timers1.clearInterval,
+    createAudio: createFakeAudioFactory().createAudio,
+    AudioContext: StrictCurveAudioContext,
+    fetch: () => Promise.resolve({ ok: true, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) }),
+    window: createEventTarget(),
+    document: Object.assign(createEventTarget(), { hidden: false }),
+    bgmFadeMs: 4000, // intentionally much larger than bodyDur (~1.9s)
+    bgmCrossfadeSec: 0.6,
+  });
+  engine3.setSkinAudio({ bgm: "./skins/pack/audio/short.mp3" });
+  engine3.setBgmEnabled(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(overlapError, null, "Clamped fade-in must never overlap fade-out setValueCurveAtTime");
+  assert.ok(observedRampEnd !== null && observedCurveStart !== null);
+  assert.ok(
+    observedRampEnd <= observedCurveStart - 0.019,
+    `Fade-in end (${observedRampEnd}) must be clamped <= crossfadeAt - 0.02 (${observedCurveStart - 0.02})`
+  );
+
+  // 5. app.js topbar button visibility: #btn-bgm hidden when !avail && !on, #btn-bgm-loop hidden on single-track skins
+  const appSrc = fs.readFileSync(path.join(ROOT, "static/app.js"), "utf8");
+  assert.ok(appSrc.includes("const showBtn = avail || on;"), "app.js must hide #btn-bgm when !avail && !on");
+  assert.ok(appSrc.includes("const showLoop = on && avail && isMulti;"), "app.js must restrict #btn-bgm-loop to on && avail && isMulti");
+});
