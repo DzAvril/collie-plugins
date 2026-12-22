@@ -255,67 +255,70 @@
     { id: "wm-12", x: 2280, y: 805, rx: 30, ry: 14 },
   ]);
 
-  // 30 spacious, brick-staggered mid-ground slots spanning full LEFT, CENTER, and RIGHT wide flat ground
+  // 30 spacious, brick-staggered mid-ground slots ordered FRONT-to-BACK (largest Y first -> smallest Y last)
+  // so higher-activity idle topics sit closer to the foreground and lower-activity idle topics sit farther back,
+  // while horizontally alternating across full LEFT, CENTER, and RIGHT wide flat ground (avoiding mailbox at 1102,914).
   const IDLE_GRAZE_SLOTS = Object.freeze([
-    // Row 1 (y ~ 930..948, full width avoiding mailbox at 1102,914)
-    { id: "idle-1",  x: 250,  y: 940, rx: 34, ry: 16 },
-    { id: "idle-2",  x: 520,  y: 936, rx: 36, ry: 16 },
-    { id: "idle-3",  x: 790,  y: 942, rx: 36, ry: 16 },
-    { id: "idle-4",  x: 1360, y: 934, rx: 36, ry: 16 },
-    { id: "idle-5",  x: 1630, y: 938, rx: 36, ry: 16 },
-    { id: "idle-6",  x: 1900, y: 934, rx: 36, ry: 16 },
-    { id: "idle-7",  x: 2170, y: 940, rx: 36, ry: 16 },
-    { id: "idle-8",  x: 2450, y: 946, rx: 34, ry: 16 },
-    // Row 2 (y ~ 1035..1055, brick-staggered across full width)
-    { id: "idle-9",  x: 380,  y: 1046, rx: 36, ry: 16 },
-    { id: "idle-10", x: 640,  y: 1040, rx: 36, ry: 16 },
-    { id: "idle-11", x: 900,  y: 1050, rx: 36, ry: 16 },
-    { id: "idle-12", x: 1240, y: 1054, rx: 36, ry: 16 },
-    { id: "idle-13", x: 1500, y: 1044, rx: 36, ry: 16 },
-    { id: "idle-14", x: 1760, y: 1048, rx: 36, ry: 16 },
-    { id: "idle-15", x: 2020, y: 1042, rx: 36, ry: 16 },
-    { id: "idle-16", x: 2290, y: 1048, rx: 36, ry: 16 },
-    { id: "idle-17", x: 2540, y: 1052, rx: 32, ry: 15 },
-    // Row 3 (y ~ 1142..1160, full width)
-    { id: "idle-18", x: 230,  y: 1152, rx: 34, ry: 16 },
-    { id: "idle-19", x: 490,  y: 1148, rx: 36, ry: 16 },
-    { id: "idle-20", x: 750,  y: 1154, rx: 36, ry: 16 },
-    { id: "idle-21", x: 1010, y: 1146, rx: 36, ry: 16 },
-    { id: "idle-22", x: 1270, y: 1152, rx: 36, ry: 16 },
-    { id: "idle-23", x: 1530, y: 1148, rx: 36, ry: 16 },
-    { id: "idle-24", x: 1790, y: 1154, rx: 36, ry: 16 },
-    { id: "idle-25", x: 2050, y: 1148, rx: 36, ry: 16 },
-    { id: "idle-26", x: 2310, y: 1154, rx: 36, ry: 16 },
-    { id: "idle-27", x: 2560, y: 1158, rx: 32, ry: 15 },
-    // Row 4 (y ~ 1235..1248, lower-mid accents)
-    { id: "idle-28", x: 620,  y: 1242, rx: 36, ry: 16 },
-    { id: "idle-29", x: 1390, y: 1238, rx: 36, ry: 16 },
-    { id: "idle-30", x: 2180, y: 1242, rx: 36, ry: 16 },
+    // Row 1 — Front-Mid (y ~ 1236..1254, highest idle activity)
+    { id: "idle-1",  x: 1540, y: 1248, rx: 36, ry: 16 },
+    { id: "idle-2",  x: 1020, y: 1244, rx: 36, ry: 16 },
+    { id: "idle-3",  x: 1920, y: 1246, rx: 36, ry: 16 },
+    { id: "idle-4",  x: 640,  y: 1242, rx: 36, ry: 16 },
+    { id: "idle-5",  x: 2280, y: 1244, rx: 36, ry: 16 },
+    { id: "idle-6",  x: 300,  y: 1240, rx: 34, ry: 16 },
+    { id: "idle-7",  x: 2540, y: 1238, rx: 32, ry: 15 },
+    { id: "idle-8",  x: 1280, y: 1236, rx: 36, ry: 16 },
+    // Row 2 — Center-Mid (y ~ 1138..1158, medium-high idle activity)
+    { id: "idle-9",  x: 1390, y: 1154, rx: 36, ry: 16 },
+    { id: "idle-10", x: 1760, y: 1152, rx: 36, ry: 16 },
+    { id: "idle-11", x: 860,  y: 1150, rx: 36, ry: 16 },
+    { id: "idle-12", x: 2120, y: 1148, rx: 36, ry: 16 },
+    { id: "idle-13", x: 500,  y: 1146, rx: 36, ry: 16 },
+    { id: "idle-14", x: 2460, y: 1144, rx: 34, ry: 16 },
+    { id: "idle-15", x: 230,  y: 1142, rx: 34, ry: 16 },
+    { id: "idle-16", x: 1140, y: 1140, rx: 36, ry: 16 },
+    // Row 3 — Upper-Mid (y ~ 1034..1054, medium-low idle activity)
+    { id: "idle-17", x: 1620, y: 1052, rx: 36, ry: 16 },
+    { id: "idle-18", x: 740,  y: 1050, rx: 36, ry: 16 },
+    { id: "idle-19", x: 1980, y: 1048, rx: 36, ry: 16 },
+    { id: "idle-20", x: 400,  y: 1046, rx: 36, ry: 16 },
+    { id: "idle-21", x: 2320, y: 1044, rx: 36, ry: 16 },
+    { id: "idle-22", x: 1340, y: 1042, rx: 36, ry: 16 },
+    { id: "idle-23", x: 2550, y: 1038, rx: 32, ry: 15 },
+    { id: "idle-24", x: 920,  y: 1036, rx: 36, ry: 16 },
+    // Row 4 — Back-Mid (y ~ 920..944, lowest idle activity; clears mailbox at 1102,914)
+    { id: "idle-25", x: 1520, y: 940,  rx: 36, ry: 16 },
+    { id: "idle-26", x: 780,  y: 938,  rx: 36, ry: 16 },
+    { id: "idle-27", x: 1860, y: 936,  rx: 36, ry: 16 },
+    { id: "idle-28", x: 480,  y: 934,  rx: 36, ry: 16 },
+    { id: "idle-29", x: 2200, y: 930,  rx: 36, ry: 16 },
+    { id: "idle-30", x: 2480, y: 924,  rx: 34, ry: 16 },
   ]);
 
+  // Foreground slots ordered FRONT-to-BACK (most urgent/active closest to foreground y ~ 1430..1448)
   const ATTENTION_SLOTS = Object.freeze([
-    { id: "attn-1", x: 1392, y: 1348, rx: 38, ry: 16 },
-    { id: "attn-2", x: 1080, y: 1354, rx: 38, ry: 16 },
-    { id: "attn-3", x: 1705, y: 1352, rx: 38, ry: 16 },
-    { id: "attn-4", x: 780,  y: 1368, rx: 36, ry: 16 },
-    { id: "attn-5", x: 2010, y: 1364, rx: 36, ry: 16 },
-    { id: "attn-6", x: 1235, y: 1434, rx: 36, ry: 16 },
-    { id: "attn-7", x: 1550, y: 1436, rx: 36, ry: 16 },
-    { id: "attn-8", x: 1865, y: 1430, rx: 36, ry: 16 },
+    { id: "attn-1", x: 1392, y: 1444, rx: 38, ry: 16 },
+    { id: "attn-2", x: 1080, y: 1438, rx: 38, ry: 16 },
+    { id: "attn-3", x: 1705, y: 1440, rx: 38, ry: 16 },
+    { id: "attn-4", x: 780,  y: 1432, rx: 36, ry: 16 },
+    { id: "attn-5", x: 2010, y: 1434, rx: 36, ry: 16 },
+    { id: "attn-6", x: 1235, y: 1354, rx: 36, ry: 16 },
+    { id: "attn-7", x: 1550, y: 1356, rx: 36, ry: 16 },
+    { id: "attn-8", x: 1865, y: 1352, rx: 36, ry: 16 },
   ]);
 
   const MEADOW_ROAM_SLOTS = Object.freeze([
-    { id: "roam-1",  x: 1420, y: 1345, rx: 190, ry: 52 },
-    { id: "roam-2",  x: 980,  y: 1355, rx: 185, ry: 52 },
-    { id: "roam-3",  x: 1860, y: 1350, rx: 185, ry: 52 },
-    { id: "roam-4",  x: 560,  y: 1365, rx: 175, ry: 50 },
-    { id: "roam-5",  x: 2260, y: 1360, rx: 175, ry: 50 },
-    { id: "roam-6",  x: 1200, y: 1430, rx: 180, ry: 38 },
-    { id: "roam-7",  x: 1640, y: 1432, rx: 180, ry: 38 },
-    { id: "roam-8",  x: 780,  y: 1438, rx: 165, ry: 36 },
-    { id: "roam-9",  x: 2060, y: 1434, rx: 165, ry: 36 },
-    { id: "roam-10", x: 320,  y: 1375, rx: 145, ry: 48 },
-    { id: "roam-11", x: 2480, y: 1370, rx: 145, ry: 48 },
+    { id: "roam-1",  x: 1420, y: 1434, rx: 170, ry: 32 },
+    { id: "roam-2",  x: 980,  y: 1428, rx: 165, ry: 32 },
+    { id: "roam-3",  x: 1860, y: 1430, rx: 165, ry: 32 },
+    { id: "roam-4",  x: 560,  y: 1422, rx: 155, ry: 32 },
+    { id: "roam-5",  x: 2260, y: 1424, rx: 155, ry: 32 },
+    { id: "roam-6",  x: 1200, y: 1352, rx: 170, ry: 34 },
+    { id: "roam-7",  x: 1640, y: 1354, rx: 170, ry: 34 },
+    { id: "roam-8",  x: 780,  y: 1348, rx: 160, ry: 34 },
+    { id: "roam-9",  x: 2060, y: 1350, rx: 160, ry: 34 },
+    { id: "roam-10", x: 320,  y: 1362, rx: 140, ry: 36 },
+    { id: "roam-11", x: 2480, y: 1360, rx: 140, ry: 36 },
   ]);
 
   const MACHINE_CAMP_SLOTS = Object.freeze([
@@ -943,32 +946,325 @@
     return nodes;
   }
 
+  const ACTIVITY_HOUR_MS = 60 * 60 * 1000;
+  const ACTIVITY_DAY_MS = 24 * ACTIVITY_HOUR_MS;
+  const ACTIVITY_DEPTH_BANDS = Object.freeze({
+    scheduled: Object.freeze([645, 820]),
+    idle: Object.freeze([890, 1275]),
+    foreground: Object.freeze([1305, 1465]),
+  });
+
+  // Central foreground comfort zone for Zen focus mode:
+  // Centered around 1:1 comfort camera focus (x=1392) so 1..N Zen topics stay balanced & crisp,
+  // never scattering into the 2x wide-map left/right margins.
+  const ZEN_COMFORT_ZONE = Object.freeze({
+    centerX: 1392,
+    centerY: 1268,
+    minX: 760,
+    maxX: 2024,
+    minY: 1120,
+    maxY: 1410,
+    cameraFocusX: 1392,
+    cameraFocusY: 1185,
+  });
+
+  function buildCenterOutOrder(len) {
+    const out = [];
+    if (len <= 0) return out;
+    const mid = (len - 1) / 2;
+    const indices = Array.from({ length: len }, (_, i) => i);
+    indices.sort((a, b) => {
+      const da = Math.abs(a - mid);
+      const db = Math.abs(b - mid);
+      if (Math.abs(da - db) > 1e-6) return da - db;
+      return a - b;
+    });
+    return indices;
+  }
+
+  /**
+   * Compute symmetric, evenly-spaced foreground-center slots for 1..N Zen topics.
+   * Guarantees every slot sits comfortably inside ZEN_COMFORT_ZONE & WALKABLE_GROUND_POLYGON
+   * with center-out priority placement and zero edge scatter.
+   */
+  function computeZenForegroundSlots(count) {
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    if (n === 0) return [];
+
+    let rowCounts;
+    let rowYs;
+    if (n <= 4) {
+      rowCounts = [n];
+      rowYs = [1282];
+    } else if (n <= 9) {
+      const front = Math.ceil(n / 2);
+      const back = n - front;
+      rowCounts = [front, back];
+      rowYs = [1340, 1196];
+    } else if (n <= 15) {
+      const r0 = Math.ceil(n / 3);
+      const r1 = Math.ceil((n - r0) / 2);
+      const r2 = n - r0 - r1;
+      rowCounts = [r0, r1, r2];
+      rowYs = [1372, 1252, 1136];
+    } else {
+      const numRows = Math.min(4, Math.ceil(n / 6));
+      rowCounts = [];
+      let rem = n;
+      for (let r = 0; r < numRows; r++) {
+        const take = Math.ceil(rem / (numRows - r));
+        rowCounts.push(take);
+        rem -= take;
+      }
+      rowYs = [];
+      for (let r = 0; r < numRows; r++) {
+        const t = numRows <= 1 ? 0 : r / (numRows - 1);
+        rowYs.push(Math.round(1382 - t * (1382 - 1128)));
+      }
+    }
+
+    const usableW = ZEN_COMFORT_ZONE.maxX - ZEN_COMFORT_ZONE.minX;
+    const slots = [];
+    for (let r = 0; r < rowCounts.length; r++) {
+      const len = rowCounts[r];
+      if (len <= 0) continue;
+      const baseY = rowYs[r];
+      const idealSpacing = len === 2 ? 290 : len === 3 ? 256 : len === 4 ? 238 : 220;
+      const maxSpacing = len <= 1 ? 0 : usableW / Math.max(1, len - 1);
+      const dx = len <= 1 ? 0 : Math.min(idealSpacing, maxSpacing);
+      const mid = (len - 1) / 2;
+      const order = buildCenterOutOrder(len);
+      for (const colIdx of order) {
+        const offset = colIdx - mid;
+        const rawX = ZEN_COMFORT_ZONE.centerX + offset * dx;
+        const arcDy = rowCounts.length === 1 ? -Math.abs(offset) * 14 : -Math.abs(offset) * 6;
+        const rawY = clamp(baseY + arcDy, ZEN_COMFORT_ZONE.minY, ZEN_COMFORT_ZONE.maxY);
+        const safe = resolveCollision(
+          clamp(rawX, ZEN_COMFORT_ZONE.minX, ZEN_COMFORT_ZONE.maxX),
+          rawY,
+          36
+        );
+        slots.push({
+          id: `zen-${r}-${colIdx}`,
+          x: Math.round(clamp(safe.x, ZEN_COMFORT_ZONE.minX, ZEN_COMFORT_ZONE.maxX) * 10) / 10,
+          y: Math.round(clamp(safe.y, ZEN_COMFORT_ZONE.minY, ZEN_COMFORT_ZONE.maxY) * 10) / 10,
+          rx: 22,
+          ry: 10,
+        });
+      }
+    }
+    return slots;
+  }
+
+  function resolveZenKeySet(model, opts) {
+    const raw = (opts && opts.zenTopicKeys !== undefined)
+      ? opts.zenTopicKeys
+      : (model && model.zenTopicKeys);
+    const out = new Set();
+    if (raw instanceof Set) {
+      for (const k of raw) {
+        const clean = String(k || "").trim();
+        if (clean) out.add(clean);
+      }
+    } else if (Array.isArray(raw)) {
+      for (const k of raw) {
+        const clean = String(k || "").trim();
+        if (clean) out.add(clean);
+      }
+    }
+    return out;
+  }
+
+  function resolveTopicState(topic) {
+    if (!topic) return "idle";
+    if (topic.isTimerOnly) return "scheduled";
+    if (topic.state) return topic.state;
+    if (Number(topic.attentionTotal || 0) > 0) return "attention";
+    if (Number(topic.workingCount || 0) > 0 || topic.routerBusy) return "working";
+    if (topic.hasWaitingTimer || Number(topic.scheduledAgentCount || 0) > 0) return "scheduled";
+    return "idle";
+  }
+
+  function isScheduledTopic(topic) {
+    if (!topic) return false;
+    return Boolean(topic.isTimerOnly) || resolveTopicState(topic) === "scheduled";
+  }
+
+  function extractTopicActivityMeta(topic, nowMs) {
+    const now = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+    let latestMs = Number(topic?.latestMsgMs || 0);
+    if (!Number.isFinite(latestMs) || latestMs <= 0) {
+      latestMs = topic?.latestAt ? (Date.parse(topic.latestAt) || 0) : 0;
+    }
+    const entries = Array.isArray(topic?.entries) ? topic.entries : [];
+    let recentMsgCount = Number(topic?.recentMsgCount);
+    if (!Number.isFinite(recentMsgCount) || recentMsgCount < 0) {
+      recentMsgCount = 0;
+      const cutoff24h = now - ACTIVITY_DAY_MS;
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        const t = e && e.at ? (Date.parse(e.at) || 0) : 0;
+        if (t > latestMs) latestMs = t;
+        if (t >= cutoff24h) recentMsgCount++;
+      }
+    }
+    const totalMsgCount = Math.max(
+      Number(topic?.entryCount || 0) || 0,
+      entries.length,
+      recentMsgCount
+    );
+    return { now, latestMs, recentMsgCount, totalMsgCount };
+  }
+
+  /**
+   * Deterministic activity score for depth-layered topic sorting:
+   * - Scheduled / timer topics always score in a dedicated lowest tier (< 0) so they sit in the backmost row.
+   * - Non-scheduled topics:
+   *   - attention (待拍板 / 待答): 3000+
+   *   - working (正在执行 / routerBusy): 2000+
+   *   - idle (近期活跃 / 静息): 0..950 based on recency decay + recent message frequency + unread/pinned/review signals
+   */
+  function computeTopicActivityScore(topic, nowMs) {
+    if (!topic) return 0;
+    const st = resolveTopicState(topic);
+    const { now, latestMs, recentMsgCount, totalMsgCount } = extractTopicActivityMeta(topic, nowMs);
+
+    if (st === "scheduled" || topic.isTimerOnly) {
+      const nextRunMs = topic.waitingTimerNextRun ? (Date.parse(topic.waitingTimerNextRun) || 0) : 0;
+      const soonBonus = nextRunMs > now
+        ? Math.max(0, 100 / (1 + (nextRunMs - now) / ACTIVITY_HOUR_MS))
+        : (nextRunMs > 0 ? 100 : 0);
+      return Number((-1000 + soonBonus).toFixed(2));
+    }
+
+    let recencyScore = 0;
+    if (latestMs > 0) {
+      const ageMs = Math.max(0, now - latestMs);
+      recencyScore = 500 / (1 + ageMs / (2 * ACTIVITY_HOUR_MS));
+    }
+
+    const freqScore = Math.min(220, recentMsgCount * 18 + Math.log1p(totalMsgCount) * 20);
+    const unreadBonus = (topic.hasUnread || Number(topic.unreadCount || 0) > 0)
+      ? 90 + Math.min(40, Number(topic.unreadCount || 0) * 10)
+      : 0;
+    const pinnedBonus = topic.pinned ? 80 : 0;
+    const reviewBonus = Array.isArray(topic.reviewCards) && topic.reviewCards.length > 0 ? 30 : 0;
+    const liveAgentBonus = Math.min(40, Number(topic.activeAgentCount ?? (topic.agents ? topic.agents.length : 0)) * 20);
+
+    const subScore = Math.min(950, recencyScore + freqScore + unreadBonus + pinnedBonus + reviewBonus + liveAgentBonus);
+
+    if (st === "attention") {
+      const attnWeight = Math.min(400, Number(topic.attentionTotal || 1) * 80 + Number(topic.workingCount || 0) * 30);
+      return Number((3000 + attnWeight + subScore * 0.5).toFixed(2));
+    }
+    if (st === "working") {
+      const workWeight = Math.min(400, Number(topic.workingCount || 0) * 70 + (topic.routerBusy ? 50 : 0));
+      return Number((2000 + workWeight + subScore * 0.5).toFixed(2));
+    }
+    return Number(subScore.toFixed(2));
+  }
+
+  /**
+   * Deterministic comparator: higher-activity non-scheduled topics first, scheduled/timer topics always last.
+   */
+  function compareTopicsByActivity(a, b, nowMs) {
+    const aSched = isScheduledTopic(a);
+    const bSched = isScheduledTopic(b);
+    if (aSched !== bSched) return aSched ? 1 : -1;
+    const sa = computeTopicActivityScore(a, nowMs);
+    const sb = computeTopicActivityScore(b, nowMs);
+    if (sb !== sa) return sb - sa;
+    const ma = extractTopicActivityMeta(a, nowMs);
+    const mb = extractTopicActivityMeta(b, nowMs);
+    if (mb.latestMs !== ma.latestMs) return mb.latestMs - ma.latestMs;
+    if (mb.recentMsgCount !== ma.recentMsgCount) return mb.recentMsgCount - ma.recentMsgCount;
+    return String(a?.key || a?.title || "").localeCompare(String(b?.key || b?.title || ""));
+  }
+
+  /**
+   * Alternative deterministic comparator: strictly sort non-scheduled topics by latest message timestamp descending
+   * (scheduled/timer topics remain in the back windmill row).
+   */
+  function compareTopicsByRecent(a, b, nowMs) {
+    const aSched = isScheduledTopic(a);
+    const bSched = isScheduledTopic(b);
+    if (aSched !== bSched) return aSched ? 1 : -1;
+    const ma = extractTopicActivityMeta(a, nowMs);
+    const mb = extractTopicActivityMeta(b, nowMs);
+    if (mb.latestMs !== ma.latestMs) return mb.latestMs - ma.latestMs;
+    const sa = computeTopicActivityScore(a, nowMs);
+    const sb = computeTopicActivityScore(b, nowMs);
+    if (sb !== sa) return sb - sa;
+    return String(a?.key || a?.title || "").localeCompare(String(b?.key || b?.title || ""));
+  }
+
   function createStickySpots() {
     return { idle: new Map(), scheduled: new Map() };
   }
 
   const defaultStickySpots = createStickySpots();
 
-  function pickBestStickySpot(state, occupiedList, keyHash) {
+  function resetStickySpots(sticky) {
+    const target = sticky || defaultStickySpots;
+    if (target && target.idle && typeof target.idle.clear === "function") target.idle.clear();
+    if (target && target.scheduled && typeof target.scheduled.clear === "function") target.scheduled.clear();
+    return target;
+  }
+
+  function pickBestStickySpot(state, occupiedList, keyHash, targetY) {
     const pool = state === "scheduled" ? WINDMILL_NAP_SLOTS : IDLE_GRAZE_SLOTS;
-    // Build candidate list: all primary slots + full walkable ground polygon grid for high-density overflow (zero obstacle/wall pileups!)
-    const candidates = pool.map((s) => ({ x: s.x, y: s.y, rx: s.rx, ry: s.ry }));
+    const candidates = pool.map((s, idx) => ({ x: s.x, y: s.y, rx: s.rx, ry: s.ry, order: idx }));
     if (occupiedList.length >= pool.length) {
       if (state === "scheduled") {
-        for (let gx = 300; gx <= 2480; gx += 180) {
-          for (let gy = 660; gy <= 880; gy += 64) {
-            if (isWalkable(gx, gy, 32)) candidates.push({ x: gx, y: gy, rx: 30, ry: 14 });
+        for (let gy = 665; gy <= 810; gy += 62) {
+          for (let gx = 340; gx <= 2440; gx += 180) {
+            if (isWalkable(gx, gy, 32)) candidates.push({ x: gx, y: gy, rx: 30, ry: 14, order: candidates.length });
           }
         }
       } else {
-        for (let gx = 180; gx <= 2600; gx += 180) {
-          for (let gy = 900; gy <= 1360; gy += 74) {
-            if (isWalkable(gx, gy, 36)) candidates.push({ x: gx, y: gy, rx: 36, ry: 16 });
+        for (let gy = 1245; gy >= 915; gy -= 78) {
+          for (let gx = 200; gx <= 2580; gx += 190) {
+            if (isWalkable(gx, gy, 36)) candidates.push({ x: gx, y: gy, rx: 36, ry: 16, order: candidates.length });
           }
         }
       }
     }
 
+    // Activity-guided selection for idle topics: pick non-overlapping slot closest to targetY (front-to-back)
+    if (state === "idle" && Number.isFinite(Number(targetY))) {
+      const wantY = clamp(Number(targetY), 920, 1254);
+      let bestClear = null;
+      let bestClearCost = Infinity;
+      let bestFallback = candidates[0];
+      let bestFallbackDist = -1;
+
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        let minDist = Infinity;
+        for (const occ of occupiedList) {
+          const d = Math.hypot((cand.x - occ.x) / 195, (cand.y - occ.y) / 88);
+          if (d < minDist) minDist = d;
+        }
+        if (minDist > bestFallbackDist) {
+          bestFallbackDist = minDist;
+          bestFallback = cand;
+        }
+        if (minDist >= 0.95) {
+          // Strong Y-alignment to activity rank, with subtle row-order preference for balanced L/R horizontal stagger
+          const yErr = Math.abs(cand.y - wantY);
+          const cost = yErr + cand.order * 0.45;
+          if (cost < bestClearCost) {
+            bestClearCost = cost;
+            bestClear = cand;
+          }
+        }
+      }
+      const chosen = bestClear || bestFallback;
+      const safe = resolveCollision(chosen.x, chosen.y, 34);
+      return { x: Math.round(safe.x * 10) / 10, y: Math.round(safe.y * 10) / 10, rx: chosen.rx, ry: chosen.ry };
+    }
+
+    // Scheduled back-row selection: deterministic spread across WINDMILL_NAP_SLOTS (strictly y <= 815)
     let best = candidates[0];
     let bestScore = -1;
     const startIdx = Math.abs(keyHash) % candidates.length;
@@ -985,7 +1281,8 @@
       }
     }
     const safe = resolveCollision(best.x, best.y, 34);
-    return { x: Math.round(safe.x * 10) / 10, y: Math.round(safe.y * 10) / 10, rx: best.rx, ry: best.ry };
+    const clampedY = state === "scheduled" ? clamp(safe.y, ACTIVITY_DEPTH_BANDS.scheduled[0], ACTIVITY_DEPTH_BANDS.scheduled[1]) : safe.y;
+    return { x: Math.round(safe.x * 10) / 10, y: Math.round(clampedY * 10) / 10, rx: best.rx, ry: best.ry };
   }
 
   function slotForIndex(idx) {
@@ -1075,10 +1372,20 @@
    */
   function computeLayout(model, viewMode, opts) {
     const mode = viewMode === "machine" ? "machine" : "topic";
+    const isZenMode = Boolean(
+      opts && opts.zenMode !== undefined ? opts.zenMode : model?.zenMode
+    );
+    const zenKeySet = isZenMode ? resolveZenKeySet(model, opts) : null;
 
-    // Roadside mailbox aggregates all pending cards across the pasture
-    const attentionCards = model?.attentionCards || [];
-    const reviewCards = model?.reviewCards || [];
+    // Roadside mailbox aggregates pending cards (in Zen mode, quiet for Zen-outside cards — those show in top HUD badge)
+    const rawAttentionCards = model?.attentionCards || [];
+    const rawReviewCards = model?.reviewCards || [];
+    const attentionCards = isZenMode
+      ? rawAttentionCards.filter((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+      : rawAttentionCards;
+    const reviewCards = isZenMode
+      ? rawReviewCards.filter((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+      : rawReviewCards;
     const mailbox = {
       ...LANDMARKS.mailbox,
       attentionCount: attentionCards.length,
@@ -1092,6 +1399,9 @@
     if (!model) {
       return {
         mode,
+        zenMode: isZenMode,
+        zenTopicKeys: isZenMode ? Array.from(zenKeySet) : [],
+        zenCenter: { x: ZEN_COMFORT_ZONE.cameraFocusX, y: ZEN_COMFORT_ZONE.cameraFocusY },
         width: WORLD_W,
         height: WORLD_H,
         silo: LANDMARKS.silo,
@@ -1115,41 +1425,154 @@
     const islands = [];
     const sheepNodes = [];
 
-    const meadowTopics = Array.isArray(model.meadowTopics)
+    const allMeadowTopics = Array.isArray(model.meadowTopics)
       ? model.meadowTopics
       : (Array.isArray(model.pens) ? model.pens : []);
+    const meadowTopics = isZenMode
+      ? allMeadowTopics.filter((tp) => tp && !tp.isFreePasture && !tp.isTimerOnly && zenKeySet.has(tp.key))
+      : allMeadowTopics;
 
-    if (mode === "topic") {
-      const counters = { sched: 0, attn: 0, idle: 0, roam: 0 };
+    if (mode === "topic" && isZenMode) {
+      const nowMs = Number(model.now || Date.now());
+      const sortMode = String((opts && opts.activitySortMode) || "activity");
+      const topicComparator = sortMode === "recent" ? compareTopicsByRecent : compareTopicsByActivity;
+      const rankedTopics = meadowTopics.slice().sort((a, b) => topicComparator(a, b, nowMs));
+      const zenSlots = computeZenForegroundSlots(rankedTopics.length);
+
+      rankedTopics.forEach((topic, idx) => {
+        const st = resolveTopicState(topic);
+        const h = hashStr(topic.key || topic.title);
+        const slot = zenSlots[idx] || { x: ZEN_COMFORT_ZONE.centerX, y: ZEN_COMFORT_ZONE.centerY, rx: 22, ry: 10 };
+        const sc = depthScale(slot.y);
+        const facing = slot.x > ZEN_COMFORT_ZONE.centerX + 20 ? -1 : (slot.x < ZEN_COMFORT_ZONE.centerX - 20 ? 1 : ((h & 1) === 0 ? 1 : -1));
+        const dir = facing >= 0 ? "SE" : "SW";
+        const focusRect = {
+          x: Math.max(0, slot.x - 240),
+          y: Math.max(420, slot.y - 180),
+          w: 480,
+          h: 360,
+        };
+        sheepNodes.push({
+          kind: "topic",
+          key: topic.key,
+          title: topic.title,
+          topic,
+          state: st,
+          activityScore: computeTopicActivityScore(topic, nowMs),
+          activityRank: idx,
+          depthBand: [ZEN_COMFORT_ZONE.minY, ZEN_COMFORT_ZONE.maxY],
+          locked: true,
+          customPlaced: false,
+          zenPlaced: true,
+          activeAgentCount: Number(topic.activeAgentCount ?? (topic.agents ? topic.agents.length : 0)),
+          timerCount: Number(topic.timerCount || 0),
+          groupKey: topic.key,
+          penKey: topic.key,
+          machineId: topic.agents?.[0]?.machine || "",
+          x: slot.x,
+          y: slot.y,
+          homeX: slot.x,
+          homeY: slot.y,
+          roamRx: slot.rx,
+          roamRy: slot.ry,
+          scale: sc,
+          facing,
+          dir,
+          phase: ((h % 628) / 100),
+          flockExtra: 0,
+          focusRect,
+        });
+        pens.push({
+          pen: topic,
+          x: focusRect.x,
+          y: focusRect.y,
+          w: focusRect.w,
+          h: focusRect.h,
+          signpost: null,
+          overflow: 0,
+        });
+      });
+    } else if (mode === "topic") {
+      const nowMs = Number(model.now || Date.now());
       const sticky = (opts && opts.stickySpots) ? opts.stickySpots : defaultStickySpots;
+      const customPositions = (opts && opts.customPositions) || (model && model.customSheepPositions) || null;
+      const sortMode = String((opts && opts.activitySortMode) || "activity");
+      const topicComparator = sortMode === "recent" ? compareTopicsByRecent : compareTopicsByActivity;
 
-      // 1. Prune sticky spots for topics that left idle/scheduled (e.g., started working or moved to 羊圈)
+      // Sort all meadow topics deterministically according to active sort strategy (scheduled/timer always last)
+      const rankedTopics = meadowTopics.slice().sort((a, b) => topicComparator(a, b, nowMs));
+      const scoreByKey = new Map();
+      const rankByKey = new Map();
+      rankedTopics.forEach((tp, idx) => {
+        scoreByKey.set(tp.key, computeTopicActivityScore(tp, nowMs));
+        rankByKey.set(tp.key, idx);
+      });
+
+      // 1. Prune sticky spots for topics that left idle/scheduled, or idle topics that received fresh activity
       const activeIdleKeys = new Set();
       const activeSchedKeys = new Set();
-      for (const topic of meadowTopics) {
-        const st = topic.state || (topic.attentionTotal > 0 ? "attention" : topic.workingCount > 0 ? "working" : topic.hasWaitingTimer ? "scheduled" : "idle");
-        if (st === "idle") activeIdleKeys.add(topic.key);
-        else if (st === "scheduled") activeSchedKeys.add(topic.key);
+      const idleTopicByKey = new Map();
+      for (const topic of rankedTopics) {
+        const st = resolveTopicState(topic);
+        if (st === "idle") {
+          activeIdleKeys.add(topic.key);
+          idleTopicByKey.set(topic.key, topic);
+        } else if (st === "scheduled") {
+          activeSchedKeys.add(topic.key);
+        }
       }
-      for (const k of sticky.idle.keys()) {
-        if (!activeIdleKeys.has(k)) sticky.idle.delete(k);
+      for (const [k, spot] of sticky.idle.entries()) {
+        if (!activeIdleKeys.has(k)) {
+          sticky.idle.delete(k);
+          continue;
+        }
+        const tp = idleTopicByKey.get(k);
+        const meta = extractTopicActivityMeta(tp, nowMs);
+        const prevLatest = Number(spot?.latestMsgMs || 0);
+        const prevPinned = Boolean(spot?.pinned);
+        // Only invalidate an existing idle sticky spot if THIS topic received genuinely new activity or pin change
+        // (In "stable" sort mode, preserve idle positions across minor message updates to minimize sheep shuffling.)
+        if (Boolean(tp?.pinned) !== prevPinned || (sortMode !== "stable" && prevLatest > 0 && meta.latestMs > prevLatest + 1000)) {
+          sticky.idle.delete(k);
+        }
       }
       for (const k of sticky.scheduled.keys()) {
         if (!activeSchedKeys.has(k)) sticky.scheduled.delete(k);
       }
 
-      // 2. Assign sticky spots first for existing locked topics, then pick farthest empty slot for newly arrived idle/scheduled topics
-      const customPositions = (opts && opts.customPositions) || (model && model.customSheepPositions) || null;
+      // 2. Pre-compute activity rank within auto-placed idle topics & foreground topics
+      const autoIdleTopics = [];
+      const autoFgTopics = [];
+      for (const topic of rankedTopics) {
+        const rawCustom = customPositions && typeof customPositions === "object" ? customPositions[topic.key] : null;
+        const hasCustom = Boolean(rawCustom && Number.isFinite(Number(rawCustom.x)) && Number.isFinite(Number(rawCustom.y)));
+        if (hasCustom) continue;
+        const st = resolveTopicState(topic);
+        if (st === "idle") autoIdleTopics.push(topic);
+        else if (st === "attention" || st === "working") autoFgTopics.push(topic);
+      }
+      const idleTargetYByKey = new Map();
+      const idleCount = autoIdleTopics.length;
+      for (let i = 0; i < idleCount; i++) {
+        const t = idleCount <= 1 ? 0 : i / (idleCount - 1);
+        // Smooth front-to-back gradient: most active idle -> y=1248, least active idle -> y=926
+        idleTargetYByKey.set(autoIdleTopics[i].key, 1248 - t * (1248 - 926));
+      }
+      const fgSlotIndexByKey = new Map();
+      for (let i = 0; i < autoFgTopics.length; i++) {
+        fgSlotIndexByKey.set(autoFgTopics[i].key, i);
+      }
+
+      // 3. Seed occupied lists with existing sticky spots & user custom-placed sheep
       const occupiedIdle = Array.from(sticky.idle.values());
       const occupiedSched = Array.from(sticky.scheduled.values());
       const occupiedStickyAll = [...occupiedIdle, ...occupiedSched];
 
-      // Seed occupied lists with user custom-placed sheep so newly auto-placed sheep avoid landing directly on top of them
       if (customPositions && typeof customPositions === "object") {
-        for (const topic of meadowTopics) {
+        for (const topic of rankedTopics) {
           const cp = customPositions[topic.key];
           if (!cp || !Number.isFinite(Number(cp.x)) || !Number.isFinite(Number(cp.y))) continue;
-          const st = topic.state || (topic.attentionTotal > 0 ? "attention" : topic.workingCount > 0 ? "working" : topic.hasWaitingTimer ? "scheduled" : "idle");
+          const st = resolveTopicState(topic);
           const clamped = clampTopicDropPosition(cp.x, cp.y);
           occupiedStickyAll.push({ x: clamped.x, y: clamped.y });
           if (st === "scheduled") occupiedSched.push({ x: clamped.x, y: clamped.y });
@@ -1157,9 +1580,27 @@
         }
       }
 
-      for (const topic of meadowTopics) {
-        const st = topic.state || (topic.attentionTotal > 0 ? "attention" : topic.workingCount > 0 ? "working" : topic.hasWaitingTimer ? "scheduled" : "idle");
+      // Unified front-to-back foreground slot pool so attention & working never collide and stay ordered by activity
+      const FOREGROUND_SLOTS = [
+        { x: 1392, y: 1444, rx: 145, ry: 28 },
+        { x: 1050, y: 1438, rx: 145, ry: 28 },
+        { x: 1735, y: 1440, rx: 145, ry: 28 },
+        { x: 710,  y: 1430, rx: 140, ry: 28 },
+        { x: 2070, y: 1432, rx: 140, ry: 28 },
+        { x: 380,  y: 1420, rx: 130, ry: 28 },
+        { x: 2400, y: 1422, rx: 130, ry: 28 },
+        { x: 1220, y: 1354, rx: 155, ry: 30 },
+        { x: 1565, y: 1356, rx: 155, ry: 30 },
+        { x: 880,  y: 1348, rx: 150, ry: 30 },
+        { x: 1910, y: 1350, rx: 150, ry: 30 },
+        { x: 540,  y: 1344, rx: 145, ry: 30 },
+        { x: 2250, y: 1346, rx: 145, ry: 30 },
+      ];
+
+      for (const topic of rankedTopics) {
+        const st = resolveTopicState(topic);
         const h = hashStr(topic.key || topic.title);
+        const meta = extractTopicActivityMeta(topic, nowMs);
         let safe;
         let roamRx = 28;
         let roamRy = 14;
@@ -1179,7 +1620,10 @@
           const occ = st === "scheduled" ? occupiedSched : occupiedIdle;
           let spot = map.get(topic.key);
           if (!spot) {
-            spot = pickBestStickySpot(st, occupiedStickyAll, h);
+            const targetY = st === "idle" ? idleTargetYByKey.get(topic.key) : undefined;
+            spot = pickBestStickySpot(st, occupiedStickyAll, h, targetY);
+            spot.latestMsgMs = meta.latestMs;
+            spot.pinned = Boolean(topic.pinned);
             map.set(topic.key, spot);
             occ.push(spot);
             occupiedStickyAll.push(spot);
@@ -1189,12 +1633,27 @@
           roamRy = spot.ry;
           locked = true;
         } else {
-          const slot = pickTopicSlot(st, counters);
-          const jitterX = (((h % 31) - 15) * 1.4);
-          const jitterY = ((((h >> 5) % 21) - 10) * 1.1);
-          safe = resolveCollision(slot.x + jitterX, slot.y + jitterY, 38);
-          roamRx = slot.rx;
-          roamRy = slot.ry;
+          const fgIdx = fgSlotIndexByKey.get(topic.key) || 0;
+          let slot;
+          if (fgIdx < FOREGROUND_SLOTS.length) {
+            slot = FOREGROUND_SLOTS[fgIdx];
+          } else {
+            const extra = fgIdx - FOREGROUND_SLOTS.length;
+            const side = extra % 2 === 0 ? 1 : -1;
+            const c = resolveCollision(
+              1392 + side * (220 + (extra * 108) % 980),
+              clamp(1340 - Math.floor(extra / 6) * 20, ACTIVITY_DEPTH_BANDS.foreground[0] + 10, 1445),
+              38
+            );
+            slot = { x: c.x, y: c.y, rx: 135, ry: 28 };
+          }
+          const jitterX = (((h % 21) - 10) * 1.1);
+          const jitterY = ((((h >> 5) % 9) - 4) * 0.8);
+          const clampedY = clamp(slot.y + jitterY, ACTIVITY_DEPTH_BANDS.foreground[0], ACTIVITY_DEPTH_BANDS.foreground[1]);
+          safe = resolveCollision(slot.x + jitterX, clampedY, 38);
+          safe.y = clamp(safe.y, ACTIVITY_DEPTH_BANDS.foreground[0], ACTIVITY_DEPTH_BANDS.foreground[1]);
+          roamRx = st === "attention" ? 36 : slot.rx;
+          roamRy = st === "attention" ? 16 : slot.ry;
         }
 
         const sc = depthScale(safe.y);
@@ -1209,14 +1668,16 @@
         const depthBand = customPlaced
           ? null
           : (st === "scheduled"
-            ? [650, 890]
-            : (st === "idle" ? [900, 1265] : [1260, 1465]));
+            ? ACTIVITY_DEPTH_BANDS.scheduled
+            : (st === "idle" ? ACTIVITY_DEPTH_BANDS.idle : ACTIVITY_DEPTH_BANDS.foreground));
         sheepNodes.push({
           kind: "topic",
           key: topic.key,
           title: topic.title,
           topic,
           state: st,
+          activityScore: scoreByKey.get(topic.key) ?? 0,
+          activityRank: rankByKey.get(topic.key) ?? 0,
           depthBand,
           locked,
           customPlaced,
@@ -1250,6 +1711,7 @@
       }
     } else {
       // Machine distribution view: group topic sheep by primary machine cleanly without signposts
+      const nowMs = Number(model.now || Date.now());
       const machines = model.machines || [];
       const byMachine = new Map();
       for (const m of machines) byMachine.set(m.id, []);
@@ -1258,9 +1720,11 @@
         if (!byMachine.has(mid)) byMachine.set(mid, []);
         byMachine.get(mid).push(topic);
       }
+      const sortMode = String((opts && opts.activitySortMode) || "activity");
+      const machineComparator = sortMode === "recent" ? compareTopicsByRecent : compareTopicsByActivity;
       machines.forEach((m, mIdx) => {
         const slot = machineSlotForIndex(mIdx);
-        const list = byMachine.get(m.id) || [];
+        const list = (byMachine.get(m.id) || []).slice().sort((a, b) => machineComparator(a, b, nowMs));
         const focusRect = {
           x: Math.max(0, slot.grazeX - slot.rx - 90),
           y: Math.max(420, slot.grazeY - slot.ry - 80),
@@ -1283,14 +1747,15 @@
         });
         list.forEach((topic, idx) => {
           const h = hashStr(topic.key || topic.title);
-          const angle = idx * 2.39996 + 0.45;
-          const ring = list.length <= 1 ? 0 : Math.sqrt((idx + 0.5) / list.length);
+          const t = list.length <= 1 ? 0 : idx / (list.length - 1);
+          // Front-to-back inside each machine camp: most active near front (+ry), scheduled/least active near back (-ry)
+          const side = (idx % 2 === 0 ? 1 : -1) * (idx === 0 ? 0 : Math.min(1, 0.35 + ((idx + 1) % 3) * 0.28));
           const safe = resolveCollision(
-            slot.grazeX + Math.cos(angle) * slot.rx * ring * 0.92,
-            slot.grazeY + Math.sin(angle) * slot.ry * ring * 0.92,
+            slot.grazeX + side * slot.rx * 0.85,
+            slot.grazeY + (0.85 - t * 1.7) * slot.ry * 0.9,
             38
           );
-          const st = topic.state || "idle";
+          const st = resolveTopicState(topic);
           const facing = (h & 1) === 0 ? 1 : -1;
           sheepNodes.push({
             kind: "topic",
@@ -1298,6 +1763,8 @@
             title: topic.title,
             topic,
             state: st,
+            activityScore: computeTopicActivityScore(topic, nowMs),
+            activityRank: idx,
             activeAgentCount: Number(topic.activeAgentCount ?? (topic.agents ? topic.agents.length : 0)),
             timerCount: Number(topic.timerCount || 0),
             groupKey: `m:${m.id}`,
@@ -1320,22 +1787,39 @@
       });
     }
 
-    relaxSheepPositions(sheepNodes, 24, []);
+    if (!isZenMode) {
+      relaxSheepPositions(sheepNodes, 24, []);
+    }
     // Anchor roaming home centers to the relaxed conflict-free positions
     for (const n of sheepNodes) {
       n.homeX = n.x;
       n.homeY = n.y;
     }
 
-    const peerNodes = computePeerNodes(model.peers, {
-      sheepNodes,
-      islands,
-      mailbox,
-      hostCoat: opts && opts.hostCoat ? opts.hostCoat : "border-collie",
-    });
+    let zenCenter = { x: ZEN_COMFORT_ZONE.cameraFocusX, y: ZEN_COMFORT_ZONE.cameraFocusY };
+    if (isZenMode && sheepNodes.length > 0) {
+      const sumX = sheepNodes.reduce((s, n) => s + n.x, 0);
+      const sumY = sheepNodes.reduce((s, n) => s + n.y, 0);
+      zenCenter = {
+        x: Math.round((sumX / sheepNodes.length) * 10) / 10,
+        y: Math.round(clamp((sumY / sheepNodes.length) - 80, 960, 1260) * 10) / 10,
+      };
+    }
+
+    const peerNodes = isZenMode
+      ? []
+      : computePeerNodes(model.peers, {
+          sheepNodes,
+          islands,
+          mailbox,
+          hostCoat: opts && opts.hostCoat ? opts.hostCoat : "border-collie",
+        });
 
     return {
       mode,
+      zenMode: isZenMode,
+      zenTopicKeys: isZenMode ? Array.from(zenKeySet) : [],
+      zenCenter,
       width: WORLD_W,
       height: WORLD_H,
       silo: LANDMARKS.silo,
@@ -1360,11 +1844,20 @@
    * O(N) in-place layout metadata sync when topology/positions haven't changed (terrainDirty === false).
    * Avoids running 24 iterations of O(N^2) relaxSheepPositions on every SSE tick!
    */
-  function syncLayoutData(prevLayout, model) {
+  function syncLayoutData(prevLayout, model, opts) {
     if (!prevLayout || !model) return null;
-    const meadowTopics = Array.isArray(model.meadowTopics)
+    const isZenMode = Boolean(
+      opts && opts.zenMode !== undefined ? opts.zenMode : model?.zenMode
+    );
+    if (Boolean(prevLayout.zenMode) !== isZenMode) return null;
+    const zenKeySet = isZenMode ? resolveZenKeySet(model, opts) : null;
+
+    const allMeadowTopics = Array.isArray(model.meadowTopics)
       ? model.meadowTopics
       : (Array.isArray(model.pens) ? model.pens : []);
+    const meadowTopics = isZenMode
+      ? allMeadowTopics.filter((tp) => tp && !tp.isFreePasture && !tp.isTimerOnly && zenKeySet.has(tp.key))
+      : allMeadowTopics;
     if (prevLayout.sheepNodes.length !== meadowTopics.length) return null;
 
     const topicByKey = new Map();
@@ -1378,8 +1871,14 @@
       sn.timerCount = Number(tp.timerCount || 0);
     }
 
-    const attentionCards = model.attentionCards || [];
-    const reviewCards = model.reviewCards || [];
+    const rawAttentionCards = model.attentionCards || [];
+    const rawReviewCards = model.reviewCards || [];
+    const attentionCards = isZenMode
+      ? rawAttentionCards.filter((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+      : rawAttentionCards;
+    const reviewCards = isZenMode
+      ? rawReviewCards.filter((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+      : rawReviewCards;
     prevLayout.mailbox.attentionCount = attentionCards.length;
     prevLayout.mailbox.reviewCount = reviewCards.length;
     prevLayout.mailbox.cards = [...attentionCards, ...reviewCards];
@@ -1398,7 +1897,7 @@
       }
     }
 
-    const nextPeers = Array.isArray(model.peers) ? model.peers : [];
+    const nextPeers = isZenMode ? [] : (Array.isArray(model.peers) ? model.peers : []);
     const prevPeerNodes = Array.isArray(prevLayout.peerNodes) ? prevLayout.peerNodes : [];
     if (prevPeerNodes.length !== nextPeers.length) return null;
     const peerById = new Map(nextPeers.map((p) => [p.id, p]));
@@ -1441,10 +1940,19 @@
     resolveCollision,
     clampTopicDropPosition,
     isPointInBarnDropZone,
+    ACTIVITY_DEPTH_BANDS,
+    ZEN_COMFORT_ZONE,
+    computeZenForegroundSlots,
+    resolveTopicState,
+    isScheduledTopic,
+    computeTopicActivityScore,
+    compareTopicsByActivity,
+    compareTopicsByRecent,
     clusterFlocks,
     relaxSheepPositions,
     computeMachinePlaquePosition,
     createStickySpots,
+    resetStickySpots,
     computeLayout,
     syncLayoutData,
   });

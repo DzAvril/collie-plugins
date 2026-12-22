@@ -3,6 +3,34 @@
   "use strict";
 
   const WORKING_STATUSES = new Set(["starting", "working", "retrying"]);
+  const ACTIVITY_ENTRY_KINDS = new Set([
+    "activity", "event", "system", "status", "tool", "tool_call", "worker", "worker_event", "notice",
+  ]);
+
+  /**
+   * Determine whether a topic feed entry is a non-dialogue system/worker/tool "动态" (activity) entry.
+   * Shared canonical rule with drawer.js:
+   * - Active pending decision/approval cards (`pendingIds` match) ALWAYS return `false` so blocking approvals
+   *   are never hidden or excluded from unread counts.
+   * - Entries explicitly tagged `isActivity === true` / `activity === true` or with `kind`/`type` in
+   *   `ACTIVITY_ENTRY_KINDS` return `true`.
+   * - Real human-AI conversation entries (`role === "user"` or `role === "collie"`) return `false`.
+   * - All other roles (e.g. `event`, `worker`, `system`, `tool`, or missing role) return `true`.
+   */
+  function isDrawerActivityEntry(entry, pendingIds) {
+    if (!entry || typeof entry !== "object") return false;
+    const eid = entry.id ? String(entry.id).trim() : "";
+    if (eid && pendingIds) {
+      if (pendingIds instanceof Set && pendingIds.has(eid)) return false;
+      if (Array.isArray(pendingIds) && pendingIds.includes(eid)) return false;
+    }
+    if (entry.isActivity === true || entry.activity === true) return true;
+    const kind = String(entry.kind || entry.type || "").trim().toLowerCase();
+    if (kind && ACTIVITY_ENTRY_KINDS.has(kind)) return true;
+    const role = String(entry.role || "").trim().toLowerCase();
+    if (role === "user" || role === "collie") return false;
+    return true;
+  }
   const STORAGE_MANUAL_PEN = "collie.pasture.manualPenTopics";
   const STORAGE_MANUAL_MEADOW = "collie.pasture.manualMeadowTopics";
   const STORAGE_RESTORED_ARCHIVES = "collie.pasture.restoredArchiveTopics";
@@ -15,7 +43,10 @@
   const STORAGE_PEER_LAST_READ = "collie.pasture.peerLastReadAt";
   const STORAGE_QUOTA_PREFS = "collie.pasture.quotaPrefs";
   const STORAGE_SHEEP_POSITIONS = "collie.pasture.sheepPositions";
+  const STORAGE_ZEN_TOPICS = "collie.pasture.zenTopicKeys";
+  const STORAGE_ZEN_MODE = "collie.pasture.zenMode";
   const MAX_CUSTOM_SHEEP_POSITIONS = 200;
+  const MAX_ZEN_TOPICS = 200;
   const MAIN_READ_CURSOR_KEY = "collie.chatReadEntryId";
   const COST_MASK_TEXT = "¥••••";
   const DEFAULT_QUOTA_PREFS = Object.freeze({
@@ -366,6 +397,371 @@
       if (norm) out[key] = norm;
     }
     return out;
+  }
+
+  function normalizeZenTopicKey(raw) {
+    const key = String(raw || "").trim();
+    if (!key) return "";
+    if (
+      key === "__free__"
+      || key === "__proto__"
+      || key === "constructor"
+      || key === "prototype"
+      || key.startsWith("__timer__:")
+    ) {
+      return "";
+    }
+    return key;
+  }
+
+  function normalizeZenTopicKeys(raw) {
+    let items = [];
+    if (raw instanceof Set) {
+      items = Array.from(raw);
+    } else if (Array.isArray(raw)) {
+      items = raw;
+    } else if (typeof raw === "string" && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) items = parsed;
+      } catch (_) {
+        items = [];
+      }
+    }
+    const seen = new Set();
+    const out = [];
+    for (const item of items) {
+      const k = normalizeZenTopicKey(item);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(k);
+    }
+    return out.length > MAX_ZEN_TOPICS ? out.slice(-MAX_ZEN_TOPICS) : out;
+  }
+
+  const ZEN_AUTO_ENROLL_TTL_MS = 180_000;
+  const MAX_PENDING_ZEN_AUTO_ENROLLS = 16;
+
+  function normalizeZenAutoEnrollText(raw) {
+    return String(raw || "").replace(/\s+/g, " ").trim().slice(0, 120);
+  }
+
+  function extractTopicCreationHints(opts) {
+    const cfg = (opts && typeof opts === "object") ? opts : {};
+    const sentRes = (cfg.sentRes && typeof cfg.sentRes === "object") ? cfg.sentRes : null;
+    const sentEntry = (sentRes && sentRes.entry && typeof sentRes.entry === "object") ? sentRes.entry : null;
+    const sentWorker = (sentRes && sentRes.worker && typeof sentRes.worker === "object") ? sentRes.worker : null;
+
+    const explicitTopic = normalizeZenTopicKey(
+      sentEntry?.topic
+      || sentRes?.topic
+      || sentWorker?.topic
+      || cfg.explicitTopic
+      || cfg.topic
+      || ""
+    );
+    const entryId = String(
+      cfg.entryId
+      || sentEntry?.id
+      || sentEntry?.entry_id
+      || sentRes?.entry_id
+      || sentRes?.id
+      || ""
+    ).trim();
+    const rootId = String(
+      cfg.rootId
+      || sentEntry?.root_id
+      || sentRes?.root_id
+      || entryId
+      || ""
+    ).trim();
+    const clientMsgId = String(
+      cfg.clientMsgId
+      || sentEntry?.client_msg_id
+      || sentRes?.client_msg_id
+      || ""
+    ).trim();
+    const workerName = String(
+      cfg.workerName
+      || sentWorker?.name
+      || sentRes?.worker_name
+      || (typeof sentRes?.worker === "string" ? sentRes.worker : "")
+      || sentRes?.name
+      || ""
+    ).trim();
+    const textFingerprint = normalizeZenAutoEnrollText(
+      cfg.text
+      || sentEntry?.text
+      || sentRes?.text
+      || ""
+    );
+    return {
+      explicitTopic,
+      entryId,
+      rootId,
+      clientMsgId,
+      workerName,
+      textFingerprint,
+    };
+  }
+
+  /**
+   * Pure resolver for a pending Zen auto-enroll tracker against the latest superSnap & computed model.
+   * Priority:
+   *  1. Exact client_msg_id / entryId / rootId match (handles async classification & temp->formal rename).
+   *  2. Exact spawned workerName match.
+   *  3. User entry textFingerprint + timestamp window match (promotes tracker to exact entryId/rootId).
+   *  4. Explicit topic specified at creation time.
+   *  5. Conservative brand-new topic fallback (strictly excludes knownTopicKeys, __free__, timers, and old topics).
+   */
+  function resolvePendingZenAutoEnroll(record, superSnap, model, nowMs) {
+    if (!record || record.cancelled) return "";
+    const now = Number(nowMs || Date.now());
+    if (record.expiresAtMs && now > record.expiresAtMs) return "";
+
+    const allPens = Array.isArray(model?.allPens) ? model.allPens : [];
+    const entries = Array.isArray(superSnap?.entries) ? superSnap.entries : [];
+    const rawTopics = Array.isArray(superSnap?.topics) ? superSnap.topics : [];
+    const rawWorkers = Array.isArray(superSnap?.workers) ? superSnap.workers : [];
+
+    const penByKey = new Map();
+    for (const p of allPens) {
+      if (p && p.key) penByKey.set(p.key, p);
+    }
+    const isEnrollable = (rawKey) => {
+      const k = normalizeZenTopicKey(rawKey);
+      if (!k) return false;
+      const pen = penByKey.get(k);
+      if (pen && (pen.isFreePasture || pen.isTimerOnly)) return false;
+      return true;
+    };
+
+    let matchedOwnedEntry = false;
+
+    // 1. Exact client_msg_id lookup on superSnap.entries
+    if (record.clientMsgId) {
+      for (const e of entries) {
+        if (!e) continue;
+        if (String(e.client_msg_id || "").trim() === record.clientMsgId) {
+          matchedOwnedEntry = true;
+          const eid = String(e.id || "").trim();
+          const rid = String(e.root_id || eid || "").trim();
+          if (eid && !record.entryId) record.entryId = eid;
+          if (rid && !record.rootId) record.rootId = rid;
+          break;
+        }
+      }
+    }
+
+    const resolveByRootOrEntry = () => {
+      const rid = String(record.rootId || "").trim();
+      const eid = String(record.entryId || "").trim();
+      if (!rid && !eid) return "";
+
+      // Prefer model.allPens (reflects latest formal topic title on that root_id)
+      for (const p of allPens) {
+        if (!p || p.isFreePasture || p.isTimerOnly || !p.rootId) continue;
+        if ((rid && p.rootId === rid) || (eid && p.rootId === eid)) {
+          if (isEnrollable(p.key)) return normalizeZenTopicKey(p.key);
+        }
+      }
+      // Next check raw superSnap.topics
+      for (const tv of rawTopics) {
+        if (!tv || !tv.root_id) continue;
+        const tvRoot = String(tv.root_id || "").trim();
+        if ((rid && tvRoot === rid) || (eid && tvRoot === eid)) {
+          const tk = normalizeZenTopicKey(tv.topic || tv.title || "");
+          if (isEnrollable(tk)) return tk;
+        }
+      }
+      // Next check superSnap.entries (take latest matching entry that has a topic)
+      let bestTopic = "";
+      let bestTs = -1;
+      let bestNum = -1;
+      for (const e of entries) {
+        if (!e) continue;
+        const eId = String(e.id || "").trim();
+        const eRoot = String(e.root_id || "").trim();
+        const hit = (eid && eId === eid)
+          || (rid && (eRoot === rid || eId === rid))
+          || (eid && eRoot === eid);
+        if (!hit) continue;
+        matchedOwnedEntry = true;
+        const tk = normalizeZenTopicKey(e.topic || "");
+        if (!isEnrollable(tk)) continue;
+        const ts = Date.parse(e.at || 0) || 0;
+        const num = entryIdNum(eId);
+        if (ts > bestTs || (ts === bestTs && num >= bestNum)) {
+          bestTs = ts;
+          bestNum = num;
+          bestTopic = tk;
+        }
+      }
+      return bestTopic;
+    };
+
+    // 2. Exact rootId / entryId match
+    let resolved = resolveByRootOrEntry();
+    if (resolved) return resolved;
+
+    // 3. Exact workerName match (directSpawn)
+    if (record.workerName) {
+      const wn = record.workerName;
+      for (const w of rawWorkers) {
+        if (w && String(w.name || "").trim() === wn && isEnrollable(w.topic)) {
+          return normalizeZenTopicKey(w.topic);
+        }
+      }
+      for (const ag of (Array.isArray(model?.liveAgents) ? model.liveAgents : [])) {
+        if (ag && ag.name === wn && isEnrollable(ag.topic)) {
+          return normalizeZenTopicKey(ag.topic);
+        }
+      }
+      for (const ag of (Array.isArray(model?.barnAgents) ? model.barnAgents : [])) {
+        if (ag && ag.name === wn && isEnrollable(ag.topic)) {
+          return normalizeZenTopicKey(ag.topic);
+        }
+      }
+      for (const p of allPens) {
+        if (!p || p.isFreePasture || p.isTimerOnly) continue;
+        const hasW = (Array.isArray(p.agents) && p.agents.some((a) => a && a.name === wn))
+          || (Array.isArray(p.workerNames) && p.workerNames.includes(wn))
+          || Boolean(p.workerLinks && p.workerLinks[wn]);
+        if (hasW && isEnrollable(p.key)) return normalizeZenTopicKey(p.key);
+      }
+    }
+
+    // 4. User entry textFingerprint + timestamp window match (promotes to exact entryId/rootId)
+    if (!record.entryId && !record.rootId && record.textFingerprint) {
+      const fp = record.textFingerprint;
+      const minTs = (record.createdAtMs || 0) - 10_000;
+      const maxTs = record.expiresAtMs || (now + 10_000);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (!e || e.role !== "user") continue;
+        const eTs = Date.parse(e.at || 0) || 0;
+        if (eTs > 0 && (eTs < minTs || eTs > maxTs)) continue;
+        const eText = normalizeZenAutoEnrollText(e.text || "");
+        if (!eText) continue;
+        const textMatch = eText === fp
+          || (fp.length >= 12 && (eText.includes(fp) || fp.includes(eText)));
+        if (!textMatch) continue;
+        matchedOwnedEntry = true;
+        const eid = String(e.id || "").trim();
+        const rid = String(e.root_id || eid || "").trim();
+        if (eid) record.entryId = eid;
+        if (rid) record.rootId = rid;
+        resolved = resolveByRootOrEntry();
+        if (resolved) return resolved;
+        if (isEnrollable(e.topic)) return normalizeZenTopicKey(e.topic);
+        break;
+      }
+    }
+
+    // 5. Explicit topic specified at creation time
+    if (record.explicitTopic && isEnrollable(record.explicitTopic)) {
+      return normalizeZenTopicKey(record.explicitTopic);
+    }
+
+    // 6. Conservative brand-new topic fallback:
+    // Only when we haven't enrolled yet, no explicit topic, and no owned entry is still waiting with topic === "".
+    if (!record.enrolledTopicKey && !matchedOwnedEntry && !record.workerName) {
+      const known = record.knownTopicKeys instanceof Set ? record.knownTopicKeys : new Set();
+      const minTs = (record.createdAtMs || 0) - 5_000;
+      const candidates = allPens.filter((p) => {
+        if (!p || !p.key || p.isFreePasture || p.isTimerOnly) return false;
+        if (known.has(p.key)) return false;
+        const ts = Number(p.latestMsgMs || 0) || (Date.parse(p.latestAt || 0) || 0);
+        if (ts > 0 && ts < minTs) return false;
+        return isEnrollable(p.key);
+      });
+      if (candidates.length === 1) {
+        const hit = candidates[0];
+        if (hit.rootId && !record.rootId) record.rootId = hit.rootId;
+        return normalizeZenTopicKey(hit.key);
+      }
+      if (candidates.length > 1 && record.textFingerprint) {
+        const fp = record.textFingerprint;
+        const textHits = candidates.filter((p) => {
+          const pv = normalizeZenAutoEnrollText(p.preview || "");
+          if (pv && (pv === fp || (fp.length >= 8 && (pv.includes(fp) || fp.includes(pv))))) return true;
+          if (Array.isArray(p.entries)) {
+            return p.entries.some((e) => {
+              if (!e || e.role !== "user") return false;
+              const et = normalizeZenAutoEnrollText(e.text || "");
+              return Boolean(et && (et === fp || (fp.length >= 8 && (et.includes(fp) || fp.includes(et)))));
+            });
+          }
+          return false;
+        });
+        if (textHits.length === 1) {
+          const hit = textHits[0];
+          if (hit.rootId && !record.rootId) record.rootId = hit.rootId;
+          return normalizeZenTopicKey(hit.key);
+        }
+      }
+    }
+
+    return "";
+  }
+
+  /**
+   * Pure Zen focus-mode summary:
+   * - Filters meadow topics strictly to the independent zenTopicKeys watchlist (never reads/mutates Collie pinned).
+   * - Identifies all pending-attention topics OUTSIDE the Zen watchlist for quiet top-bar badge display.
+   */
+  function computeZenViewSummary(model, zenTopicKeys) {
+    const zenKeyList = normalizeZenTopicKeys(zenTopicKeys);
+    const zenSet = new Set(zenKeyList);
+    const meadow = Array.isArray(model?.meadowTopics)
+      ? model.meadowTopics
+      : (Array.isArray(model?.pens) ? model.pens : []);
+    const allPens = Array.isArray(model?.allPens) ? model.allPens : meadow;
+
+    const visibleMeadowTopics = meadow.filter((tp) => tp && !tp.isFreePasture && !tp.isTimerOnly && zenSet.has(tp.key));
+
+    const seenAttn = new Set();
+    const outsideAttentionTopics = [];
+    const considerAttn = (tp) => {
+      if (!tp || !tp.key || seenAttn.has(tp.key)) return;
+      if (zenSet.has(tp.key)) return;
+      const attnTotal = Number(tp.attentionTotal || 0);
+      const attnCards = Array.isArray(tp.attentionCards) ? tp.attentionCards.length : 0;
+      const isAttn = tp.state === "attention" || attnTotal > 0 || attnCards > 0;
+      if (!isAttn) return;
+      seenAttn.add(tp.key);
+      outsideAttentionTopics.push(tp);
+    };
+    for (const tp of meadow) considerAttn(tp);
+    for (const tp of allPens) considerAttn(tp);
+
+    outsideAttentionTopics.sort((a, b) => {
+      const aFree = a.isFreePasture ? 1 : 0;
+      const bFree = b.isFreePasture ? 1 : 0;
+      if (aFree !== bFree) return aFree - bFree;
+      const aCnt = Math.max(1, Number(a.attentionTotal || 0));
+      const bCnt = Math.max(1, Number(b.attentionTotal || 0));
+      if (bCnt !== aCnt) return bCnt - aCnt;
+      const bTs = Number(b.latestMsgMs || 0) || (Date.parse(b.latestAt || 0) || 0);
+      const aTs = Number(a.latestMsgMs || 0) || (Date.parse(a.latestAt || 0) || 0);
+      if (bTs !== aTs) return bTs - aTs;
+      return String(a.title || a.key || "").localeCompare(String(b.title || b.key || ""));
+    });
+
+    const outsideAttentionItemCount = outsideAttentionTopics.reduce(
+      (sum, tp) => sum + Math.max(1, Number(tp.attentionTotal || 0) || (Array.isArray(tp.attentionCards) ? tp.attentionCards.length : 0)),
+      0
+    );
+
+    return {
+      zenTopicKeys: zenKeyList,
+      zenCount: zenKeyList.length,
+      visibleMeadowTopics,
+      visibleCount: visibleMeadowTopics.length,
+      outsideAttentionTopics,
+      outsideAttentionTopicCount: outsideAttentionTopics.length,
+      outsideAttentionItemCount,
+    };
   }
 
   function normalizeQuotaPrefs(raw) {
@@ -935,6 +1331,9 @@
     customSheepPositions,
     autoPenIdleMs,
     openTopicKey,
+    hideDrawerActivity,
+    zenMode,
+    zenTopicKeys,
     lastReadAt,
     lastReadEntryId,
     mainReadCursorId,
@@ -954,6 +1353,7 @@
     const manualMeadowSet = toStringSet(manualMeadowTopics);
     const releasedAtMap = (meadowReleasedAt && typeof meadowReleasedAt === "object") ? meadowReleasedAt : {};
     const activeOpenTopicKey = String(openTopicKey || "").trim();
+    const hideActivity = Boolean(hideDrawerActivity);
     const unreadDoneSet = toStringSet(unreadFinishedTopics);
     const lastReadMap = (lastReadAt && typeof lastReadAt === "object") ? lastReadAt : {};
     const lastReadEntryMap = (lastReadEntryId && typeof lastReadEntryId === "object") ? lastReadEntryId : {};
@@ -1100,6 +1500,7 @@
         model,
         effort,
         createdAt: w.created_at || "",
+        reportAt: w.report_at || "",
         endedAt: w.ended_at || "",
         uptime: formatDuration(w.created_at, now),
         todo: stAg?.todo || null,
@@ -1143,6 +1544,7 @@
         model: "",
         effort: "",
         createdAt: ew.created_at || "",
+        reportAt: ew.report_at || "",
         endedAt: ew.ended_at || "",
         uptime: formatDuration(ew.created_at, now),
         todo: null,
@@ -1195,6 +1597,8 @@
           isTimerOnly: Boolean(meta?.isTimerOnly),
           timerId: meta?.timerId || "",
           agents: [],
+          workerLinks: (meta && meta.worker_links && typeof meta.worker_links === "object") ? meta.worker_links : {},
+          workerNames: Array.isArray(meta?.workers) ? meta.workers.map((n) => String(n || "").trim()).filter(Boolean) : [],
           attentionCards: [],
           reviewCards: [],
           usage: null,
@@ -1250,7 +1654,9 @@
       else if (card.isReview) pen.reviewCards.push(card);
     }
 
-    // Group barn agents by topic for Topic-first collapsed "执行详情"
+    // Group barn agents by topic for Topic-first Agent strip & collapsed details
+    const liveByName = new Map(liveAgents.map((a) => [a.name, a]));
+    const barnByName = new Map(barnAgents.map((a) => [a.name, a]));
     const barnByTopic = new Map();
     for (const bag of barnAgents) {
       const k = bag.topic || "__free__";
@@ -1260,6 +1666,102 @@
 
     // Separate active pens vs quiet archived topics (Topic-first: 1 sheep = 1 topic)
     const allPens = Array.from(topicMap.values()).map(pen => {
+      // Merge topic-owned agents from Collie worker_links / workers (aligns with Collie main app extractThreadWorkers)
+      const penAgents = [];
+      const seenLive = new Set();
+      for (const ag of pen.agents) {
+        if (!ag || !ag.name || seenLive.has(ag.name)) continue;
+        seenLive.add(ag.name);
+        penAgents.push(ag);
+      }
+      const topicBarnAgents = [];
+      const seenTopicBarn = new Set();
+      for (const bag of (barnByTopic.get(pen.key) || [])) {
+        if (!bag || !bag.name || seenLive.has(bag.name) || seenTopicBarn.has(bag.name)) continue;
+        seenTopicBarn.add(bag.name);
+        topicBarnAgents.push(bag);
+      }
+      const linkedNames = [];
+      if (pen.workerLinks && typeof pen.workerLinks === "object") {
+        for (const [wName, link] of Object.entries(pen.workerLinks)) {
+          if (wName && link && link.owns) linkedNames.push(wName);
+        }
+      }
+      if (Array.isArray(pen.workerNames)) {
+        for (const wName of pen.workerNames) {
+          if (wName && !linkedNames.includes(wName)) linkedNames.push(wName);
+        }
+      }
+      const missingLinked = [];
+      for (const wName of linkedNames) {
+        if (seenLive.has(wName) || seenTopicBarn.has(wName)) continue;
+        const liveMatch = liveByName.get(wName);
+        if (liveMatch) {
+          seenLive.add(wName);
+          penAgents.push(liveMatch);
+          continue;
+        }
+        const barnMatch = barnByName.get(wName);
+        if (barnMatch) {
+          seenTopicBarn.add(wName);
+          topicBarnAgents.push(barnMatch);
+          continue;
+        }
+        missingLinked.push(wName);
+      }
+      // Fallback stubs for historical topic-owned Agents omitted from capped ended_worker_index
+      // so users still see & can click to load detail via GET /api/super/show/{name}
+      if (missingLinked.length && topicBarnAgents.length < 12) {
+        const linksObj = (pen.workerLinks && typeof pen.workerLinks === "object") ? pen.workerLinks : {};
+        missingLinked.sort((a, b) => {
+          const ta = Date.parse(linksObj[a]?.mention_at || 0) || 0;
+          const tb = Date.parse(linksObj[b]?.mention_at || 0) || 0;
+          if (tb !== ta) return tb - ta;
+          return String(b).localeCompare(String(a));
+        });
+        const maxStubs = Math.min(6, Math.max(0, 12 - topicBarnAgents.length));
+        for (const wName of missingLinked.slice(0, maxStubs)) {
+          if (seenLive.has(wName) || seenTopicBarn.has(wName)) continue;
+          const linkInfo = linksObj[wName] || null;
+          const mentionAt = String(linkInfo?.mention_at || "").trim();
+          seenTopicBarn.add(wName);
+          topicBarnAgents.push({
+            name: wName,
+            label: wName,
+            kind: "other",
+            engineKey: "other",
+            engine: engineMeta("other"),
+            machine: "",
+            cwd: "",
+            task: "",
+            topic: pen.title,
+            paneId: "",
+            status: "done",
+            state: "barn",
+            silencedBlocked: false,
+            stateLabel: "已归仓",
+            askSilenced: false,
+            model: "",
+            effort: "",
+            createdAt: mentionAt,
+            reportAt: mentionAt,
+            endedAt: mentionAt,
+            uptime: mentionAt ? formatDuration(mentionAt, now) : "",
+            todo: null,
+            lastReport: "",
+            lastError: "",
+            retryCount: 0,
+            hibernating: false,
+            ended: true,
+            stopped: false,
+            session: "",
+            clipped: true,
+            stub: true,
+          });
+        }
+      }
+      pen.agents = penAgents;
+
       const workingCount = pen.agents.filter(a => a.state === "working").length;
       const attentionAgentCount = pen.agents.filter(a => a.state === "attention").length;
       const scheduledAgentCount = pen.agents.filter(a => a.state === "scheduled").length;
@@ -1337,27 +1839,54 @@
       else if (pen.pinned) priority = 200;
       else if (pen.agents.length > 0 || pen.reviewCards.length > 0) priority = 100;
 
-      const topicBarnAgents = barnByTopic.get(pen.key) || [];
+      // topicBarnAgents already merged with worker_links / workers above
 
       // Unread badge computation: inherits Collie main-app global read_cursor (one-way) + per-topic Pasture cursors
+      const activePendingIds = new Set();
+      for (const c of [...pen.attentionCards, ...pen.reviewCards]) {
+        if (!c) continue;
+        const eid = String(c.entryId || "").trim();
+        const cid = String(c.id || "").trim();
+        if (eid) activePendingIds.add(eid);
+        if (cid) activePendingIds.add(cid);
+      }
+      const isHiddenActivity = (e) => hideActivity && isDrawerActivityEntry(e, activePendingIds);
+
       let latestMsgMs = Date.parse(pen.latestAt || 0) || 0;
+      let latestEntryMs = 0;
       let maxEntryNum = 0;
+      let maxNonUserEntryNum = 0;
       for (const e of topicEntries) {
         const t = Date.parse(e.at || 0) || 0;
         if (t > latestMsgMs) latestMsgMs = t;
+        if (t > latestEntryMs) latestEntryMs = t;
         const en = entryIdNum(e.id);
         if (en > maxEntryNum) maxEntryNum = en;
+        if (String(e.role || "").toLowerCase() !== "user" && !isHiddenActivity(e) && en > maxNonUserEntryNum) {
+          maxNonUserEntryNum = en;
+        }
       }
+      const penMetaLatestMs = Date.parse(pen.latestAt || 0) || 0;
+      const hasUnhydratedNewerMeta = topicEntries.length === 0
+        ? penMetaLatestMs > 0
+        : penMetaLatestMs > latestEntryMs;
+
       const readAt = Number(lastReadMap[pen.key] || 0);
       const topicReadNum = entryIdNum(lastReadEntryMap[pen.key]);
       const effectiveReadNum = Math.max(globalReadNum, topicReadNum);
-      const coveredByMainCursor = globalReadNum > 0 && maxEntryNum > 0 && maxEntryNum <= globalReadNum;
+      const coveredByMainCursor = globalReadNum > 0
+        && !hasUnhydratedNewerMeta
+        && (
+          (maxNonUserEntryNum > 0 && maxNonUserEntryNum <= globalReadNum)
+          || (maxNonUserEntryNum === 0 && maxEntryNum > 0 && maxEntryNum <= globalReadNum)
+        );
       const isUnreadFinished = !coveredByMainCursor && unreadDoneSet.has(pen.key);
 
       const unreadEntryIds = [];
       if (!coveredByMainCursor) {
         for (const e of topicEntries) {
           if (String(e.role || "").toLowerCase() === "user") continue;
+          if (isHiddenActivity(e)) continue;
           const en = entryIdNum(e.id);
           if (en > 0 && effectiveReadNum > 0) {
             if (en > effectiveReadNum) {
@@ -1374,19 +1903,23 @@
 
       let unreadCount = unreadEntryIds.length;
       if (!coveredByMainCursor && unreadCount === 0) {
-        if (effectiveReadNum > 0 && maxEntryNum > effectiveReadNum) {
-          unreadCount = 1;
-        } else if (effectiveReadNum === 0 && readAt > 0 && latestMsgMs > readAt) {
-          unreadCount = 1;
-        } else if (effectiveReadNum === 0 && readAt === 0 && baselineMs > 0 && latestMsgMs > baselineMs) {
-          unreadCount = 1;
-        } else if (isUnreadFinished) {
+        if (hasUnhydratedNewerMeta) {
+          if (readAt > 0 && penMetaLatestMs > readAt) {
+            unreadCount = 1;
+          } else if (readAt === 0 && baselineMs > 0 && penMetaLatestMs > baselineMs) {
+            unreadCount = 1;
+          }
+        }
+        if (unreadCount === 0 && isUnreadFinished) {
           unreadCount = 1;
         }
-        if (unreadCount > 0 && topicEntries.length) {
-          const lastNonUser = [...topicEntries].reverse().find((e) => String(e.role || "").toLowerCase() !== "user") || topicEntries[topicEntries.length - 1];
-          if (lastNonUser) unreadEntryIds.push(String(lastNonUser.id || `${lastNonUser.at}:${lastNonUser.text}`));
-        }
+      }
+
+      const cutoff24h = now - DAY_MS;
+      let recentMsgCount = 0;
+      for (const e of topicEntries) {
+        const t = Date.parse(e?.at || 0) || 0;
+        if (t >= cutoff24h) recentMsgCount++;
       }
 
       return {
@@ -1403,6 +1936,8 @@
         primaryEngineKey,
         primaryEngine,
         entries: topicEntries,
+        entryCount: Math.max(Number(pen.entryCount || 0) || 0, topicEntries.length),
+        recentMsgCount,
         barnAgents: topicBarnAgents,
         latestSummary,
         latestMsgMs,
@@ -1420,7 +1955,10 @@
     allPens.sort((a, b) => {
       if (a.isFreePasture !== b.isFreePasture) return a.isFreePasture ? 1 : -1;
       if (b.priority !== a.priority) return b.priority - a.priority;
-      return (Date.parse(b.latestAt || 0) || 0) - (Date.parse(a.latestAt || 0) || 0);
+      const bTs = Number(b.latestMsgMs || 0) || (Date.parse(b.latestAt || 0) || 0);
+      const aTs = Number(a.latestMsgMs || 0) || (Date.parse(a.latestAt || 0) || 0);
+      if (bTs !== aTs) return bTs - aTs;
+      return String(a.key || "").localeCompare(String(b.key || ""));
     });
 
     // Topic-first meadow vs 羊圈 admission rule:
@@ -1485,12 +2023,14 @@
     const historyByName = new Map();
     for (const h of normalizedHistory) historyByName.set(h.key, h);
 
-    // Enrich recent barn topics with exact DB entryCount when available (without overwriting live fields)
-    for (const p of recentBarnTopics) {
+    // Enrich live meadow & recent barn topics with exact DB entryCount when available (without overwriting live fields)
+    for (const p of allPens) {
+      if (!p || p.isFreePasture || p.isTimerOnly) continue;
       const h = historyByName.get(p.key) || historyByName.get(p.title);
       if (h) {
-        if (h.entryCount > 0) p.entryCount = h.entryCount;
+        if (h.entryCount > 0) p.entryCount = Math.max(Number(p.entryCount || 0) || 0, h.entryCount);
         if (h.workerCount > 0 && !p.workerCount) p.workerCount = h.workerCount;
+        if (h.latestMsgMs > 0 && !p.latestMsgMs) p.latestMsgMs = h.latestMsgMs;
       }
     }
 
@@ -1663,6 +2203,8 @@
       nowMs: now,
     });
 
+    const zenSummary = computeZenViewSummary({ meadowTopics, allPens }, zenTopicKeys);
+
     return {
       now,
       identity,
@@ -1680,6 +2222,9 @@
       autoPennedKeys,
       autoPenIdleMs: effectiveAutoPenMs,
       customSheepPositions: normalizeCustomSheepPositions(customSheepPositions),
+      zenMode: Boolean(zenMode),
+      zenTopicKeys: zenSummary.zenTopicKeys,
+      zenSummary,
       pens: activePens,
       quietPens,
       allPens,
@@ -1769,6 +2314,22 @@
     const restoredArchiveTopics = loadJsonMap(STORAGE_RESTORED_ARCHIVES);
     const meadowReleasedAt = loadJsonMap(STORAGE_MEADOW_RELEASED_AT);
     let customSheepPositions = normalizeCustomSheepPositions(loadJsonMap(STORAGE_SHEEP_POSITIONS));
+    const zenTopicKeys = new Set(normalizeZenTopicKeys(loadJsonSet(STORAGE_ZEN_TOPICS)));
+    const pendingZenAutoEnrolls = [];
+    let zenAutoEnrollSeq = 0;
+    let zenMode = false;
+    if (cfg.zenMode !== undefined) {
+      zenMode = Boolean(cfg.zenMode);
+    } else {
+      try {
+        if (storage) {
+          const savedZen = storage.getItem(STORAGE_ZEN_MODE);
+          zenMode = savedZen === "1" || savedZen === "true";
+        }
+      } catch (_) {
+        zenMode = false;
+      }
+    }
     const unreadFinishedTopics = loadJsonSet(STORAGE_UNREAD_DONE);
     const lastReadAt = loadJsonMap(STORAGE_LAST_READ);
     const lastReadEntryId = loadJsonMap(STORAGE_LAST_READ_ENTRY);
@@ -1783,6 +2344,7 @@
     const prevStatesByKey = new Map();
     const nowFn = typeof cfg.now === "function" ? cfg.now : () => Date.now();
     let openTopicKey = "";
+    let hideDrawerActivity = Boolean(cfg.hideDrawerActivity);
     let autoPenIdleMs = DEFAULT_AUTO_PEN_IDLE_MS;
     let autoPenUnit = "day";
     let quotaPrefs = normalizeQuotaPrefs(null);
@@ -2076,6 +2638,236 @@
       return openTopicKey;
     }
 
+    function getHideDrawerActivity() {
+      return hideDrawerActivity;
+    }
+
+    function setHideDrawerActivity(next) {
+      const val = Boolean(next);
+      if (val === hideDrawerActivity) return hideDrawerActivity;
+      hideDrawerActivity = val;
+      recompute("hide-drawer-activity-setting");
+      return hideDrawerActivity;
+    }
+
+    function getZenTopicKeys() {
+      return Array.from(zenTopicKeys);
+    }
+
+    function isZenTopic(topicKey) {
+      const k = normalizeZenTopicKey(topicKey);
+      return Boolean(k && zenTopicKeys.has(k));
+    }
+
+    function persistZenTopicKeys() {
+      const norm = normalizeZenTopicKeys(zenTopicKeys);
+      zenTopicKeys.clear();
+      for (const k of norm) zenTopicKeys.add(k);
+      try {
+        if (storage) storage.setItem(STORAGE_ZEN_TOPICS, JSON.stringify(norm));
+      } catch (_) {}
+      return norm;
+    }
+
+    function addZenTopic(topicKey) {
+      const k = normalizeZenTopicKey(topicKey);
+      if (!k || zenTopicKeys.has(k)) return false;
+      zenTopicKeys.add(k);
+      persistZenTopicKeys();
+      recompute("zen-topic-add");
+      return true;
+    }
+
+    function cancelPendingZenAutoEnrollsForKey(topicKey) {
+      const k = normalizeZenTopicKey(topicKey);
+      if (!k) return;
+      for (const rec of pendingZenAutoEnrolls) {
+        if (rec && rec.enrolledTopicKey === k) rec.cancelled = true;
+      }
+    }
+
+    function snapshotKnownTopicKeys() {
+      const known = new Set();
+      const addKey = (raw) => {
+        const k = normalizeZenTopicKey(raw);
+        if (k) known.add(k);
+      };
+      for (const p of list(state.model?.allPens)) {
+        if (p) { addKey(p.key); addKey(p.title); }
+      }
+      for (const p of list(state.model?.barnTopics)) {
+        if (p) { addKey(p.key); addKey(p.title); }
+      }
+      for (const t of list(state.superSnap?.topics)) {
+        if (t) { addKey(t.topic); addKey(t.title); }
+      }
+      for (const h of normalizeAllHistoryTopics(state.allTopicsSnap)) {
+        if (h) { addKey(h.key); addKey(h.title); }
+      }
+      return known;
+    }
+
+    function registerZenTopicCreation(opts) {
+      if (!zenMode) return null;
+      const cfg = (opts && typeof opts === "object") ? opts : {};
+      const nowMs = nowFn();
+      const elapsedMs = Number.isFinite(Number(cfg.elapsedMs)) && Number(cfg.elapsedMs) >= 0
+        ? Math.min(60_000, Number(cfg.elapsedMs))
+        : 0;
+      const createdAtMs = Number.isFinite(Number(cfg.createdAtMs))
+        ? Number(cfg.createdAtMs)
+        : (nowMs - elapsedMs);
+      const ttlMs = Number.isFinite(Number(cfg.ttlMs)) && Number(cfg.ttlMs) > 0
+        ? Number(cfg.ttlMs)
+        : ZEN_AUTO_ENROLL_TTL_MS;
+      const hints = extractTopicCreationHints(cfg);
+      const knownTopicKeys = cfg.knownTopicKeys instanceof Set
+        ? new Set(cfg.knownTopicKeys)
+        : (Array.isArray(cfg.knownTopicKeys) ? new Set(cfg.knownTopicKeys.map(normalizeZenTopicKey).filter(Boolean)) : snapshotKnownTopicKeys());
+
+      const record = {
+        id: `zen_enroll_${++zenAutoEnrollSeq}`,
+        createdAtMs,
+        expiresAtMs: Math.max(createdAtMs, nowMs) + ttlMs,
+        explicitTopic: hints.explicitTopic,
+        entryId: hints.entryId,
+        rootId: hints.rootId,
+        clientMsgId: hints.clientMsgId,
+        workerName: hints.workerName,
+        textFingerprint: hints.textFingerprint,
+        knownTopicKeys,
+        enrolledTopicKey: "",
+        cancelled: false,
+      };
+
+      if (hints.explicitTopic) {
+        zenTopicKeys.add(hints.explicitTopic);
+        persistZenTopicKeys();
+        manualPenTopics.delete(hints.explicitTopic);
+        manualMeadowTopics.add(hints.explicitTopic);
+        meadowReleasedAt[hints.explicitTopic] = Math.max(Number(meadowReleasedAt[hints.explicitTopic] || 0), nowMs);
+        saveJsonSet(STORAGE_MANUAL_PEN, manualPenTopics);
+        saveJsonSet(STORAGE_MANUAL_MEADOW, manualMeadowTopics);
+        saveJsonMap(STORAGE_MEADOW_RELEASED_AT, meadowReleasedAt);
+        record.enrolledTopicKey = hints.explicitTopic;
+      }
+
+      pendingZenAutoEnrolls.push(record);
+      if (pendingZenAutoEnrolls.length > MAX_PENDING_ZEN_AUTO_ENROLLS) {
+        pendingZenAutoEnrolls.splice(0, pendingZenAutoEnrolls.length - MAX_PENDING_ZEN_AUTO_ENROLLS);
+      }
+      recompute("zen-topic-auto-enroll");
+      return {
+        trackingId: record.id,
+        enrolledTopicKey: record.enrolledTopicKey || "",
+      };
+    }
+
+    function renameZenTopic(fromKey, toKey) {
+      const from = normalizeZenTopicKey(fromKey);
+      const to = normalizeZenTopicKey(toKey);
+      if (!from || !to || from === to) return false;
+      for (const rec of pendingZenAutoEnrolls) {
+        if (rec && (rec.enrolledTopicKey === from || rec.explicitTopic === from)) {
+          rec.cancelled = true;
+        }
+      }
+      if (!zenTopicKeys.has(from)) return false;
+      zenTopicKeys.delete(from);
+      zenTopicKeys.add(to);
+      persistZenTopicKeys();
+      recompute("zen-topic-rename");
+      return true;
+    }
+
+    function getPendingZenAutoEnrolls() {
+      return pendingZenAutoEnrolls
+        .filter((r) => r && !r.cancelled)
+        .map((r) => ({
+          id: r.id,
+          createdAtMs: r.createdAtMs,
+          expiresAtMs: r.expiresAtMs,
+          explicitTopic: r.explicitTopic,
+          entryId: r.entryId,
+          rootId: r.rootId,
+          clientMsgId: r.clientMsgId,
+          workerName: r.workerName,
+          enrolledTopicKey: r.enrolledTopicKey,
+        }));
+    }
+
+    function removeZenTopic(topicKey) {
+      const k = normalizeZenTopicKey(topicKey);
+      if (!k || !zenTopicKeys.has(k)) return false;
+      cancelPendingZenAutoEnrollsForKey(k);
+      zenTopicKeys.delete(k);
+      persistZenTopicKeys();
+      recompute("zen-topic-remove");
+      return true;
+    }
+
+    function toggleZenTopic(topicKey) {
+      const k = normalizeZenTopicKey(topicKey);
+      if (!k) return false;
+      if (zenTopicKeys.has(k)) {
+        cancelPendingZenAutoEnrollsForKey(k);
+        zenTopicKeys.delete(k);
+        persistZenTopicKeys();
+        recompute("zen-topic-remove");
+        return false;
+      }
+      zenTopicKeys.add(k);
+      persistZenTopicKeys();
+      recompute("zen-topic-add");
+      return true;
+    }
+
+    function setZenTopicKeys(keys) {
+      const norm = normalizeZenTopicKeys(keys);
+      const prev = Array.from(zenTopicKeys);
+      const same = prev.length === norm.length && prev.every((k, i) => k === norm[i]);
+      if (same) return norm;
+      const nextSet = new Set(norm);
+      for (const oldK of prev) {
+        if (!nextSet.has(oldK)) cancelPendingZenAutoEnrollsForKey(oldK);
+      }
+      zenTopicKeys.clear();
+      for (const k of norm) zenTopicKeys.add(k);
+      persistZenTopicKeys();
+      recompute("zen-topics-set");
+      return norm;
+    }
+
+    function clearZenTopics() {
+      if (!zenTopicKeys.size) return false;
+      for (const rec of pendingZenAutoEnrolls) {
+        if (rec && rec.enrolledTopicKey) rec.cancelled = true;
+      }
+      zenTopicKeys.clear();
+      persistZenTopicKeys();
+      recompute("zen-topics-clear");
+      return true;
+    }
+
+    function getZenMode() {
+      return zenMode;
+    }
+
+    function setZenMode(enabled) {
+      const val = Boolean(enabled);
+      if (val === zenMode) return zenMode;
+      zenMode = val;
+      try {
+        if (storage) storage.setItem(STORAGE_ZEN_MODE, zenMode ? "1" : "0");
+      } catch (_) {}
+      recompute("zen-mode");
+      return zenMode;
+    }
+
+    function toggleZenMode() {
+      return setZenMode(!zenMode);
+    }
+
     function markTopicRead(topicKey, explicitReadMs, opts) {
       const k = String(topicKey || "").trim();
       if (!k) return false;
@@ -2271,6 +3063,8 @@
         autoPenIdleMs,
         unreadFinishedTopics: Array.from(unreadFinishedTopics),
         lastReadAt: { ...lastReadAt },
+        zenMode,
+        zenTopicKeys: Array.from(zenTopicKeys),
       };
     }
 
@@ -2299,11 +3093,12 @@
 
     function layoutSignature(m) {
       if (!m) return "";
-      const pSig = m.pens.map(p => `${p.key}:${p.state}:${p.agents.length}:${p.attentionTotal}:${p.hasWaitingTimer ? 1 : 0}:${p.timerCount || 0}:${p.pinned ? 1 : 0}`).join("|");
+      const pSig = m.pens.map(p => `${p.key}:${p.state}:${p.agents.length}:${p.attentionTotal}:${p.hasWaitingTimer ? 1 : 0}:${p.timerCount || 0}:${p.pinned ? 1 : 0}:${p.hasUnread ? 1 : 0}:${p.unreadCount || 0}`).join("|");
       const mSig = m.machines.map(x => `${x.id}:${x.online ? 1 : 0}`).join("|");
       const peerSig = list(m.peers).map(p => `${p.id}:${p.online ? 1 : 0}:${p.status}`).join("|");
       const posSig = Object.entries(m.customSheepPositions || {}).sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}:${v.x},${v.y}`).join("|");
-      return pSig + "#" + mSig + "#" + peerSig + "#" + posSig;
+      const zenSig = `${m.zenMode ? 1 : 0}:${list(m.zenTopicKeys).join(",")}`;
+      return pSig + "#" + mSig + "#" + peerSig + "#" + posSig + "#" + zenSig;
     }
 
     function recompute(reason) {
@@ -2332,6 +3127,9 @@
         customSheepPositions,
         autoPenIdleMs,
         openTopicKey,
+        hideDrawerActivity,
+        zenMode,
+        zenTopicKeys,
         lastReadAt,
         lastReadEntryId,
         mainReadCursorId,
@@ -2350,7 +3148,43 @@
       let meadowDirty = false;
       let releasedDirty = false;
       let unreadDirty = false;
+      let zenDirty = false;
       let needsReflow = false;
+
+      // Resolve any pending Zen-mode topic creations (including async Router topic classification
+      // and temporary/draft -> formal topic name renames on the same root_id/entryId).
+      if (pendingZenAutoEnrolls.length > 0) {
+        const allPenKeys = new Set(model.allPens.map((p) => p && p.key).filter(Boolean));
+        for (let i = pendingZenAutoEnrolls.length - 1; i >= 0; i--) {
+          const rec = pendingZenAutoEnrolls[i];
+          if (!rec || rec.cancelled || (rec.expiresAtMs && nowMs > rec.expiresAtMs)) {
+            pendingZenAutoEnrolls.splice(i, 1);
+            continue;
+          }
+          const resolvedKey = resolvePendingZenAutoEnroll(rec, state.superSnap, model, nowMs);
+          if (resolvedKey && resolvedKey !== rec.enrolledTopicKey) {
+            const prevEnrolled = rec.enrolledTopicKey;
+            if (!zenTopicKeys.has(resolvedKey)) {
+              zenTopicKeys.add(resolvedKey);
+              zenDirty = true;
+            }
+            if (prevEnrolled && prevEnrolled !== resolvedKey && !allPenKeys.has(prevEnrolled)) {
+              if (zenTopicKeys.delete(prevEnrolled)) zenDirty = true;
+            }
+            rec.enrolledTopicKey = resolvedKey;
+            if (manualPenTopics.delete(resolvedKey)) penDirty = true;
+            if (!manualMeadowTopics.has(resolvedKey)) {
+              manualMeadowTopics.add(resolvedKey);
+              meadowDirty = true;
+            }
+            if (Number(meadowReleasedAt[resolvedKey] || 0) < nowMs) {
+              meadowReleasedAt[resolvedKey] = nowMs;
+              releasedDirty = true;
+            }
+            needsReflow = true;
+          }
+        }
+      }
 
       if (Array.isArray(model.autoPennedKeys) && model.autoPennedKeys.length > 0) {
         for (const key of model.autoPennedKeys) {
@@ -2409,6 +3243,7 @@
       if (meadowDirty) saveJsonSet(STORAGE_MANUAL_MEADOW, manualMeadowTopics);
       if (releasedDirty) saveJsonMap(STORAGE_MEADOW_RELEASED_AT, meadowReleasedAt);
       if (unreadDirty) saveJsonSet(STORAGE_UNREAD_DONE, unreadFinishedTopics);
+      if (zenDirty) persistZenTopicKeys();
 
       if (needsReflow) {
         model = computePastureModel({
@@ -2430,6 +3265,9 @@
           customSheepPositions,
           autoPenIdleMs,
           openTopicKey,
+          hideDrawerActivity,
+          zenMode,
+          zenTopicKeys,
           lastReadAt,
           lastReadEntryId,
           mainReadCursorId,
@@ -2698,7 +3536,7 @@
       }
       if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
         window.addEventListener("storage", (ev) => {
-          if (ev && (ev.key === MAIN_READ_CURSOR_KEY || ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === STORAGE_AUTO_PEN_UNIT || ev.key === STORAGE_QUOTA_PREFS || ev.key === STORAGE_SHEEP_POSITIONS || ev.key === null)) {
+          if (ev && (ev.key === MAIN_READ_CURSOR_KEY || ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === STORAGE_AUTO_PEN_UNIT || ev.key === STORAGE_QUOTA_PREFS || ev.key === STORAGE_SHEEP_POSITIONS || ev.key === STORAGE_ZEN_TOPICS || ev.key === STORAGE_ZEN_MODE || ev.key === null)) {
             if ((ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === null) && storage) {
               autoPenIdleMs = normalizeAutoPenIdleMs(storage.getItem(STORAGE_AUTO_PEN_IDLE_MS));
             }
@@ -2716,6 +3554,15 @@
             }
             if ((ev.key === STORAGE_SHEEP_POSITIONS || ev.key === null) && storage) {
               customSheepPositions = normalizeCustomSheepPositions(loadJsonMap(STORAGE_SHEEP_POSITIONS));
+            }
+            if ((ev.key === STORAGE_ZEN_TOPICS || ev.key === null) && storage) {
+              const nextZenKeys = normalizeZenTopicKeys(loadJsonSet(STORAGE_ZEN_TOPICS));
+              zenTopicKeys.clear();
+              for (const k of nextZenKeys) zenTopicKeys.add(k);
+            }
+            if ((ev.key === STORAGE_ZEN_MODE || ev.key === null) && storage) {
+              const savedZen = storage.getItem(STORAGE_ZEN_MODE);
+              zenMode = savedZen === "1" || savedZen === "true";
             }
             recompute("main-read-cursor");
           }
@@ -2756,6 +3603,22 @@
       getAutoPenUnit,
       setAutoPenIdleMs,
       setOpenTopicKey,
+      getHideDrawerActivity,
+      setHideDrawerActivity,
+      getZenTopicKeys,
+      isZenTopic,
+      addZenTopic,
+      removeZenTopic,
+      toggleZenTopic,
+      setZenTopicKeys,
+      clearZenTopics,
+      renameZenTopic,
+      snapshotKnownTopicKeys,
+      registerZenTopicCreation,
+      getPendingZenAutoEnrolls,
+      getZenMode,
+      setZenMode,
+      toggleZenMode,
       markTopicRead,
       setHydratedEntries,
       setHydratedTopicEntries,
@@ -2773,19 +3636,24 @@
   const HISTORY_SEARCH_DEBOUNCE_MS = 260;
 
   /**
-   * Search meadow active topics and barn historical topics cleanly for HUD spotlight + dropdown.
+   * Search meadow active topics and barn historical topics cleanly for HUD spotlight + palette.
+   * Supports space-separated multi-term queries matching Collie native Cmd+K.
    */
   function searchTopics(model, rawQuery) {
     const q = String(rawQuery || "").trim().toLowerCase();
     if (!model || !q) return { meadow: [], barn: [], total: 0 };
+    const terms = [...new Set(q.split(/\s+/).filter(Boolean))];
+    if (!terms.length) return { meadow: [], barn: [], total: 0 };
     const matches = (tp) => {
       if (!tp) return false;
-      const hay = `${tp.title || ""} ${tp.preview || ""} ${tp.latestSummary || ""} ${tp.stateLabel || ""}`.toLowerCase();
-      if (hay.includes(q)) return true;
-      if (Array.isArray(tp.agents) && tp.agents.some((a) => `${a.label || ""} ${a.kind || ""} ${a.model || ""}`.toLowerCase().includes(q))) {
-        return true;
+      const parts = [tp.title || "", tp.preview || "", tp.latestSummary || "", tp.stateLabel || ""];
+      if (Array.isArray(tp.agents)) {
+        for (const a of tp.agents) {
+          parts.push(a.label || "", a.name || "", a.kind || "", a.model || "");
+        }
       }
-      return false;
+      const hay = parts.join(" ").toLowerCase();
+      return terms.every((tm) => hay.includes(tm));
     };
     const meadow = (model.meadowTopics || []).filter(matches).slice(0, 6);
     const barn = (model.barnTopics || []).filter(matches).slice(0, 6);
@@ -3083,6 +3951,396 @@
     };
   }
 
+  const MESSAGE_ACTIVITY_KINDS = new Set([
+    "activity", "event", "system", "status", "tool", "tool_call", "worker", "worker_event", "notice",
+  ]);
+
+  function isNotifiableCollieEntry(entry) {
+    if (!entry || typeof entry !== "object") return false;
+    if (entry.isActivity === true || entry.activity === true) return false;
+    const role = String(entry.role || "").trim().toLowerCase();
+    if (role !== "collie") return false;
+    const kind = String(entry.kind || entry.type || "").trim().toLowerCase();
+    if (kind && MESSAGE_ACTIVITY_KINDS.has(kind)) return false;
+    return true;
+  }
+
+  /**
+   * Return true when a topic still has active running Agents or Router work in flight.
+   */
+  function isTopicTaskInProgress(topic) {
+    if (!topic || typeof topic !== "object") return false;
+    if (Number(topic.workingCount || 0) > 0) return true;
+    if (topic.routerBusy === true) return true;
+    if (topic.state === "working") return true;
+    if (Array.isArray(topic.agents) && topic.agents.some((a) => a && a.state === "working")) return true;
+    return false;
+  }
+
+  const AGENT_FINISH_REPORT_WINDOW_MS = 60 * 1000;
+
+  /**
+   * Unified notification policy gate for `notifyOnlyOnTaskFinish` ("仅 Agent 结束时通知"):
+   * - "attention" (pending decision/approval card or blocked/error Agent): ALWAYS notifies.
+   * - "agent_complete" (any single associated Agent finished, even if sibling Agents still run): ALWAYS notifies.
+   * - "complete" (topic transitioned working -> idle): notifies when idle or an Agent just finished.
+   * - "progress" / "start" (intermediate work-start bubble): silent when notifyOnlyOnTaskFinish is enabled.
+   * - "message" (new Collie reply):
+   *   - when disabled: always notifies;
+   *   - when enabled: notifies if NO Agent is running on the topic (direct/final reply), OR if an
+   *     associated Agent just finished / this message is its completion wrap-up report (even while
+   *     other Agents in the same topic are still running); otherwise silences intermediate output.
+   */
+  function shouldNotifyTopicEvent({ eventType, topic, notifyOnlyOnTaskFinish, hasCompletedAgent, isAgentFinishReport } = {}) {
+    const kind = String(eventType || "message").trim().toLowerCase();
+    if (kind === "attention") return true;
+    if (kind === "agent_complete") return true;
+    if (kind === "complete") return !isTopicTaskInProgress(topic) || Boolean(hasCompletedAgent);
+    if (kind === "progress" || kind === "start") return !Boolean(notifyOnlyOnTaskFinish);
+    if (!notifyOnlyOnTaskFinish) return true;
+    if (Boolean(hasCompletedAgent) || Boolean(isAgentFinishReport)) return true;
+    return !isTopicTaskInProgress(topic);
+  }
+
+  /**
+   * Detect individual Agent completions (working -> done/idle/barn/scheduled/gone, excluding attention/error)
+   * across all topics — including partial completions when sibling Agents on the SAME topic are still working!
+   */
+  function detectCompletedAgents(tracker, model, hasSuperSnap, opts) {
+    if (!tracker || !model || !hasSuperSnap) return [];
+    if (!(tracker.workingAgents instanceof Map)) tracker.workingAgents = new Map();
+    if (!(tracker.knownEndedAgents instanceof Set)) tracker.knownEndedAgents = new Set();
+
+    const cfg = opts && typeof opts === "object" ? opts : {};
+    const nowMs = Number.isFinite(Number(cfg.nowMs)) ? Number(cfg.nowMs) : Date.now();
+    const pens = list(model.allPens);
+    const penByKey = new Map();
+    const penByTitle = new Map();
+    for (const pen of pens) {
+      if (!pen || !pen.key) continue;
+      penByKey.set(pen.key, pen);
+      if (pen.title) penByTitle.set(pen.title, pen);
+    }
+
+    const resolveTopicForAgent = (ag, fallbackPen) => {
+      if (fallbackPen && fallbackPen.key) return fallbackPen;
+      const t = String(ag && ag.topic || "").trim();
+      if (t) {
+        return penByKey.get(t) || penByTitle.get(t) || { key: t, title: t, workingCount: 0 };
+      }
+      return { key: "__free__", title: "自由牧场", workingCount: 0 };
+    };
+
+    const nextWorking = new Map();
+    const attentionNow = new Set();
+    const endedNow = new Map();
+
+    const inspectAgent = (ag, fallbackPen, forceEnded) => {
+      if (!ag || typeof ag !== "object") return;
+      const name = String(ag.name || "").trim();
+      if (!name) return;
+      const st = String(ag.state || "").trim().toLowerCase();
+      const rawStatus = String(ag.status || "").trim().toLowerCase();
+      const topicPen = resolveTopicForAgent(ag, fallbackPen);
+      const isErrOrBlocked = !forceEnded && (
+        st === "attention"
+        || (!ag.silencedBlocked && (rawStatus === "blocked" || rawStatus === "error" || rawStatus === "failed"))
+      );
+      if (isErrOrBlocked) {
+        attentionNow.add(name);
+        return;
+      }
+      const isWorking = !forceEnded && st === "working";
+      if (isWorking) {
+        nextWorking.set(name, {
+          name,
+          label: String(ag.label || name).trim() || name,
+          topicKey: topicPen.key,
+          topicTitle: topicPen.title || topicPen.key,
+        });
+        return;
+      }
+      const isEnded = forceEnded
+        || st === "barn"
+        || st === "idle"
+        || st === "scheduled"
+        || ag.ended === true
+        || ag.stopped === true
+        || ag.hibernating === true
+        || rawStatus === "done"
+        || rawStatus === "stopped"
+        || rawStatus === "gone";
+      if (isEnded && !nextWorking.has(name)) {
+        const endedAtMs = Math.max(
+          Date.parse(ag.endedAt || ag.ended_at || 0) || 0,
+          Date.parse(ag.reportAt || ag.report_at || 0) || 0
+        );
+        const prev = endedNow.get(name);
+        if (!prev || endedAtMs >= prev.endedAtMs) {
+          endedNow.set(name, {
+            name,
+            label: String(ag.label || name).trim() || name,
+            topicKey: topicPen.key,
+            topicTitle: topicPen.title || topicPen.key,
+            endedAtMs,
+          });
+        }
+      }
+    };
+
+    for (const pen of pens) {
+      if (!pen) continue;
+      for (const ag of list(pen.agents)) inspectAgent(ag, pen, false);
+      for (const bag of list(pen.barnAgents)) inspectAgent(bag, pen, true);
+    }
+    for (const ag of list(model.liveAgents)) inspectAgent(ag, null, false);
+    for (const bag of list(model.barnAgents)) inspectAgent(bag, null, true);
+
+    if (!tracker.initialized) {
+      tracker.initialized = true;
+      tracker.seededAtMs = nowMs;
+      tracker.workingAgents = nextWorking;
+      tracker.knownEndedAgents = new Set(endedNow.keys());
+      return [];
+    }
+
+    const completed = [];
+    const seenCompleted = new Set();
+    const pushCompleted = (info, fallbackPen) => {
+      if (!info || !info.name || seenCompleted.has(info.name)) return;
+      seenCompleted.add(info.name);
+      const pen = penByKey.get(info.topicKey) || fallbackPen || null;
+      const remainingWorkingCount = pen ? Math.max(0, Number(pen.workingCount || 0)) : 0;
+      completed.push({
+        agentName: info.name,
+        agentLabel: info.label || info.name,
+        topicKey: info.topicKey,
+        topicTitle: (pen && pen.title) || info.topicTitle || info.topicKey,
+        remainingWorkingCount,
+        allTopicAgentsFinished: remainingWorkingCount === 0 && !(pen && pen.routerBusy === true),
+        completedAtMs: nowMs,
+      });
+    };
+
+    // 1. Agents that were previously working and are now no longer working (and not blocked/error)
+    for (const [name, prevInfo] of tracker.workingAgents.entries()) {
+      if (nextWorking.has(name) || attentionNow.has(name)) continue;
+      const endInfo = endedNow.get(name);
+      pushCompleted(endInfo || prevInfo, penByKey.get((endInfo || prevInfo).topicKey));
+    }
+
+    // 2. Fast Agents that started and finished strictly between two SSE frames after initial bootstrap
+    const seededAtMs = Number(tracker.seededAtMs || 0);
+    for (const [name, endInfo] of endedNow.entries()) {
+      if (tracker.workingAgents.has(name) || tracker.knownEndedAgents.has(name)) continue;
+      if (nextWorking.has(name) || attentionNow.has(name)) continue;
+      if (endInfo.endedAtMs > seededAtMs) {
+        pushCompleted(endInfo, penByKey.get(endInfo.topicKey));
+      }
+    }
+
+    // Update tracker state: resumed working agents leave knownEndedAgents so future completions notify again
+    tracker.workingAgents = nextWorking;
+    for (const name of nextWorking.keys()) {
+      tracker.knownEndedAgents.delete(name);
+    }
+    for (const name of endedNow.keys()) {
+      tracker.knownEndedAgents.add(name);
+    }
+    for (const c of completed) {
+      tracker.knownEndedAgents.add(c.agentName);
+    }
+    if (tracker.knownEndedAgents.size > 2000) {
+      tracker.knownEndedAgents = new Set(Array.from(tracker.knownEndedAgents).slice(-1000));
+    }
+
+    return completed;
+  }
+
+  /**
+   * Detect genuinely NEW Collie messages across topics via monotonic per-topic/global entry tracking.
+   * - Never false-triggers on initial bootstrap, older history pagination, or cold archive hydration.
+   * - Always advances tracker cursors even when suppressed, so toggling `notifyOnlyOnTaskFinish` off
+   *   later never replays already-silenced intermediate progress messages.
+   * - Associates per-Agent completions (including partial completions while sibling Agents still run)
+   *   with wrap-up messages so individual Agent finish reports notify cleanly even in multi-Agent topics.
+   */
+  function detectNewTopicMessages(tracker, model, hasSuperSnap, opts) {
+    const empty = { events: [], notifyEvents: [], suppressedEvents: [] };
+    if (!tracker || !model || !hasSuperSnap) return empty;
+    if (!(tracker.knownEntryIds instanceof Set)) tracker.knownEntryIds = new Set();
+    if (!(tracker.knownMaxByTopic instanceof Map)) tracker.knownMaxByTopic = new Map();
+    if (!(tracker.knownMaxTsByTopic instanceof Map)) tracker.knownMaxTsByTopic = new Map();
+    if (!(tracker.pendingAgentFinishByTopic instanceof Map)) tracker.pendingAgentFinishByTopic = new Map();
+    if (!Number.isFinite(Number(tracker.maxEntryNum))) tracker.maxEntryNum = 0;
+
+    const cfg = opts && typeof opts === "object" ? opts : {};
+    const notifyOnlyOnTaskFinish = Boolean(cfg.notifyOnlyOnTaskFinish);
+    const nowMs = Number.isFinite(Number(cfg.nowMs)) ? Number(cfg.nowMs) : Date.now();
+    const pens = list(model.allPens);
+
+    const sameTickCompletedByTopic = new Map();
+    for (const ca of list(cfg.completedAgents)) {
+      if (!ca || !ca.topicKey) continue;
+      const tk = String(ca.topicKey).trim();
+      if (!tk) continue;
+      if (!sameTickCompletedByTopic.has(tk)) sameTickCompletedByTopic.set(tk, []);
+      sameTickCompletedByTopic.get(tk).push(ca);
+      const q = tracker.pendingAgentFinishByTopic.get(tk) || [];
+      q.push({
+        agentName: String(ca.agentName || ""),
+        agentLabel: String(ca.agentLabel || ca.agentName || ""),
+        atMs: Number.isFinite(Number(ca.completedAtMs)) ? Number(ca.completedAtMs) : nowMs,
+      });
+      tracker.pendingAgentFinishByTopic.set(tk, q.slice(-8));
+    }
+
+    // Prune expired pending agent-finish report slots
+    for (const [tk, q] of tracker.pendingAgentFinishByTopic.entries()) {
+      const fresh = q.filter((item) => item && (nowMs - Number(item.atMs || 0)) <= AGENT_FINISH_REPORT_WINDOW_MS);
+      if (fresh.length) tracker.pendingAgentFinishByTopic.set(tk, fresh);
+      else tracker.pendingAgentFinishByTopic.delete(tk);
+    }
+
+    const attentionIds = new Set();
+    for (const c of list(model.attentionCards)) {
+      if (!c) continue;
+      if (c.entryId) attentionIds.add(String(c.entryId).trim());
+      if (c.id) attentionIds.add(String(c.id).trim());
+    }
+
+    if (!tracker.initialized) {
+      tracker.initialized = true;
+      tracker.seededAtMs = nowMs;
+      for (const pen of pens) {
+        if (!pen || !pen.key) continue;
+        let tMaxEn = tracker.knownMaxByTopic.get(pen.key) || 0;
+        let tMaxTs = tracker.knownMaxTsByTopic.get(pen.key) || 0;
+        for (const e of list(pen.entries)) {
+          if (!isNotifiableCollieEntry(e)) continue;
+          const eid = String(e.id || "").trim();
+          const key = eid || `${pen.key}:${e.at || ""}:${String(e.text || "").slice(0, 40)}`;
+          tracker.knownEntryIds.add(key);
+          const en = entryIdNum(eid);
+          if (en > tMaxEn) tMaxEn = en;
+          if (en > tracker.maxEntryNum) tracker.maxEntryNum = en;
+          const ts = Date.parse(e.at || 0) || 0;
+          if (ts > tMaxTs) tMaxTs = ts;
+        }
+        tracker.knownMaxByTopic.set(pen.key, tMaxEn);
+        tracker.knownMaxTsByTopic.set(pen.key, tMaxTs);
+      }
+      return empty;
+    }
+
+    const prevGlobalMax = Number(tracker.maxEntryNum || 0);
+    const seededAtMs = Number(tracker.seededAtMs || 0);
+    const events = [];
+    const notifyEvents = [];
+    const suppressedEvents = [];
+
+    for (const pen of pens) {
+      if (!pen || !pen.key) continue;
+      const hadTopic = tracker.knownMaxByTopic.has(pen.key);
+      const prevTopicMax = hadTopic ? Number(tracker.knownMaxByTopic.get(pen.key) || 0) : 0;
+      const prevTopicTs = hadTopic ? Number(tracker.knownMaxTsByTopic.get(pen.key) || 0) : 0;
+      let nextTopicMax = prevTopicMax;
+      let nextTopicTs = prevTopicTs;
+      const inProgress = isTopicTaskInProgress(pen);
+      const sameTickCompletions = sameTickCompletedByTopic.get(pen.key) || [];
+      const hasCompletedAgent = sameTickCompletions.length > 0;
+
+      for (const e of list(pen.entries)) {
+        if (!isNotifiableCollieEntry(e)) continue;
+        const eid = String(e.id || "").trim();
+        const key = eid || `${pen.key}:${e.at || ""}:${String(e.text || "").slice(0, 40)}`;
+        const en = entryIdNum(eid);
+        const ts = Date.parse(e.at || 0) || 0;
+        const alreadyKnown = tracker.knownEntryIds.has(key);
+        tracker.knownEntryIds.add(key);
+        if (en > nextTopicMax) nextTopicMax = en;
+        if (en > tracker.maxEntryNum) tracker.maxEntryNum = en;
+        if (ts > nextTopicTs) nextTopicTs = ts;
+        if (alreadyKnown) continue;
+
+        let isNew = false;
+        if (en > 0) {
+          isNew = hadTopic
+            ? (prevTopicMax > 0 ? en > prevTopicMax : en > prevGlobalMax)
+            : (prevGlobalMax > 0 ? en > prevGlobalMax : true);
+        } else {
+          const tsFloor = Math.max(prevTopicTs, seededAtMs);
+          isNew = ts > tsFloor;
+        }
+        if (!isNew) continue;
+
+        const cleanText = String(e.text || "").replace(/\s+/g, " ").trim();
+        const isAttention = Boolean(eid && attentionIds.has(eid));
+
+        // Match & consume a pending per-Agent finish slot when a completion report arrives
+        // (either in the same tick or shortly after the Agent ended while sibling Agents still run)
+        let isAgentFinishReport = false;
+        let matchedFinishedAgent = "";
+        const pendingQ = tracker.pendingAgentFinishByTopic.get(pen.key);
+        if (!isAttention && Array.isArray(pendingQ) && pendingQ.length > 0) {
+          let hitIdx = pendingQ.findIndex((item) => {
+            if (!item) return false;
+            return (item.agentName && cleanText.includes(item.agentName))
+              || (item.agentLabel && cleanText.includes(item.agentLabel));
+          });
+          if (hitIdx < 0) hitIdx = 0;
+          const [consumed] = pendingQ.splice(hitIdx, 1);
+          if (pendingQ.length === 0) tracker.pendingAgentFinishByTopic.delete(pen.key);
+          isAgentFinishReport = true;
+          matchedFinishedAgent = consumed ? String(consumed.agentName || "") : "";
+        }
+
+        const allowed = shouldNotifyTopicEvent({
+          eventType: isAttention ? "attention" : "message",
+          topic: pen,
+          notifyOnlyOnTaskFinish,
+          hasCompletedAgent,
+          isAgentFinishReport,
+        });
+        const reason = isAttention
+          ? "attention"
+          : (hasCompletedAgent || isAgentFinishReport)
+            ? "agent_finish"
+            : !inProgress
+              ? "idle_reply"
+              : allowed
+                ? "message"
+                : "suppressed_in_progress";
+        const preview = cleanText.length > 22 ? cleanText.slice(0, 21) + "…" : cleanText;
+        const item = {
+          topicKey: pen.key,
+          topicTitle: pen.title || pen.key,
+          entryId: eid,
+          text: cleanText,
+          preview: preview || "有新回复",
+          inProgress,
+          isAttention,
+          isAgentFinishReport: Boolean(hasCompletedAgent || isAgentFinishReport),
+          matchedFinishedAgent,
+          reason,
+          suppressed: !allowed,
+        };
+        events.push(item);
+        if (allowed) notifyEvents.push(item);
+        else suppressedEvents.push(item);
+      }
+      tracker.knownMaxByTopic.set(pen.key, nextTopicMax);
+      tracker.knownMaxTsByTopic.set(pen.key, nextTopicTs);
+    }
+
+    if (tracker.knownEntryIds.size > 4000) {
+      const keep = Array.from(tracker.knownEntryIds).slice(-2000);
+      tracker.knownEntryIds = new Set(keep);
+    }
+
+    return { events, notifyEvents, suppressedEvents };
+  }
+
   /**
    * Detect genuinely NEW attention alerts via pending card ID set-diff & attention agent set-diff.
    * Never misses a new pending card when an old card resolves simultaneously (total count unchanged),
@@ -3118,6 +4376,8 @@
 
   const api = {
     ENGINE_META,
+    ACTIVITY_ENTRY_KINDS,
+    isDrawerActivityEntry,
     STORAGE_MANUAL_PEN,
     STORAGE_MANUAL_MEADOW,
     STORAGE_MEADOW_RELEASED_AT,
@@ -3129,6 +4389,8 @@
     STORAGE_PEER_LAST_READ,
     STORAGE_QUOTA_PREFS,
     STORAGE_SHEEP_POSITIONS,
+    STORAGE_ZEN_TOPICS,
+    STORAGE_ZEN_MODE,
     MAIN_READ_CURSOR_KEY,
     COST_MASK_TEXT,
     DEFAULT_QUOTA_PREFS,
@@ -3167,6 +4429,12 @@
     classifyPending,
     normalizeCustomSheepPosition,
     normalizeCustomSheepPositions,
+    normalizeZenTopicKey,
+    normalizeZenTopicKeys,
+    normalizeZenAutoEnrollText,
+    extractTopicCreationHints,
+    resolvePendingZenAutoEnroll,
+    computeZenViewSummary,
     normalizeQuotaPrefs,
     formatCurrencyAmount,
     parseQuotaCostFromNote,
@@ -3179,6 +4447,10 @@
     isPeerOnline,
     normalizePeers,
     computePastureModel,
+    isTopicTaskInProgress,
+    shouldNotifyTopicEvent,
+    detectCompletedAgents,
+    detectNewTopicMessages,
     detectNewAttentionAlerts,
     searchTopics,
     aggregateSearchHistoryTopics,

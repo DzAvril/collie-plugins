@@ -70,6 +70,8 @@ ASSETS: dict[str, tuple[str, str]] = {
     "/actions.js": ("actions.js", "text/javascript"),
     "/sound.js": ("sound.js", "text/javascript"),
     "/markdown.js": ("markdown.js", "text/javascript"),
+    "/settings.js": ("settings.js", "text/javascript"),
+    "/search.js": ("search.js", "text/javascript"),
     "/drawer.js": ("drawer.js", "text/javascript"),
     "/app.js": ("app.js", "text/javascript"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),

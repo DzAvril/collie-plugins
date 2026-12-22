@@ -201,7 +201,7 @@
     return badges;
   }
 
-  function createRenderer({ canvas, minimapCanvas, minimapWrap, onHover, onClick, onDoubleClick, onStats, onWeatherChange, onCelebrate, onDropTopicToBarn, onMoveTopicSheep, onResetTopicSheepPosition }) {
+  function createRenderer({ canvas, minimapCanvas, minimapWrap, onHover, onClick, onDoubleClick, onStats, onWeatherChange, onCelebrate, onDropTopicToBarn, onMoveTopicSheep, onResetTopicSheepPosition, onTopicContextMenu }) {
     const ctx = canvas.getContext("2d");
     const miniCtx = minimapCanvas ? minimapCanvas.getContext("2d") : null;
 
@@ -221,6 +221,7 @@
       ? SpritesMod.resolveSkinId(global.ColliePastureAppearance ? global.ColliePastureAppearance.getState().skin : "pasture")
       : "pasture";
     let effectsEnabled = true;
+    let minimapEnabled = true;
     let reducedMotion = false;
     let labelsHidden = false;
     let gameBridge = null;
@@ -1268,6 +1269,7 @@
     const entityBubbles = new Map(); // "collie" | topicKey -> { text, until, accent }
     const entityHops = new Map();    // "collie" | topicKey -> { elapsed, duration, height }
     const prevTopicStates = new Map(); // topicKey -> { state, latestAt } for completion golden stars
+    let notifyOnlyOnTaskFinish = false;
     let pulseHighlight = null;       // { kind, id, until, color }
     const placedBubbles = [];        // pooled per frame
     const pendingPills = [];         // pooled per frame
@@ -1643,25 +1645,87 @@
       return n;
     }
 
+    function setNotifyOnlyOnTaskFinish(enabled) {
+      notifyOnlyOnTaskFinish = Boolean(enabled);
+      return notifyOnlyOnTaskFinish;
+    }
+
+    function notifyTopicMessage(topicKey, text) {
+      const k = String(topicKey || "").trim();
+      if (!k) return false;
+      const label = String(text || "").trim() || "有新回复";
+      entityBubbles.set(k, { text: label, until: animClock + 2.6, accent: "#3f7196" });
+      bumpHighFps(1800);
+      return true;
+    }
+
+    const DEFAULT_LOCATE_HIGHLIGHT_MS = 1800;
+
     function highlightEntity(kind, id, durationMs, color) {
+      const dur = clamp(Number(durationMs || DEFAULT_LOCATE_HIGHLIGHT_MS), 400, 5000);
+      const now = performance.now();
       pulseHighlight = {
         kind,
         id,
-        until: performance.now() + (durationMs || 2600),
+        startedAt: now,
+        duration: dur,
+        until: now + dur,
         color: color || "#e3952a",
       };
-      bumpHighFps(1200);
+      bumpHighFps(dur + 180);
+      return getHighlightState();
     }
 
-    function flyToTopic(topicKey, stateColor) {
+    function getHighlightState() {
+      if (!pulseHighlight) return null;
+      const now = performance.now();
+      const rem = pulseHighlight.until - now;
+      if (rem <= 0) {
+        pulseHighlight = null;
+        return null;
+      }
+      return {
+        kind: pulseHighlight.kind,
+        id: pulseHighlight.id,
+        color: pulseHighlight.color,
+        duration: pulseHighlight.duration,
+        remainingMs: Math.round(rem),
+      };
+    }
+
+    function focusZenCenter(animate) {
+      const zc = (layout && layout.zenCenter)
+        || (LayoutMod && LayoutMod.ZEN_COMFORT_ZONE
+          ? { x: LayoutMod.ZEN_COMFORT_ZONE.cameraFocusX, y: LayoutMod.ZEN_COMFORT_ZONE.cameraFocusY }
+          : { x: 1392, y: 1185 });
+      const comfortScale = typeof camera.computeDefaultScale === "function"
+        ? camera.computeDefaultScale()
+        : 1.0;
+      camera.focusWorldPoint(zc.x, zc.y, comfortScale);
+      if (!animate) {
+        camera.state.scale = camera.state.targetScale;
+        camera.state.tx = camera.state.targetTx;
+        camera.state.ty = camera.state.targetTy;
+      }
+      bumpHighFps(900);
+      renderOnce();
+    }
+
+    function flyToTopic(topicKey, stateColor, opts) {
       const sn = (layout?.sheepNodes || []).find((s) => s.key === topicKey);
       const m = sheepMotion.get(topicKey) || sn;
       if (!m) return null;
-      const desiredScale = clamp(Math.max(camera.state.scale, 1.15), 1.05, 1.32);
+      const cfg = (opts && typeof opts === "object") ? opts : {};
+      const baseComfort = typeof camera.computeDefaultScale === "function" ? camera.computeDefaultScale() : 1.0;
+      const minScale = typeof camera.computeMinZoomScale === "function" ? camera.computeMinZoomScale() : 0.78;
+      const desiredScale = clamp(Math.max(camera.state.scale, baseComfort, 1.05), minScale, 1.28);
       camera.focusWorldPoint(m.x, m.y - 18, desiredScale);
       selectedTarget = { kind: "topic", id: topicKey };
-      highlightEntity("topic", topicKey, 2600, stateColor || (sn?.state === "attention" ? "#e37e22" : sn?.state === "working" ? "#2a8c57" : "#3f7196"));
-      bumpHighFps(900);
+      const accent = stateColor || (sn?.state === "attention" ? "#e37e22" : sn?.state === "working" ? "#2a8c57" : "#3f7196");
+      const dur = clamp(Number(cfg.durationMs || DEFAULT_LOCATE_HIGHLIGHT_MS), 1500, 2000);
+      highlightEntity("topic", topicKey, dur, accent);
+      entityHops.set(topicKey, { elapsed: 0, duration: 0.36, height: 10 });
+      bumpHighFps(dur + 200);
       // Compute target landing anchor & bounding box so popover opens beside the sheep's FINAL landing spot (0 overlap!)
       const sc = LayoutMod.depthScale(m.y);
       const targetAnchor = camera.worldToScreenTarget(m.x, m.y - 34 * sc);
@@ -1675,6 +1739,8 @@
           right: Math.max(tl.x, br.x),
           bottom: Math.max(tl.y, br.y),
         },
+        target: { x: m.x, y: m.y, scale: desiredScale },
+        highlightDurationMs: dur,
       };
     }
 
@@ -1775,6 +1841,9 @@
     }
 
     function setData(nextModel, nextLayout, nextMode) {
+      const prevZenMode = Boolean(layout && layout.zenMode);
+      const nextZenMode = Boolean(nextLayout && nextLayout.zenMode);
+      const zenModeChanged = prevZenMode !== nextZenMode;
       model = nextModel;
       layout = nextLayout;
       const modeChanged = viewMode !== nextMode;
@@ -1784,8 +1853,8 @@
       // Cache attention/working sheep lists & prune sheepMotion for topics archived into 羊圈
       attnSheepNodes = [];
       workingSheepNodes = [];
+      const liveKeys = new Set();
       if (layout && Array.isArray(layout.sheepNodes)) {
-        const liveKeys = new Set();
         for (let i = 0; i < layout.sheepNodes.length; i++) {
           const sn = layout.sheepNodes[i];
           liveKeys.add(sn.key);
@@ -1825,7 +1894,7 @@
         for (const tp of (model.meadowTopics || [])) {
           if (!knownTopicKeys.has(tp.key)) {
             knownTopicKeys.add(tp.key);
-            if (hadKnown) {
+            if (hadKnown && (!nextZenMode || liveKeys.has(tp.key))) {
               newestTopicKey = tp.key;
               newestTopicUntil = performance.now() + 10000;
               if (tp.state === "working") startedKeys.push(tp.key);
@@ -1837,10 +1906,13 @@
           prevTopicStates.set(tp.key, { state: tp.state, latestAt: tp.latestAt || "" });
         }
         for (const ck of completedKeys) {
-          celebrateTopicCompletion(ck);
+          if (!nextZenMode || liveKeys.has(ck)) {
+            celebrateTopicCompletion(ck);
+          }
         }
-        if (startedKeys.length && !completedKeys.length) {
-          focusCollieOnTopic(startedKeys[0], "start");
+        const visibleStarted = nextZenMode ? startedKeys.filter((k) => liveKeys.has(k)) : startedKeys;
+        if (visibleStarted.length && !completedKeys.length && !notifyOnlyOnTaskFinish) {
+          focusCollieOnTopic(visibleStarted[0], "start");
         }
       }
 
@@ -1854,22 +1926,25 @@
             Math.abs((m._customX ?? sn.homeX) - sn.homeX) > 0.5 ||
             Math.abs((m._customY ?? sn.homeY) - sn.homeY) > 0.5
           );
-          if (modeChanged || (prevCustom !== nextCustom) || customMoved) {
-            if (modeChanged || nextCustom || sn.state === "scheduled") {
+          const homeMoved = Math.hypot((m._homeX ?? sn.homeX) - sn.homeX, (m._homeY ?? sn.homeY) - sn.homeY) > 8;
+          if (modeChanged || zenModeChanged || (prevCustom !== nextCustom) || customMoved || homeMoved) {
+            if (modeChanged || zenModeChanged || sn.zenPlaced || nextCustom || sn.state === "scheduled") {
               m.x = sn.homeX;
               m.y = sn.homeY;
+              m.vx = 0;
+              m.vy = 0;
             }
             m.tx = sn.homeX;
             m.ty = sn.homeY;
-            m.vx = 0;
-            m.vy = 0;
-            bumpHighFps(900);
+            bumpHighFps(1100);
           }
           m._customPlaced = nextCustom;
           m._customX = nextCustom ? sn.homeX : null;
           m._customY = nextCustom ? sn.homeY : null;
+          m._homeX = sn.homeX;
+          m._homeY = sn.homeY;
         }
-        if (modeChanged) bumpHighFps(1100);
+        if (modeChanged || zenModeChanged) bumpHighFps(1100);
       }
       if (onWeatherChange) onWeatherChange(weather.step(0.016, getWeatherContext()));
       if (isInputPaused()) {
@@ -1888,6 +1963,24 @@
     function setSelected(target) {
       selectedTarget = target;
       renderOnce();
+    }
+
+    function setMinimapEnabled(next) {
+      const val = Boolean(next);
+      minimapEnabled = val;
+      if (!minimapEnabled && minimapWrap) {
+        minimapWrap.classList.remove("visible");
+      }
+      renderOnce();
+      return minimapEnabled;
+    }
+
+    function setDefaultZoomMode(mode, opts) {
+      const next = typeof camera.setDefaultZoomMode === "function" ? camera.setDefaultZoomMode(mode) : "comfort";
+      if (opts && opts.applyNow) {
+        fitWorld(opts.animate !== false);
+      }
+      return next;
     }
 
     function fitWorld(animate) {
@@ -2222,8 +2315,10 @@
           // Playful nudge hop when arriving beside a newly-started working sheep!
           if (pick.mode === "start" && collieBriefEvent && !collieBriefEvent.hopped) {
             collieBriefEvent.hopped = true;
-            entityHops.set("collie", { elapsed: 0, duration: 0.44, height: 15 * LayoutMod.depthScale(collie.y) });
-            entityBubbles.set("collie", { text: "开工啦！", until: animClock + 2.2, accent: "#2a8c57" });
+            if (!notifyOnlyOnTaskFinish) {
+              entityHops.set("collie", { elapsed: 0, duration: 0.44, height: 15 * LayoutMod.depthScale(collie.y) });
+              entityBubbles.set("collie", { text: "开工啦！", until: animClock + 2.2, accent: "#2a8c57" });
+            }
           }
         }
 
@@ -3859,18 +3954,44 @@
                   : "#e8a838";
           CreaturesMod.drawHoverFocusRing(ctx, m.x, m.y - 2 * sc, 48 * sc, 17 * sc, ringColor, animClock);
         }
-        // Pulsing arrival focus ring when targeted via HUD state pill / Tab fly-to!
-        if (effectsEnabled && pulseHighlight && pulseHighlight.kind === "topic" && pulseHighlight.id === sn.key) {
-          const rem = pulseHighlight.until - performance.now();
+        // Soft 1.5–2s locate halo pulse when targeted via Search / Zen outside attention / Tab fly-to!
+        if (pulseHighlight && pulseHighlight.kind === "topic" && pulseHighlight.id === sn.key) {
+          const nowMs = performance.now();
+          const rem = pulseHighlight.until - nowMs;
           if (rem > 0) {
-            const prog = (animClock * 2.2) % 1;
+            const totalDur = Math.max(400, Number(pulseHighlight.duration || DEFAULT_LOCATE_HIGHLIGHT_MS));
+            const elapsed = clamp((nowMs - (pulseHighlight.startedAt || (pulseHighlight.until - totalDur))) / totalDur, 0, 1);
+            const fadeEnv = Math.min(1, elapsed / 0.12) * Math.min(1, rem / 520);
+            const ringColor = pulseHighlight.color || pal.amber;
             ctx.save();
-            ctx.strokeStyle = pulseHighlight.color || pal.amber;
-            ctx.lineWidth = 2.6;
-            ctx.globalAlpha = clamp(sheepAlpha * (1 - prog) * Math.min(1, rem / 600), 0, 0.9);
+            // Soft luminous ground halo beneath target so it pops in <1s even across 2x full pasture
+            ctx.fillStyle = ringColor;
+            ctx.globalAlpha = clamp(sheepAlpha * 0.18 * fadeEnv, 0, 0.24);
             ctx.beginPath();
-            ctx.ellipse(m.x, m.y - 2 * sc, (42 + prog * 46) * sc, (14 + prog * 18) * sc, 0, 0, Math.PI * 2);
-            ctx.stroke();
+            ctx.ellipse(m.x, m.y - 2 * sc, 54 * sc, 20 * sc, 0, 0, Math.PI * 2);
+            ctx.fill();
+
+            if (reducedMotion || !effectsEnabled) {
+              ctx.strokeStyle = ringColor;
+              ctx.lineWidth = 2.8;
+              ctx.globalAlpha = clamp(sheepAlpha * 0.82 * fadeEnv, 0, 0.88);
+              ctx.beginPath();
+              ctx.ellipse(m.x, m.y - 2 * sc, 52 * sc, 19 * sc, 0, 0, Math.PI * 2);
+              ctx.stroke();
+            } else {
+              // Two softly staggered expanding concentric halo pulses
+              for (let wave = 0; wave < 2; wave++) {
+                const prog = (elapsed * 2.1 + wave * 0.5) % 1;
+                const ease = 1 - Math.pow(1 - prog, 2);
+                const alpha = clamp(sheepAlpha * (1 - prog) * 0.88 * fadeEnv, 0, 0.9);
+                ctx.strokeStyle = ringColor;
+                ctx.lineWidth = (2.8 - prog * 1.1);
+                ctx.globalAlpha = alpha;
+                ctx.beginPath();
+                ctx.ellipse(m.x, m.y - 2 * sc, (38 + ease * 58) * sc, (14 + ease * 22) * sc, 0, 0, Math.PI * 2);
+                ctx.stroke();
+              }
+            }
             ctx.restore();
           } else {
             pulseHighlight = null;
@@ -4946,7 +5067,7 @@
 
     function drawMinimap(wState, pal) {
       if (!minimapWrap || !miniCtx || !layout) return;
-      if (isGameSandbox()) {
+      if (!minimapEnabled || isGameSandbox()) {
         if (minimapWrap.classList.contains("visible")) minimapWrap.classList.remove("visible");
         return;
       }
@@ -5121,7 +5242,7 @@
         return;
       }
       const hit = hitTest(w.x, w.y);
-      if (hit && hit.kind === "topic" && !(hit.data && hit.data.isFreePasture)) {
+      if (hit && hit.kind === "topic" && !(hit.data && hit.data.isFreePasture) && !(layout && layout.zenMode)) {
         const m = sheepMotion.get(hit.id);
         const initX = m ? m.x : w.x;
         const initY = m ? m.y : w.y;
@@ -5367,7 +5488,6 @@
 
     canvas.addEventListener("contextmenu", (e) => {
       if (isGameActive()) return;
-      if (viewMode !== "topic" || typeof onResetTopicSheepPosition !== "function") return;
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -5375,7 +5495,15 @@
       const hit = hitTest(w.x, w.y);
       if (hit && hit.kind === "topic" && layout && Array.isArray(layout.sheepNodes)) {
         const sn = layout.sheepNodes.find((n) => n.key === hit.id);
-        if (sn && sn.customPlaced) {
+        if (typeof onTopicContextMenu === "function" && hit.data && !hit.data.isTimerOnly && !hit.data.isFreePasture) {
+          e.preventDefault();
+          onTopicContextMenu(hit, { x: sx, y: sy }, {
+            customPlaced: Boolean(sn && sn.customPlaced),
+            zenPlaced: Boolean(sn && sn.zenPlaced),
+          });
+          return;
+        }
+        if (viewMode === "topic" && typeof onResetTopicSheepPosition === "function" && sn && sn.customPlaced) {
           e.preventDefault();
           entityHops.set(hit.id, { elapsed: 0, duration: 0.32, height: 10 });
           bumpHighFps(700);
@@ -5632,6 +5760,7 @@
       if (Number.isFinite(snap.targetScale)) camera.state.targetScale = snap.targetScale;
       if (Number.isFinite(snap.targetTx)) camera.state.targetTx = snap.targetTx;
       if (Number.isFinite(snap.targetTy)) camera.state.targetTy = snap.targetTy;
+      if (typeof camera.clampState === "function") camera.clampState();
       invalidateBackdropCache();
       renderOnce();
       return true;
@@ -5648,6 +5777,10 @@
       setSkin,
       getSkin: () => skinId,
       setEffectsEnabled,
+      setMinimapEnabled,
+      isMinimapEnabled: () => minimapEnabled,
+      setDefaultZoomMode,
+      getDefaultZoomMode: () => (typeof camera.getDefaultZoomMode === "function" ? camera.getDefaultZoomMode() : "comfort"),
       setReducedMotion,
       isReducedMotion: () => reducedMotion,
       isWindAnimActive,
@@ -5678,8 +5811,12 @@
       triggerWhistle,
       petEntity,
       celebrateTopicCompletion,
+      setNotifyOnlyOnTaskFinish,
+      notifyTopicMessage,
       focusCollieOnTopic,
       highlightEntity,
+      getHighlightState,
+      focusZenCenter,
       flyToTopic,
       exportPostcardDataUrl,
       renderOnce,

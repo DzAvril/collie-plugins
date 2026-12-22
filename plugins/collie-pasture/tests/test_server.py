@@ -203,6 +203,15 @@ class TestHTTPServerSecurity(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("media-src 'self'", headers.get("Content-Security-Policy", ""))
 
+        self.assertIn("/settings.js", server.ASSETS)
+        st_s, hdrs_s, body_s = self._req("GET", "/settings.js")
+        self.assertEqual(st_s, 200)
+        self.assertTrue(hdrs_s.get("Content-Type", "").startswith("text/javascript"))
+        self.assertIn(b"ColliePastureSettings", body_s)
+        self.assertIn(b"hideDrawerActivity", body_s)
+        self.assertIn(b"autoCloseDrawerAfterAction", body_s)
+        self.assertIn(b"notifyOnlyOnTaskFinish", body_s)
+
         for audio_path in ("/audio/sheep-baa.mp3", "/audio/dog-bark.mp3", "/audio/whistle.mp3"):
             st, hdrs, body = self._req("GET", audio_path)
             self.assertEqual(st, 200, msg=f"{audio_path} failed")
@@ -1629,7 +1638,7 @@ class TestExternalSkinsPlugin(unittest.TestCase):
 
             app = server.Application(
                 tmp,
-                {"host": "127.0.0.1", "port": 0, "default_view": "topic", "usage_rank_port": 0},
+                {"host": "127.0.0.1", "port": 0, "default_view": "topic"},
                 "c" * 64,
                 skins_dir=skins_dir,
             )
@@ -1831,7 +1840,7 @@ class TestExternalSkinsPlugin(unittest.TestCase):
             # 4. End-to-end HTTP serve of BGM asset via /skins/<id>/audio/theme.mp3
             app = server.Application(
                 tmp,
-                {"host": "127.0.0.1", "port": 0, "default_view": "topic", "usage_rank_port": 0},
+                {"host": "127.0.0.1", "port": 0, "default_view": "topic"},
                 "d" * 64,
                 skins_dir=skins_dir,
             )
@@ -2308,6 +2317,197 @@ class TestTopicHistoryAssetsAndBoundary(unittest.TestCase):
         self.assertEqual(len(lm["pen"]["haySpots"]), 2)
         self.assertEqual(lm["pen"]["haySpots"][0]["x"], 1615.0)
         self.assertEqual(lm["mailbox"]["footX"], 740.0)
+
+    def test_activity_layout_static_assets_and_exports(self):
+        # Verify activity-based depth layout exports & one-click re-sort wiring are present and clean
+        layout_src = (ROOT / "static" / "layout.js").read_text(encoding="utf-8")
+        for sym in (
+            "computeTopicActivityScore",
+            "compareTopicsByActivity",
+            "isScheduledTopic",
+            "resetStickySpots",
+            "ACTIVITY_DEPTH_BANDS",
+        ):
+            self.assertIn(sym, layout_src)
+
+        store_src = (ROOT / "static" / "store.js").read_text(encoding="utf-8")
+        self.assertIn("recentMsgCount", store_src)
+
+        drawer_src = (ROOT / "static" / "drawer.js").read_text(encoding="utf-8")
+        self.assertIn("onResortByActivity", drawer_src)
+        self.assertIn("按活跃度重排", drawer_src)
+
+        app_src = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("handleResortByActivity", app_src)
+
+    def test_topic_agent_output_assets_and_readonly_boundary(self):
+        # Verify topic-drawer inline Agent output stays within strict no-herd.db / no-credential boundary
+        server_src = (ROOT / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn("sqlite3", server_src)
+        self.assertNotIn("/api/super/show", server_src)
+        self.assertNotIn("/api/panes/", server_src)
+
+        actions_src = (ROOT / "static" / "actions.js").read_text(encoding="utf-8")
+        self.assertIn("validateWorkerName", actions_src)
+        self.assertIn("WORKER_SCREEN_SOURCES", actions_src)
+        self.assertIn("/super/show/", actions_src)
+
+        store_src = (ROOT / "static" / "store.js").read_text(encoding="utf-8")
+        self.assertIn("workerLinks", store_src)
+        self.assertIn("workerNames", store_src)
+
+        drawer_src = (ROOT / "static" / "drawer.js").read_text(encoding="utf-8")
+        for sym in (
+            "stripAnsiAndControl",
+            "renderAnsiToNode",
+            "collectTopicAgents",
+            "topic-agents-strip",
+            "topic-agent-panel",
+            "topic-agent-term-box",
+            "cleanupTopicAgentViewer",
+        ):
+            self.assertIn(sym, drawer_src)
+        # Ensure ANSI renderer never uses innerHTML
+        ansi_start = drawer_src.index("function renderAnsiToNode")
+        ansi_end = drawer_src.index("function topicAgentRank")
+        self.assertNotIn("innerHTML", drawer_src[ansi_start:ansi_end])
+
+        style_src = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
+        for cls in (
+            ".popover-agents",
+            ".topic-agents-head",
+            ".topic-agents-summary",
+            ".topic-agents-actions",
+            ".topic-agents-toggle-btn",
+            ".topic-agents-strip",
+            ".topic-agents-strip.hidden",
+            ".topic-agents-strip.is-expanded",
+            ".topic-agent-pill",
+            ".topic-agent-panel",
+            ".topic-agent-term-box",
+        ):
+            self.assertIn(cls, style_src)
+        summary_start = style_src.index(".topic-agents-summary {")
+        summary_end = style_src.index(".topic-agents-title {", summary_start)
+        summary_css = style_src[summary_start:summary_end]
+        self.assertIn("flex-wrap: nowrap;", summary_css)
+        self.assertIn("cursor: pointer;", summary_css)
+        strip_start = style_src.index(".topic-agents-strip {")
+        strip_end = style_src.index(".topic-agent-pill {", strip_start)
+        strip_css = style_src[strip_start:strip_end]
+        self.assertIn("flex-wrap: wrap;", strip_css)
+        self.assertIn("overflow-y: auto;", strip_css)
+        self.assertIn("max-height:", strip_css)
+        self.assertIn(".topic-agents-strip.hidden", strip_css)
+        self.assertNotIn("scrollbar-width: none;", strip_css)
+        self.assertNotIn("overflow-y: hidden;", strip_css)
+        self.assertIn("focusTopicReplyInput", drawer_src)
+        self.assertIn("topic-agents-toggle-btn", drawer_src)
+        self.assertIn("toggle-agents-summary", drawer_src)
+
+        index_src = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="popover-agents"', index_src)
+        self.assertLess(index_src.index('id="popover-agents"'), index_src.index('id="popover-body"'))
+
+        app_src = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('agentsEl: $("popover-agents")', app_src)
+
+    def test_settings_asset_topbar_and_modal_wiring(self):
+        """Unified settings entry (#btn-settings), /settings.js asset, and modal container are wired cleanly."""
+        self.assertIn("/settings.js", server.ASSETS)
+        settings_src = (ROOT / "static" / "settings.js").read_text(encoding="utf-8")
+        self.assertIn("ColliePastureSettings", settings_src)
+        self.assertIn("hideDrawerActivity", settings_src)
+        self.assertIn("autoCloseDrawerAfterAction", settings_src)
+        self.assertIn("autoMarkRead", settings_src)
+        self.assertIn("notifyOnlyOnTaskFinish", settings_src)
+
+        app_src = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("notifyOnlyOnTaskFinish", app_src)
+        self.assertIn("detectCompletedAgents", app_src)
+        self.assertIn("detectNewTopicMessages", app_src)
+
+        index_src = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="btn-settings"', index_src)
+        self.assertIn('id="settings-modal"', index_src)
+        self.assertIn('<script src="./settings.js"></script>', index_src)
+        self.assertLess(
+            index_src.index('<script src="./settings.js"></script>'),
+            index_src.index('<script src="./app.js"></script>'),
+        )
+
+    def test_cmdk_search_asset_wiring_and_csp(self):
+        """Cmd+K / '/' full-text search palette asset (/search.js), HTML/CSS wiring & read-only boundary."""
+        self.assertIn("/search.js", server.ASSETS)
+        search_src = (ROOT / "static" / "search.js").read_text(encoding="utf-8")
+        self.assertIn("ColliePastureSearch", search_src)
+        self.assertIn("createSearchPalette", search_src)
+        self.assertIn("shouldTriggerCmdKShortcut", search_src)
+        self.assertIn("shouldTriggerSlashShortcut", search_src)
+        self.assertIn("mergeReplyResults", search_src)
+        self.assertNotIn(".innerHTML", search_src)
+
+        actions_src = (ROOT / "static" / "actions.js").read_text(encoding="utf-8")
+        self.assertIn("searchCollieCmdK", actions_src)
+        self.assertIn("scope=", actions_src)
+
+        drawer_src = (ROOT / "static" / "drawer.js").read_text(encoding="utf-8")
+        self.assertIn("locateTopicEntry", drawer_src)
+        self.assertIn("locateEntryId", drawer_src)
+        self.assertIn("pinnedLocateIds", drawer_src)
+
+        app_src = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("ColliePastureSearch", app_src)
+        self.assertIn("shouldTriggerCmdKShortcut", app_src)
+        self.assertIn("openTopicFromSearchResult", app_src)
+        self.assertIn("locateEntryId", app_src)
+
+        index_src = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        for needle in (
+            'id="btn-search"',
+            'id="search-modal"',
+            'id="search-card"',
+            'id="search-input"',
+            'id="search-dropdown"',
+            'id="search-meta"',
+            '<script src="./search.js"></script>',
+        ):
+            self.assertIn(needle, index_src)
+        self.assertNotIn("style=", index_src)
+        self.assertLess(
+            index_src.index('<script src="./search.js"></script>'),
+            index_src.index('<script src="./app.js"></script>'),
+        )
+
+        # Serve /search.js over real HTTP server with ETag + gzip + strict CSP
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = server.Application(root, {"port": 0, "default_view": "topic"}, "a" * 32)
+            srv = server.PastureServer(("127.0.0.1", 0), app)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = srv.server_address[1]
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/search.js", headers={"Accept-Encoding": "gzip"})
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Content-Encoding"), "gzip")
+                etag = resp.getheader("ETag")
+                self.assertTrue(etag)
+                self.assertIn("script-src 'self'", resp.getheader("Content-Security-Policy", ""))
+                conn.close()
+
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn2.request("GET", "/search.js", headers={"If-None-Match": etag})
+                resp2 = conn2.getresponse()
+                resp2.read()
+                self.assertEqual(resp2.status, 304)
+                conn2.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

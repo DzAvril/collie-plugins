@@ -154,7 +154,8 @@ function makeFakeElement(tag) {
   return el;
 }
 
-function createHarness(initialSuperSnap) {
+function createHarness(initialSuperSnap, opts) {
+  const cfg = opts || {};
   const mem = new Map();
   const fakeStorage = {
     getItem: (k) => (mem.has(k) ? mem.get(k) : null),
@@ -224,12 +225,15 @@ function createHarness(initialSuperSnap) {
 
   loadScript("static/markdown.js", sandbox);
   loadScript("static/sprites.js", sandbox);
+  loadScript("static/settings.js", sandbox);
   loadScript("static/store.js", sandbox);
   loadScript("static/drawer.js", sandbox);
 
   const StoreMod = sandbox.ColliePastureStore;
   const DrawerMod = sandbox.ColliePastureDrawer;
+  const SettingsMod = sandbox.ColliePastureSettings;
 
+  const settings = SettingsMod.createSettingsManager({ storage: fakeStorage });
   const liveStore = StoreMod.createLiveStore({ storage: fakeStorage });
   liveStore.state.superSnap = initialSuperSnap;
   liveStore.state.stateSnap = { agents: [], machines: [{ id: "hub", name: "本机", local: true, online: true }] };
@@ -246,9 +250,14 @@ function createHarness(initialSuperSnap) {
   root.append(titleEl, subEl, extraEl, bodyEl, footEl, closeBtn, arrowEl);
 
   const actionReadCalls = [];
+  const whistleSayCalls = [];
   const actions = {
     fetchTopicView: async () => null,
     markTopicRead: async (topicKey, cursor) => { actionReadCalls.push({ topicKey, cursor }); },
+    whistleSay: async (_ev, payload) => {
+      whistleSayCalls.push(payload);
+      return typeof cfg.onWhistleSay === "function" ? cfg.onWhistleSay(payload) : { ok: true };
+    },
   };
 
   const drawer = DrawerMod.createDrawer({
@@ -262,6 +271,7 @@ function createHarness(initialSuperSnap) {
     arrowEl,
     store: liveStore,
     actions,
+    settings,
     toast() {},
     onClose() {},
   });
@@ -270,7 +280,7 @@ function createHarness(initialSuperSnap) {
     drawer.refreshIfOpen();
   });
 
-  return { sandbox, fakeDocument, fakeStorage, mem, liveStore, drawer, bodyEl, actions, actionReadCalls };
+  return { sandbox, fakeDocument, fakeStorage, mem, StoreMod, settings, liveStore, drawer, bodyEl, footEl, actions, actionReadCalls, whistleSayCalls };
 }
 
 test("Drawer open unread sync: new SSE messages seen in open drawer auto-advance read_cursor (debounced) and stay read after close", async () => {
@@ -462,4 +472,180 @@ test("Drawer open unread sync: syncOpenTopicReadNow updates synced cursor before
   } finally {
     globalThis.setTimeout = origSetTimeout;
   }
+});
+
+test("Regression: sending message 2 after reading message 1 must NEVER turn message 1 back into unread (autoClose ON & OFF)", async () => {
+  const t1 = Date.now() - 53_000;
+  const t2 = Date.now() - 2_000;
+  const t3 = Date.now() + 2_000;
+
+  // Scenario A: autoCloseDrawerAfterAction = true, whistleSay returns { ok: true } (no entry id), SSE delivers user's msg 2 AFTER drawer closes
+  const { settings, liveStore, drawer, bodyEl, footEl } = createHarness({
+    router: { alive: true, status: "working" },
+    topics: [{ topic: "AgentsUI", root_id: "r1", latest_at: new Date(t1).toISOString() }],
+    entries: [
+      { id: "e500", role: "collie", topic: "AgentsUI", text: "收到！已派 pasture-agents-compact 优化", at: new Date(t1).toISOString() },
+    ],
+    workers: [{ name: "pasture-agents-compact", status: "working", kind: "agy", topic: "AgentsUI" }],
+  });
+
+  // 1. User opens drawer -> message 1 (e500) is marked read
+  drawer.open("topic", "AgentsUI");
+  let pen = liveStore.getModel().allPens.find((p) => p.key === "AgentsUI");
+  assert.equal(pen.unreadCount, 0);
+  assert.deepEqual(Array.from(pen.unreadEntryIds), []);
+
+  // 2. Enable autoCloseDrawerAfterAction -> user sends message 2 -> drawer auto-closes immediately
+  settings.set("autoCloseDrawerAfterAction", true);
+  const ta = footEl.querySelector(".reply-textarea");
+  const form = footEl.querySelector(".reply-composer");
+  ta.value = "增加一个配置：只有任务结束后才发送消息通知，中间过程的消息不通知";
+  form.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(drawer.isOpen(), false, "Drawer should auto-close after sending msg 2");
+
+  // 3. SSE delivers user's own message 2 (e501) and bumps topic.latest_at to t2
+  liveStore.state.superSnap = {
+    ...liveStore.state.superSnap,
+    topics: [{ topic: "AgentsUI", root_id: "r1", latest_at: new Date(t2).toISOString() }],
+    entries: [
+      ...liveStore.state.superSnap.entries,
+      { id: "e501", role: "user", topic: "AgentsUI", text: "增加一个配置：只有任务结束后才发送消息通知，中间过程的消息不通知", at: new Date(t2).toISOString() },
+    ],
+  };
+  liveStore.recompute("sse-user-msg-2");
+
+  pen = liveStore.getModel().allPens.find((p) => p.key === "AgentsUI");
+  assert.equal(pen.unreadCount, 0, "User's own message 2 MUST NOT cause unreadCount > 0");
+  assert.equal(pen.hasUnread, false);
+  assert.deepEqual(Array.from(pen.unreadEntryIds), [], "Message 1 (e500) MUST NOT be pushed back into unreadEntryIds");
+
+  // 4. Re-opening drawer must show ZERO '以下为新消息' divider and ZERO unread highlight on message 1
+  drawer.open("topic", "AgentsUI");
+  assert.equal(bodyEl.querySelectorAll(".unread-divider").length, 0, "Reopening drawer must NOT render '以下为新消息' above already-read msg 1");
+  assert.equal(bodyEl.querySelectorAll(".msg-unread-pulse").length, 0, "Already-read msg 1 must NOT get msg-unread-pulse");
+  drawer.close();
+
+  // 5. Genuine new Collie reply (e502) arriving AFTER close MUST still be marked unread accurately
+  liveStore.state.superSnap = {
+    ...liveStore.state.superSnap,
+    topics: [{ topic: "AgentsUI", root_id: "r1", latest_at: new Date(t3).toISOString() }],
+    entries: [
+      ...liveStore.state.superSnap.entries,
+      { id: "e502", role: "collie", topic: "AgentsUI", text: "好的，已安排！", at: new Date(t3).toISOString() },
+    ],
+  };
+  liveStore.recompute("sse-collie-msg-3");
+  pen = liveStore.getModel().allPens.find((p) => p.key === "AgentsUI");
+  assert.equal(pen.unreadCount, 1);
+  assert.deepEqual(Array.from(pen.unreadEntryIds), ["e502"]);
+});
+
+test("Regression: sending message 2 in open drawer clears stale '以下为新消息' highlight on message 1 & advances cursor with returned entry ID", async () => {
+  const t0 = Date.now() - 120_000;
+  const t1 = Date.now() - 50_000;
+  const t2 = Date.now() - 1_000;
+
+  const { liveStore, drawer, bodyEl, footEl } = createHarness(
+    {
+      router: { alive: true, status: "idle" },
+      topics: [{ topic: "OpenReply", root_id: "rO", latest_at: new Date(t0).toISOString() }],
+      entries: [
+        { id: "e600", role: "collie", topic: "OpenReply", text: "旧消息", at: new Date(t0).toISOString() },
+      ],
+      workers: [],
+    },
+    {
+      onWhistleSay: () => ({ ok: true, id: "e602", at: new Date(t2).toISOString() }),
+    }
+  );
+
+  // Mark e600 read, then let e601 arrive while closed so e601 is genuinely unread on open
+  liveStore.markTopicRead("OpenReply", t0, { maxEntryNum: 600, readMs: t0, clampToExplicit: true });
+  liveStore.state.superSnap = {
+    ...liveStore.state.superSnap,
+    topics: [{ topic: "OpenReply", root_id: "rO", latest_at: new Date(t1).toISOString() }],
+    entries: [
+      ...liveStore.state.superSnap.entries,
+      { id: "e601", role: "collie", topic: "OpenReply", text: "新消息1", at: new Date(t1).toISOString() },
+    ],
+  };
+  liveStore.recompute("sse-msg1");
+
+  // Open drawer -> e601 initially shows '以下为新消息' + msg-unread-pulse
+  drawer.open("topic", "OpenReply");
+  assert.equal(bodyEl.querySelectorAll(".unread-divider").length, 1);
+  assert.equal(bodyEl.querySelectorAll(".msg-unread-pulse").length, 1);
+
+  // User sends message 2 while drawer stays open -> stale unread highlight on msg 1 MUST clear immediately
+  const ta = footEl.querySelector(".reply-textarea");
+  const form = footEl.querySelector(".reply-composer");
+  ta.value = "我来回复消息2";
+  form.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(bodyEl.querySelectorAll(".unread-divider").length, 0, "Sending msg 2 must clear stale '以下为新消息' divider");
+  assert.equal(bodyEl.querySelectorAll(".msg-unread-pulse").length, 0, "Sending msg 2 must clear msg-unread-pulse on msg 1");
+
+  // SSE delivers e602 (user's own msg 2) -> feed updates without re-inserting divider on msg 1
+  liveStore.state.superSnap = {
+    ...liveStore.state.superSnap,
+    topics: [{ topic: "OpenReply", root_id: "rO", latest_at: new Date(t2).toISOString() }],
+    entries: [
+      ...liveStore.state.superSnap.entries,
+      { id: "e602", role: "user", topic: "OpenReply", text: "我来回复消息2", at: new Date(t2).toISOString() },
+    ],
+  };
+  liveStore.recompute("sse-msg2");
+
+  assert.equal(bodyEl.querySelectorAll(".unread-divider").length, 0);
+  const pen = liveStore.getModel().allPens.find((p) => p.key === "OpenReply");
+  assert.equal(pen.unreadCount, 0);
+  assert.deepEqual(Array.from(pen.unreadEntryIds), []);
+  drawer.close();
+});
+
+test("Regression: pure computePastureModel never flags already-read msg 1 on timestamp-only cursor or unreadFinishedTopics", () => {
+  const now = Date.now();
+  const { StoreMod } = createHarness({ router: { alive: true, status: "idle" }, topics: [], entries: [], workers: [] });
+
+  // Case 1: effectiveReadNum === 0 (only timestamp readAt exists), user sends msg 2 newer than readAt
+  const m1 = StoreMod.computePastureModel({
+    superSnap: {
+      router: { alive: true, status: "idle" },
+      topics: [{ topic: "TsOnly", root_id: "rT", latest_at: new Date(now).toISOString() }],
+      entries: [
+        { id: "e10", role: "collie", topic: "TsOnly", text: "已读消息1", at: new Date(now - 30_000).toISOString() },
+        { id: "e11", role: "user", topic: "TsOnly", text: "用户新发消息2", at: new Date(now).toISOString() },
+      ],
+      workers: [],
+    },
+    lastReadAt: { TsOnly: now - 10_000 },
+    lastReadEntryId: {},
+    initialBaselineMs: now - 60_000,
+    nowMs: now,
+  });
+  const penTs = m1.allPens.find((p) => p.key === "TsOnly");
+  assert.equal(penTs.unreadCount, 0);
+  assert.deepEqual(Array.from(penTs.unreadEntryIds), []);
+
+  // Case 2: unreadFinishedTopics set with NO newer non-user entry -> badge stays 1, but already-read msg 1 is NOT blamed in unreadEntryIds
+  const m2 = StoreMod.computePastureModel({
+    superSnap: {
+      router: { alive: true, status: "idle" },
+      topics: [{ topic: "FinOnly", root_id: "rFin", latest_at: new Date(now - 30_000).toISOString() }],
+      entries: [
+        { id: "e20", role: "collie", topic: "FinOnly", text: "早已读的消息", at: new Date(now - 30_000).toISOString() },
+      ],
+      workers: [],
+    },
+    lastReadAt: { FinOnly: now - 20_000 },
+    lastReadEntryId: { FinOnly: 20 },
+    unreadFinishedTopics: new Set(["FinOnly"]),
+    initialBaselineMs: now - 60_000,
+    nowMs: now,
+  });
+  const penFin = m2.allPens.find((p) => p.key === "FinOnly");
+  assert.equal(penFin.unreadCount, 1);
+  assert.deepEqual(Array.from(penFin.unreadEntryIds), [], "Already-read e20 must NOT be highlighted as '以下为新消息'");
 });

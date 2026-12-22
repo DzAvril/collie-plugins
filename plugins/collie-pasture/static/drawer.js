@@ -41,6 +41,10 @@
     close:   ['M6 6l12 12', 'M18 6L6 18'],
     sendUp:  ['M12 19V5', 'M5 12l7-7 7 7'],
     chevDown:['M7 10l5 5 5-5'],
+    quote:   [
+      'M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z',
+      'M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z',
+    ],
   };
 
   function svgIcon(name, size) {
@@ -199,6 +203,61 @@
   const TOPIC_HISTORY_PAGE_SIZE = 24;
   const TOPIC_HISTORY_AUTO_LOAD_PX = 56;
   const TOPIC_HISTORY_AUTO_DEBOUNCE_MS = 140;
+  const ACTIVITY_ENTRY_KINDS = (global.ColliePastureStore && global.ColliePastureStore.ACTIVITY_ENTRY_KINDS instanceof Set)
+    ? global.ColliePastureStore.ACTIVITY_ENTRY_KINDS
+    : new Set([
+        "activity", "event", "system", "status", "tool", "tool_call", "worker", "worker_event", "notice",
+      ]);
+
+  /**
+   * Determine whether a topic feed entry is a non-dialogue system/worker/tool "动态" (activity) entry.
+   * Strict rules:
+   * - Real human-AI conversation entries (`role === "user"` or `role === "collie"`, unless explicitly tagged
+   *   with an activity kind/flag) return `false`.
+   * - Active pending decision/approval cards (`pendingIds` match) ALWAYS return `false` so blocking approvals
+   *   are never hidden.
+   * - All other entries (e.g. `role: "event" | "activity" | "system" | "status" | "worker" | "tool"` or
+   *   missing role that renders as "动态" / "Agent · ...") return `true`.
+   */
+  function isDrawerActivityEntry(entry, pendingIds) {
+    if (global.ColliePastureStore && typeof global.ColliePastureStore.isDrawerActivityEntry === "function") {
+      return global.ColliePastureStore.isDrawerActivityEntry(entry, pendingIds);
+    }
+    if (!entry || typeof entry !== "object") return false;
+    const eid = entry.id ? String(entry.id).trim() : "";
+    if (eid && pendingIds) {
+      if (pendingIds instanceof Set && pendingIds.has(eid)) return false;
+      if (Array.isArray(pendingIds) && pendingIds.includes(eid)) return false;
+    }
+    if (entry.isActivity === true || entry.activity === true) return true;
+    const kind = String(entry.kind || entry.type || "").trim().toLowerCase();
+    if (kind && ACTIVITY_ENTRY_KINDS.has(kind)) return true;
+    const role = String(entry.role || "").trim().toLowerCase();
+    if (role === "user" || role === "collie") return false;
+    return true;
+  }
+
+  /**
+   * Filter topic entries for display in the topic drawer.
+   * When `hideActivity` is true, strips activity/event entries while preserving all real dialogue and active pending cards.
+   */
+  function filterTopicEntriesForDisplay(entries, opts) {
+    const list = Array.isArray(entries) ? entries : [];
+    const cfg = opts || {};
+    if (!cfg.hideActivity) return list.slice();
+    const keepIds = cfg.keepIds;
+    const isKept = (eid) => {
+      if (!eid || !keepIds) return false;
+      if (keepIds instanceof Set) return keepIds.has(eid);
+      if (Array.isArray(keepIds)) return keepIds.includes(eid);
+      return false;
+    };
+    return list.filter((e) => {
+      const eid = e && e.id ? String(e.id).trim() : "";
+      if (isKept(eid)) return true;
+      return !isDrawerActivityEntry(e, cfg.pendingIds);
+    });
+  }
 
   /**
    * Select chronological entries shown in the topic chat feed:
@@ -379,50 +438,124 @@
     }, 1800);
   }
 
-  /** Safe ANSI-to-DOM fragment renderer (no innerHTML). */
+  /** Strip ANSI/OSC/CSI control sequences safely into plain text. */
+  function stripAnsiAndControl(rawText) {
+    return String(rawText || "")
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+      .replace(/\x1b[@-Z\\-_]/g, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n");
+  }
+
+  /** Safe ANSI-to-DOM fragment renderer (no innerHTML; strips non-SGR control sequences). */
   function renderAnsiToNode(container, rawText) {
     const frag = document.createDocumentFragment();
-    const text = String(rawText || "");
+    const text = String(rawText || "")
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\x1b\[[0-?]*[ -/]*[@-ln-~]/g, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n");
     const re = /\x1b\[([0-9;]*)m/g;
     let last = 0;
     let curColor = "";
     let bold = false;
+    let dim = false;
     let match;
-    while ((match = re.exec(text)) !== null) {
-      if (match.index > last) {
-        const chunk = text.slice(last, match.index);
-        if (curColor || bold) {
-          const sp = document.createElement("span");
-          if (curColor) sp.style.color = curColor;
-          if (bold) sp.style.fontWeight = "700";
-          sp.textContent = chunk;
-          frag.appendChild(sp);
-        } else {
-          frag.appendChild(document.createTextNode(chunk));
-        }
+    const appendChunk = (chunk) => {
+      if (!chunk) return;
+      if (curColor || bold || dim) {
+        const sp = document.createElement("span");
+        if (curColor) sp.style.color = curColor;
+        if (bold) sp.style.fontWeight = "700";
+        if (dim) sp.style.opacity = "0.72";
+        sp.textContent = chunk;
+        frag.appendChild(sp);
+      } else {
+        frag.appendChild(document.createTextNode(chunk));
       }
+    };
+    while ((match = re.exec(text)) !== null) {
+      if (match.index > last) appendChunk(text.slice(last, match.index));
       const codes = (match[1] || "0").split(";").map(Number);
       for (const c of codes) {
-        if (c === 0) { curColor = ""; bold = false; }
+        if (c === 0) { curColor = ""; bold = false; dim = false; }
         else if (c === 1) bold = true;
+        else if (c === 2) dim = true;
+        else if (c === 22) { bold = false; dim = false; }
         else if (ANSI_COLORS[c]) curColor = ANSI_COLORS[c];
         else if (c === 39) curColor = "";
       }
       last = re.lastIndex;
     }
-    if (last < text.length) {
-      const rest = text.slice(last);
-      if (curColor || bold) {
-        const sp = document.createElement("span");
-        if (curColor) sp.style.color = curColor;
-        if (bold) sp.style.fontWeight = "700";
-        sp.textContent = rest;
-        frag.appendChild(sp);
-      } else {
-        frag.appendChild(document.createTextNode(rest));
-      }
-    }
+    if (last < text.length) appendChunk(text.slice(last));
     container.replaceChildren(frag);
+  }
+
+  /** Rank a topic-associated Agent identically to Collie main app's threadWorkerRank. */
+  function topicAgentRank(ag) {
+    if (!ag) return 5;
+    const ended = Boolean(ag.state === "barn" || ag.ended || ag.stopped || ag.hibernating);
+    const st = String(ag.status || "").toLowerCase();
+    if (ended || st === "gone" || st === "done" || st === "stopped") return 4;
+    if (ag.state === "attention" || st === "blocked" || st === "error" || st === "failed") return 0;
+    if (ag.state === "working" || st === "working" || st === "starting" || st === "retrying") return 1;
+    if (ag.state === "scheduled" || st === "waiting") return 2;
+    return 3;
+  }
+
+  /** Resolve Collie-aligned status dot class & concise Chinese label for a topic Agent. */
+  function resolveTopicAgentDisplay(ag) {
+    const ended = Boolean(ag.state === "barn" || ag.ended || ag.stopped || ag.hibernating);
+    const st = String(ag.status || "").toLowerCase();
+    if (ended) {
+      if (st === "error" || st === "failed") return { ended: true, dotStatus: "error", statusText: "异常结束" };
+      if (ag.hibernating) return { ended: true, dotStatus: "ended", statusText: "已休眠" };
+      return { ended: true, dotStatus: "ended", statusText: "已完成" };
+    }
+    if (ag.silencedBlocked) return { ended: false, dotStatus: "working", statusText: "处理中" };
+    if (st === "error" || st === "failed") return { ended: false, dotStatus: "error", statusText: "异常" };
+    if (st === "retrying") return { ended: false, dotStatus: "retrying", statusText: "重试中" };
+    if (ag.state === "attention" || st === "blocked") return { ended: false, dotStatus: "blocked", statusText: "待答" };
+    if (ag.state === "working" || st === "working" || st === "starting") return { ended: false, dotStatus: "working", statusText: st === "starting" ? "启动中" : "运行中" };
+    if (ag.state === "scheduled" || st === "waiting") return { ended: false, dotStatus: "waiting", statusText: "等待中" };
+    return { ended: false, dotStatus: "idle", statusText: ag.stateLabel || "空闲" };
+  }
+
+  /**
+   * Collect and sort all Agents associated with a topic (live + waiting + recently ended),
+   * deduplicated by name and ordered identically to Collie main app's thread drawer (#td-workers).
+   */
+  function collectTopicAgents(pen) {
+    if (!pen || typeof pen !== "object") return [];
+    const seen = new Set();
+    const out = [];
+    const push = (ag, isBarn) => {
+      if (!ag || !ag.name || seen.has(ag.name)) return;
+      seen.add(ag.name);
+      const disp = resolveTopicAgentDisplay(isBarn ? { ...ag, state: "barn", ended: true } : ag);
+      const lastActive = Math.max(
+        Date.parse(ag.reportAt || 0) || 0,
+        Date.parse(ag.endedAt || 0) || 0,
+        Date.parse(ag.createdAt || 0) || 0
+      );
+      out.push({
+        ...ag,
+        isEnded: disp.ended,
+        dotStatus: disp.dotStatus,
+        statusText: disp.statusText,
+        hasLivePane: Boolean(!disp.ended && ag.paneId),
+        lastActive,
+      });
+    };
+    for (const ag of Array.isArray(pen.agents) ? pen.agents : []) push(ag, false);
+    for (const bag of Array.isArray(pen.barnAgents) ? pen.barnAgents : []) push(bag, true);
+    out.sort((a, b) =>
+      topicAgentRank(a) - topicAgentRank(b)
+      || b.lastActive - a.lastActive
+      || String(a.name).localeCompare(String(b.name))
+    );
+    return out;
   }
 
   /**
@@ -564,6 +697,84 @@
   const POPOVER_MAX_WIDTH = 960;
   const POPOVER_WIDE_VIEWPORT_RATIO = 0.88;
   const POPOVER_EXPANDED_THRESHOLD = 24;
+  const POPOVER_DRAG_THRESHOLD_PX = 3;
+  const POPOVER_DRAG_EXCLUDE_SEL = 'button, a, input, select, textarea, [data-no-drag], [role="button"], [contenteditable]';
+
+  /**
+   * Clamp a popover top-left coordinate strictly inside the safe viewport band
+   * (respecting top HUD, bottom bar, and horizontal margins).
+   */
+  function clampPopoverPosition({ left, top, popW, popH, viewW, viewH, margin, topSafe, bottomSafe }) {
+    const m = margin ?? 12;
+    const tSafe = topSafe ?? 54;
+    const bSafe = bottomSafe ?? 48;
+    const vw = Math.max(320, Number(viewW) || 1280);
+    const vh = Math.max(240, Number(viewH) || 800);
+    const w = Math.min(Math.max(160, Number(popW) || POPOVER_DEFAULT_WIDTH), Math.max(240, vw - m * 2));
+    const h = Math.min(Math.max(120, Number(popH) || 380), Math.max(120, vh - tSafe - bSafe));
+    const maxLeft = Math.max(m, vw - m - w);
+    const maxTop = Math.max(tSafe, vh - bSafe - h);
+    const rawLeft = Number.isFinite(Number(left)) ? Number(left) : m;
+    const rawTop = Number.isFinite(Number(top)) ? Number(top) : tSafe;
+    return {
+      left: Math.round(Math.max(m, Math.min(maxLeft, rawLeft))),
+      top: Math.round(Math.max(tSafe, Math.min(maxTop, rawTop))),
+    };
+  }
+
+  /**
+   * Compute clamped popover position during a pointer drag gesture.
+   */
+  function computePopoverDragPosition({ startLeft, startTop, deltaX, deltaY, popW, popH, viewW, viewH, margin, topSafe, bottomSafe }) {
+    const sLeft = Number.isFinite(Number(startLeft)) ? Number(startLeft) : 12;
+    const sTop = Number.isFinite(Number(startTop)) ? Number(startTop) : 54;
+    const dx = Number.isFinite(Number(deltaX)) ? Number(deltaX) : 0;
+    const dy = Number.isFinite(Number(deltaY)) ? Number(deltaY) : 0;
+    return clampPopoverPosition({
+      left: sLeft + dx,
+      top: sTop + dy,
+      popW,
+      popH,
+      viewW,
+      viewH,
+      margin,
+      topSafe,
+      bottomSafe,
+    });
+  }
+
+  /**
+   * Return true if a pointerdown target inside .popover-head belongs to an interactive control
+   * (button, link, input, [data-no-drag], etc.) that should NOT initiate drawer dragging.
+   */
+  function isPopoverDragExcludedTarget(target, boundaryEl) {
+    if (!target) return true;
+    let cur = target;
+    if (cur.nodeType === 3) cur = cur.parentElement || cur.parentNode;
+    if (cur && typeof cur.closest === "function") {
+      const hit = cur.closest(POPOVER_DRAG_EXCLUDE_SEL);
+      if (hit) {
+        if (!boundaryEl || typeof boundaryEl.contains !== "function") return true;
+        if (boundaryEl.contains(hit) || hit === boundaryEl) return true;
+      }
+    }
+    const EXCLUDE_TAGS = new Set(["BUTTON", "A", "INPUT", "SELECT", "TEXTAREA"]);
+    while (cur) {
+      const tag = String(cur.tagName || "").toUpperCase();
+      if (EXCLUDE_TAGS.has(tag)) return true;
+      if (typeof cur.getAttribute === "function") {
+        if (cur.getAttribute("data-no-drag") !== null) return true;
+        if (String(cur.getAttribute("role") || "").toLowerCase() === "button") return true;
+        const ce = cur.getAttribute("contenteditable");
+        if (ce !== null && ce !== "false") return true;
+      }
+      if (cur.dataset && Object.prototype.hasOwnProperty.call(cur.dataset, "noDrag")) return true;
+      if (cur.isContentEditable) return true;
+      if (cur === boundaryEl) break;
+      cur = cur.parentElement || cur.parentNode;
+    }
+    return false;
+  }
 
   /* Selection-quote reply constants & pure helpers (1:1 aligned with Collie native web & Go backend) */
   const SEL_QUOTE_MAX_RUNES = 300;
@@ -572,10 +783,60 @@
     "input", "textarea", "select", "button", "[contenteditable]",
     ".sel-quote-pop", ".sel-quote-bar", ".re-draft",
     ".popover-head", ".popover-foot", ".popover-resize-handle",
-    ".chat-msg-head", ".chat-msg-re", ".chat-msg-pending-bar", ".chat-msg-decision-wrap", ".decision-picked-bar",
-    ".pending-float-bar", ".topic-pending-wrap", ".exec-details", ".rename-bar", ".unread-divider",
+    ".chat-msg-head", ".chat-msg-acts", ".chat-msg-re", ".chat-msg-pending-bar", ".chat-msg-decision-wrap", ".decision-picked-bar",
+    ".pending-float-bar", ".topic-pending-wrap", ".exec-details", ".topic-agents-section", ".topic-agents-strip", ".topic-agent-panel", ".rename-bar", ".unread-divider",
     ".md-gallery", ".md-thumb-btn", ".md-file-chips",
   ].join(", ");
+
+  /**
+   * Convert Markdown text to a single plain line for whole-message quote previews.
+   * Mirrors Collie native web/js/20-input-menus-boot.js plainLine() 1:1.
+   */
+  function plainLine(t) {
+    return String(t ?? "")
+      .split("\n")
+      .map((l) => l
+        .replace(/^\s*(?:[-*+]|\d+\.|#+|>)\s+/, "")
+        .replace(/^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i, "")
+        .replace(/<\/?(?:details(?:\s+open(?:\s*=\s*(?:"(?:open)?"|'(?:open)?'|open))?)?|summary)>/gi, " ")
+        .replace(/(?<!\\)<br[ \t]*(?:\/[ \t]*)?>/gi, " ")
+        .replace(/^\[[ xX~*!]\]\s+/, "")
+        .trim())
+      .filter(Boolean)
+      .join(" ")
+      .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, "$1")
+      .replace(/<kbd>([^<\n]{1,64})<\/kbd>/gi, "$1")
+      .replace(/==([^=\n]+)==/g, "$1")
+      .replace(/\*\*|__|~~|`/g, "")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[ \t]{2,}/g, " ")
+      .trim();
+  }
+
+  /**
+   * Identify whether a topic drawer entry is a quotable main Agent reply.
+   * Mirrors Collie native web/js/14-files-lightbox.js msgActs() (.re-btn[data-re]):
+   * rendered for persisted main Agent replies (role === "collie" with non-empty entry.id).
+   */
+  function canQuoteMessageEntry(entry) {
+    return Boolean(entry && entry.role === "collie" && String(entry.id || "").trim());
+  }
+
+  /**
+   * Format single-line preview text for whole-message quoting of a main Agent reply.
+   * Mirrors Collie native setReply(e, { mode: "quote" }) + reLine(e.text) with attachment fallback.
+   */
+  function formatWholeReplyQuoteText(entry) {
+    const plain = cleanSelectionQuoteText(plainLine(entry?.text || ""));
+    if (plain) return plain;
+    const files = Array.isArray(entry?.files) ? entry.files.filter(Boolean) : [];
+    if (files.length > 0) {
+      const allImg = files.every((f) => /\.(png|jpe?g|gif|webp|bmp|svg|avif)(?:[?#].*)?$/i.test(String(f || "")));
+      if (allImg) return files.length > 1 ? `${files.length} 张图片` : "图片";
+      return files.length > 1 ? `${files.length} 个附件` : "附件";
+    }
+    return "主 Agent 回复";
+  }
 
   function cleanSelectionQuoteText(raw) {
     const s = String(raw ?? "")
@@ -890,6 +1151,68 @@
       || archiveTopic?.preview
       || ""
     ).trim();
+    const modelNow = (store && typeof store.getModel === "function") ? store.getModel() : null;
+    const liveByName = new Map((Array.isArray(modelNow?.liveAgents) ? modelNow.liveAgents : []).map((a) => [a.name, a]));
+    const barnByName = new Map((Array.isArray(modelNow?.barnAgents) ? modelNow.barnAgents : []).map((a) => [a.name, a]));
+    const archiveLiveAgents = [];
+    const archiveBarnAgents = [];
+    const seenArchAg = new Set();
+    const rawWorkerLinks = (topicMeta && topicMeta.worker_links && typeof topicMeta.worker_links === "object")
+      ? topicMeta.worker_links
+      : {};
+    const linkedWorkerNames = [];
+    for (const [wName, link] of Object.entries(rawWorkerLinks)) {
+      if (wName && link && link.owns) linkedWorkerNames.push(wName);
+    }
+    for (const wName of (Array.isArray(topicMeta?.workers) ? topicMeta.workers : [])) {
+      const clean = String(wName || "").trim();
+      if (clean && !linkedWorkerNames.includes(clean)) linkedWorkerNames.push(clean);
+    }
+    const missingArchWorkers = [];
+    for (const wName of linkedWorkerNames) {
+      if (seenArchAg.has(wName)) continue;
+      const liveHit = liveByName.get(wName);
+      if (liveHit) {
+        seenArchAg.add(wName);
+        archiveLiveAgents.push(liveHit);
+        continue;
+      }
+      const barnHit = barnByName.get(wName);
+      if (barnHit) {
+        seenArchAg.add(wName);
+        archiveBarnAgents.push(barnHit);
+        continue;
+      }
+      missingArchWorkers.push(wName);
+    }
+    if (missingArchWorkers.length && archiveBarnAgents.length < 12) {
+      missingArchWorkers.sort((a, b) => {
+        const ta = Date.parse(rawWorkerLinks[a]?.mention_at || 0) || 0;
+        const tb = Date.parse(rawWorkerLinks[b]?.mention_at || 0) || 0;
+        if (tb !== ta) return tb - ta;
+        return String(b).localeCompare(String(a));
+      });
+      const maxArchStubs = Math.min(6, Math.max(0, 12 - archiveBarnAgents.length));
+      for (const wName of missingArchWorkers.slice(0, maxArchStubs)) {
+        if (seenArchAg.has(wName)) continue;
+        seenArchAg.add(wName);
+        const mentionAt = String(rawWorkerLinks[wName]?.mention_at || "").trim();
+        archiveBarnAgents.push({
+          name: wName,
+          label: wName,
+          kind: "other",
+          engineKey: "other",
+          engine: { label: "其他" },
+          status: "done",
+          state: "barn",
+          ended: true,
+          createdAt: mentionAt,
+          reportAt: mentionAt,
+          endedAt: mentionAt,
+          stub: true,
+        });
+      }
+    }
     return {
       key,
       title,
@@ -908,13 +1231,13 @@
       isArchive: true,
       state: "archive",
       stateLabel: "历史归档",
-      workingCount: 0,
-      attentionAgentCount: 0,
-      scheduledAgentCount: 0,
-      activeAgentCount: 0,
+      workingCount: archiveLiveAgents.filter((a) => a.state === "working").length,
+      attentionAgentCount: archiveLiveAgents.filter((a) => a.state === "attention").length,
+      scheduledAgentCount: archiveLiveAgents.filter((a) => a.state === "scheduled").length,
+      activeAgentCount: archiveLiveAgents.length,
       attentionTotal: 0,
-      agents: [],
-      barnAgents: [],
+      agents: archiveLiveAgents,
+      barnAgents: archiveBarnAgents,
       attentionCards: [],
       reviewCards: [],
       entries,
@@ -997,7 +1320,36 @@
     return { unit, counter };
   }
 
-  function createDrawer({ root, arrowEl, titleEl, subEl, extraEl, bodyEl, footEl, widenBtn, closeBtn, storage, store, actions, toast, onWhistleEffect, onFlyToTopic, onFocusTopic, onSendToPen, onReleaseToMeadow, onSelectPetVariant, onClose }) {
+  function createDrawer({ root, headEl, arrowEl, titleEl, subEl, extraEl, agentsEl, bodyEl, footEl, widenBtn, closeBtn, storage, store, actions, settings, toast, onWhistleEffect, onFlyToTopic, onFocusTopic, onSendToPen, onReleaseToMeadow, onToggleZenTopic, onSelectPetVariant, onResortByActivity, onClose }) {
+    function readDrawerSetting(key, fallback) {
+      if (!settings) return fallback;
+      if (typeof settings.get === "function") {
+        const val = settings.get(key);
+        return val === undefined ? fallback : val;
+      }
+      if (typeof settings === "object" && Object.prototype.hasOwnProperty.call(settings, key)) {
+        return settings[key];
+      }
+      return fallback;
+    }
+    const isHideDrawerActivityEnabled = () => Boolean(readDrawerSetting("hideDrawerActivity", false));
+    const isAutoCloseDrawerAfterActionEnabled = () => Boolean(readDrawerSetting("autoCloseDrawerAfterAction", false));
+    const isAutoMarkReadEnabled = () => readDrawerSetting("autoMarkRead", true) !== false;
+    let resolvedAgentsSlot = agentsEl || null;
+    if (!resolvedAgentsSlot && bodyEl && bodyEl.parentNode && typeof bodyEl.parentNode.insertBefore === "function") {
+      const slot = el("div", "popover-agents hidden");
+      slot.hidden = true;
+      slot.setAttribute("aria-label", "话题关联 Agent");
+      bodyEl.parentNode.insertBefore(slot, bodyEl);
+      resolvedAgentsSlot = slot;
+    }
+
+    function clearAgentsSlot() {
+      if (!resolvedAgentsSlot) return;
+      resolvedAgentsSlot.hidden = true;
+      resolvedAgentsSlot.classList.add("hidden");
+      resolvedAgentsSlot.replaceChildren();
+    }
     function getSkinCopy() {
       const appearance = global.ColliePastureAppearance;
       const spritesMod = global.ColliePastureSprites;
@@ -1037,6 +1389,7 @@
     let penDomState = null; // incremental update refs for open topic/pen popover
     let topicHydrateSeq = 0; // monotonic sequence guard to prevent cross-topic race when switching sheep quickly
     let topicHydrateInFlightKey = ""; // avoid firing duplicate fetchEntryById while fetchTopicView is in flight for same topic
+    let locateEntrySeq = 0; // monotonic sequence guard for Cmd+K reply jump-and-locate
     const entryHydrateInFlight = new Set(); // entryIds currently being fetched on-demand via fetchEntryById
     const entryHydrateMissAt = new Map();   // entryId -> timestamp of last miss (30s negative cache)
     const ENTRY_HYDRATE_MISS_TTL_MS = 30_000;
@@ -1044,11 +1397,13 @@
     let appliedWidthPx = POPOVER_DEFAULT_WIDTH;
     let widthAnimTimer = 0;
     let activeResize = null;
+    let customPosition = null; // { left, top } once user drags the popover header
+    let activeDrag = null;
     let programmaticScrollGuard = 0;
     let peerDmState = null; // active 1-on-1 peer DM popover state
 
-    // Selection-quote reply state (1:1 aligned with Collie native web)
-    let activeReplyQuote = null; // { entry, role, who, text, excerpt: true, topic, mode: "quote" } | null
+    // Reply quote state (1:1 aligned with Collie native web: whole-message quote & selection-excerpt quote)
+    let activeReplyQuote = null; // { entry, role, who, text, excerpt: boolean, topic, mode: "quote" } | null
     let selQuoteActiveTarget = null;
     let selQuoteDismissedKey = "";
     let selQuotePointerDown = false;
@@ -1111,7 +1466,23 @@
       return true;
     }
 
+    function syncQuotedMsgHighlight() {
+      const feedEl = penDomState && penDomState.feed;
+      if (!feedEl || typeof feedEl.querySelectorAll !== "function") return;
+      const quotedId = activeReplyQuote && activeReplyQuote.entry ? String(activeReplyQuote.entry) : "";
+      for (const node of feedEl.querySelectorAll(".chat-msg[data-entry-id]")) {
+        const isTarget = Boolean(quotedId && node.dataset && node.dataset.entryId === quotedId);
+        node.classList?.toggle?.("is-quoting", isTarget);
+        const reBtn = typeof node.querySelector === "function" ? node.querySelector(".re-btn[data-re]") : null;
+        if (reBtn) {
+          reBtn.classList?.toggle?.("is-active", isTarget);
+          reBtn.setAttribute?.("aria-pressed", isTarget ? "true" : "false");
+        }
+      }
+    }
+
     function syncReplyQuoteDraftUI() {
+      syncQuotedMsgHighlight();
       if (!penDomState || !penDomState.reDraftEl) return;
       const box = penDomState.reDraftEl;
       const whoEl = penDomState.reDraftWhoEl;
@@ -1134,7 +1505,7 @@
           ? formatExcerptQuotes(activeReplyQuote.text)
           : String(activeReplyQuote.text || "");
         textEl.textContent = display;
-        textEl.title = activeReplyQuote.excerpt ? activeReplyQuote.text : "";
+        textEl.title = String(activeReplyQuote.text || "");
       }
     }
 
@@ -1153,13 +1524,20 @@
         clearReplyQuote(cfg);
         return null;
       }
-      const rawExcerpt = typeof target.excerpt === "string"
-        ? target.excerpt
-        : (typeof target.text === "string" ? target.text : "");
-      const excerptText = cleanSelectionQuoteText(rawExcerpt);
-      if (!excerptText) {
-        clearReplyQuote(cfg);
-        return null;
+      const isExcerpt = target.excerpt === true
+        || (typeof target.excerpt === "string" && target.excerpt.trim().length > 0);
+      let quotePreviewText = "";
+      if (isExcerpt) {
+        const rawExcerpt = typeof target.excerpt === "string"
+          ? target.excerpt
+          : (typeof target.text === "string" ? target.text : "");
+        quotePreviewText = cleanSelectionQuoteText(rawExcerpt);
+        if (!quotePreviewText) {
+          clearReplyQuote(cfg);
+          return null;
+        }
+      } else {
+        quotePreviewText = formatWholeReplyQuoteText(target.entry || { text: target.text, files: target.files });
       }
       const model = store && typeof store.getModel === "function" ? store.getModel() : null;
       const petName = getPetName(model);
@@ -1169,9 +1547,9 @@
         entry: String(target.entryId),
         role,
         who,
-        text: excerptText,
-        excerpt: true,
-        topic: String(target.topic || "").trim(),
+        text: quotePreviewText,
+        excerpt: isExcerpt,
+        topic: String(target.topic || target.entry?.topic || "").trim(),
         mode: "quote",
       };
       syncReplyQuoteDraftUI();
@@ -1392,6 +1770,7 @@
       }, { passive: true });
     }
 
+    const resolvedHeadEl = headEl || (root && typeof root.querySelector === "function" ? root.querySelector(".popover-head") : null);
     const resolvedWidenBtn = widenBtn || (root && typeof root.querySelector === "function" ? root.querySelector("#popover-widen, .popover-widen") : null);
     const widenIconExpand = resolvedWidenBtn && typeof resolvedWidenBtn.querySelector === "function"
       ? resolvedWidenBtn.querySelector("#popover-widen-icon-expand")
@@ -1531,7 +1910,25 @@
       openReadSyncPending = null;
     }
 
-    function syncOpenTopicReadNow(penKey, cursor) {
+    function clearOpenUnreadHighlights() {
+      if (currentView && currentView.opts && currentView.opts.highlightUnreadIds) {
+        currentView.opts.highlightUnreadIds = null;
+      }
+      if (penDomState && penDomState.feed) {
+        const children = Array.from(penDomState.feed.children || []);
+        for (const ch of children) {
+          if (!ch || !ch.classList) continue;
+          if (ch.classList.contains("unread-divider")) {
+            if (typeof ch.remove === "function") ch.remove();
+          } else if (ch.classList.contains("msg-unread-pulse")) {
+            ch.classList.remove("msg-unread-pulse");
+          }
+        }
+      }
+    }
+
+    function syncOpenTopicReadNow(penKey, cursor, opts) {
+      if (!(opts && opts.manual) && !isAutoMarkReadEnabled()) return false;
       const k = String(penKey || "").trim();
       if (!k || !store || typeof store.markTopicRead !== "function") return false;
       const curEn = Math.max(0, Math.floor(Number(cursor && cursor.maxEntryNum) || 0));
@@ -1560,6 +1957,7 @@
     }
 
     function scheduleOpenTopicReadSync(penKey, cursor, opts) {
+      if (!(opts && opts.manual) && !isAutoMarkReadEnabled()) return false;
       const k = String(penKey || "").trim();
       if (!k || !currentView || (currentView.type !== "topic" && currentView.type !== "pen") || currentView.id !== k) {
         return false;
@@ -1752,6 +2150,9 @@
       appliedWidthPx = geom.width;
       root.style.width = `${geom.width}px`;
       root.style.left = `${geom.left}px`;
+      if (customPosition) {
+        customPosition = { left: geom.left, top: customPosition.top };
+      }
       syncWidthControls(true, geom.isExpanded, geom.width);
       // Keep vertical top & arrow aligned cleanly while dragging width without flipping sides mid-drag
       if (arrowEl && currentAnchor) {
@@ -1793,6 +2194,174 @@
       }
     }
 
+    function resetCustomPosition() {
+      customPosition = null;
+      if (root) {
+        root.classList.remove("is-dragged", "dragging");
+        if (root.dataset) delete root.dataset.dragged;
+      }
+    }
+
+    function syncMinimapDimming(left, top, popW, popH) {
+      const minimapWrap = typeof document !== "undefined" ? document.getElementById("minimap-wrap") : null;
+      if (!minimapWrap) return false;
+      if (!minimapWrap.classList.contains("visible")) {
+        minimapWrap.classList.remove("dimmed");
+        return false;
+      }
+      const { pRect } = getStageMetrics();
+      const mr = minimapWrap.getBoundingClientRect();
+      const miniLeft = mr.left - pRect.left;
+      const miniTop = mr.top - pRect.top;
+      const miniRight = mr.right - pRect.left;
+      const miniBottom = mr.bottom - pRect.top;
+      const overlaps = !(left + popW <= miniLeft - 6 || left >= miniRight + 6 || top + popH <= miniTop - 6 || top >= miniBottom + 6);
+      minimapWrap.classList.toggle("dimmed", overlaps);
+      return overlaps;
+    }
+
+    function endPopoverDrag(commit) {
+      if (!activeDrag) return;
+      const drag = activeDrag;
+      activeDrag = null;
+      if (
+        drag.captured
+        && resolvedHeadEl
+        && typeof resolvedHeadEl.releasePointerCapture === "function"
+        && drag.pointerId !== undefined
+        && drag.pointerId !== null
+      ) {
+        try { resolvedHeadEl.releasePointerCapture(drag.pointerId); } catch (_) {}
+      }
+      if (root) root.classList.remove("dragging");
+      if (typeof document !== "undefined" && document.body) {
+        document.body.classList.remove("popover-dragging");
+      }
+      if (!commit && drag.moved) {
+        if (drag.prevCustomPosition) {
+          customPosition = { ...drag.prevCustomPosition };
+        } else {
+          resetCustomPosition();
+        }
+      }
+    }
+
+    function handlePopoverDragStart(ev) {
+      if (!currentView || !root || !resolvedHeadEl) return;
+      if (activeResize) return;
+      if (ev.pointerType === "mouse" || ev.pointerType === undefined) {
+        if (ev.button !== undefined && ev.button !== 0) return;
+      }
+      if (isPopoverDragExcludedTarget(ev.target, resolvedHeadEl)) return;
+      hideSelectionQuoteAll();
+      clearTimeout(widthAnimTimer);
+      root.classList.remove("popover-width-anim");
+      const { pRect } = getStageMetrics();
+      const rect = typeof root.getBoundingClientRect === "function"
+        ? root.getBoundingClientRect()
+        : null;
+      const styleLeft = parseFloat(root.style.left);
+      const styleTop = parseFloat(root.style.top);
+      const startLeft = Number.isFinite(styleLeft)
+        ? styleLeft
+        : (rect && Number.isFinite(rect.left) ? (rect.left - pRect.left) : 12);
+      const startTop = Number.isFinite(styleTop)
+        ? styleTop
+        : (rect && Number.isFinite(rect.top) ? (rect.top - pRect.top) : 54);
+      let captured = false;
+      if (ev.pointerId !== undefined && ev.pointerId !== null && typeof resolvedHeadEl.setPointerCapture === "function") {
+        try {
+          resolvedHeadEl.setPointerCapture(ev.pointerId);
+          captured = true;
+        } catch (_) {}
+      }
+      activeDrag = {
+        pointerId: ev.pointerId,
+        startClientX: Number(ev.clientX) || 0,
+        startClientY: Number(ev.clientY) || 0,
+        startLeft,
+        startTop,
+        moved: false,
+        captured,
+        prevCustomPosition: customPosition ? { ...customPosition } : null,
+      };
+    }
+
+    function handlePopoverDragMove(ev) {
+      if (!activeDrag || !root) return;
+      if (
+        activeDrag.pointerId !== undefined
+        && activeDrag.pointerId !== null
+        && ev.pointerId !== undefined
+        && ev.pointerId !== null
+        && ev.pointerId !== activeDrag.pointerId
+      ) {
+        return;
+      }
+      if ((ev.pointerType === "mouse" || ev.pointerType === undefined) && typeof ev.buttons === "number" && (ev.buttons & 1) === 0) {
+        endPopoverDrag(true);
+        return;
+      }
+      const dx = (Number(ev.clientX) || 0) - activeDrag.startClientX;
+      const dy = (Number(ev.clientY) || 0) - activeDrag.startClientY;
+      if (!activeDrag.moved) {
+        if (Math.hypot(dx, dy) < POPOVER_DRAG_THRESHOLD_PX) return;
+        activeDrag.moved = true;
+        root.classList.add("dragging", "is-dragged");
+        if (root.dataset) root.dataset.dragged = "1";
+        if (typeof document !== "undefined" && document.body) {
+          document.body.classList.add("popover-dragging");
+        }
+      }
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      const { viewW, viewH } = getStageMetrics();
+      const popW = appliedWidthPx || root.offsetWidth || Math.min(POPOVER_DEFAULT_WIDTH, viewW - 24);
+      const popH = root.offsetHeight || Math.min(420, viewH - 120);
+      const pos = computePopoverDragPosition({
+        startLeft: activeDrag.startLeft,
+        startTop: activeDrag.startTop,
+        deltaX: dx,
+        deltaY: dy,
+        popW,
+        popH,
+        viewW,
+        viewH,
+      });
+      customPosition = { left: pos.left, top: pos.top };
+      root.dataset.placement = "center";
+      root.style.left = `${pos.left}px`;
+      root.style.top = `${pos.top}px`;
+      if (arrowEl) {
+        arrowEl.style.top = "";
+        arrowEl.style.left = "";
+      }
+      syncMinimapDimming(pos.left, pos.top, popW, popH);
+    }
+
+    function handlePopoverDragEnd(ev) {
+      if (!activeDrag) return;
+      if (
+        ev
+        && activeDrag.pointerId !== undefined
+        && activeDrag.pointerId !== null
+        && ev.pointerId !== undefined
+        && ev.pointerId !== null
+        && ev.pointerId !== activeDrag.pointerId
+      ) {
+        return;
+      }
+      endPopoverDrag(true);
+    }
+
+    if (resolvedHeadEl && typeof resolvedHeadEl.addEventListener === "function") {
+      resolvedHeadEl.addEventListener("pointerdown", handlePopoverDragStart);
+      resolvedHeadEl.addEventListener("pointermove", handlePopoverDragMove);
+      resolvedHeadEl.addEventListener("pointerup", handlePopoverDragEnd);
+      resolvedHeadEl.addEventListener("pointercancel", handlePopoverDragEnd);
+      resolvedHeadEl.addEventListener("lostpointercapture", () => endPopoverDrag(true));
+    }
+
     if (resolvedWidenBtn && typeof resolvedWidenBtn.addEventListener === "function") {
       resolvedWidenBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -1811,8 +2380,16 @@
     if (typeof window !== "undefined") {
       window.addEventListener("mousemove", handleResizeMove, true);
       window.addEventListener("mouseup", () => endResizeDrag(true), true);
-      window.addEventListener("pointercancel", () => endResizeDrag(true), true);
-      window.addEventListener("blur", () => endResizeDrag(true));
+      window.addEventListener("pointermove", handlePopoverDragMove, true);
+      window.addEventListener("pointerup", handlePopoverDragEnd, true);
+      window.addEventListener("pointercancel", () => {
+        endResizeDrag(true);
+        endPopoverDrag(true);
+      }, true);
+      window.addEventListener("blur", () => {
+        endResizeDrag(true);
+        endPopoverDrag(true);
+      });
     }
 
     async function hydratePendingEntriesIfNeeded(cards, opts) {
@@ -2032,6 +2609,152 @@
       }
     }
 
+    /**
+     * Locate, render (even if older or activity-hidden), scroll to, and pulse-highlight
+     * a specific message entry inside the currently open topic drawer.
+     */
+    async function locateTopicEntry(penKey, targetEntryId, opts) {
+      const cleanId = String(targetEntryId || "").trim();
+      const cfg = opts || {};
+      if (!penKey || !cleanId) return false;
+      const reqSeq = ++locateEntrySeq;
+      const isSameOpenTopic = () => Boolean(
+        reqSeq === locateEntrySeq
+        && currentView
+        && (currentView.type === "topic" || currentView.type === "pen")
+        && currentView.id === penKey
+        && penDomState
+        && penDomState.penKey === penKey
+      );
+      if (!isSameOpenTopic()) return false;
+
+      if (!(penDomState.pinnedLocateIds instanceof Set)) {
+        penDomState.pinnedLocateIds = new Set();
+      }
+      penDomState.pinnedLocateIds.add(cleanId);
+      penDomState.stickToBottom = false;
+
+      const findRenderedNode = () => {
+        if (!penDomState || !penDomState.feed) return null;
+        return Array.from(penDomState.feed.querySelectorAll(".chat-msg[data-entry-id]")).find(
+          (n) => n && n.dataset && n.dataset.entryId === cleanId
+        ) || null;
+      };
+
+      const scrollAndPulse = (node) => {
+        if (!node || !isSameOpenTopic()) return false;
+        penDomState.stickToBottom = false;
+        programmaticScrollGuard = Date.now() + 360;
+        const scrollerRect = bodyEl && typeof bodyEl.getBoundingClientRect === "function"
+          ? bodyEl.getBoundingClientRect()
+          : null;
+        const targetRect = typeof node.getBoundingClientRect === "function"
+          ? node.getBoundingClientRect()
+          : null;
+        const sHeight = scrollerRect ? Number(scrollerRect.height || (scrollerRect.bottom - scrollerRect.top) || 0) : 0;
+        const tHeight = targetRect ? Number(targetRect.height || (targetRect.bottom - targetRect.top) || 0) : 0;
+        const block = sHeight > 0 && tHeight > sHeight - 24 ? "end" : "center";
+        if (typeof node.scrollIntoView === "function") {
+          node.scrollIntoView({ behavior: "smooth", block });
+        }
+        pulseLocateTarget(node, "msg-locate-pulse");
+        return true;
+      };
+
+      const tryRevealAndScroll = () => {
+        if (!isSameOpenTopic()) return false;
+        let node = findRenderedNode();
+        if (node) return scrollAndPulse(node);
+        const curModel = store && typeof store.getModel === "function" ? store.getModel() : null;
+        const curPen = resolvePenForView(curModel, penKey, currentView.opts);
+        const entries = Array.isArray(curPen?.entries) ? curPen.entries : [];
+        const idx = entries.findIndex((e) => e && String(e.id || "").trim() === cleanId);
+        if (idx >= 0) {
+          const neededFromEnd = entries.length - idx;
+          if (neededFromEnd > (Number(penDomState.visibleLimit) || TOPIC_INITIAL_VISIBLE_LIMIT) && neededFromEnd <= 80) {
+            penDomState.visibleLimit = neededFromEnd;
+            penDomState.hasExpandedHistory = true;
+          }
+          updatePenIncremental(curModel, penKey);
+          node = findRenderedNode();
+          if (node) return scrollAndPulse(node);
+        }
+        return false;
+      };
+
+      // 1. Immediate hit if entry is already loaded in store/DOM
+      if (tryRevealAndScroll()) return true;
+
+      // 2. Wait for topic hydration (/api/super/topics/view) if in flight
+      if (cfg.hydratePromise && typeof cfg.hydratePromise.then === "function") {
+        try { await cfg.hydratePromise; } catch (_) {}
+        if (!isSameOpenTopic()) return false;
+        if (tryRevealAndScroll()) return true;
+      }
+
+      // 3. On-demand anchor window fetch (/api/super/earlier?anchor=<id>&win=4 or topics/view?entry=<id>)
+      if (actions && typeof actions.fetchEntryById === "function") {
+        try {
+          const fetched = await actions.fetchEntryById(cleanId);
+          if (!isSameOpenTopic()) return false;
+          const curModel = store && typeof store.getModel === "function" ? store.getModel() : null;
+          const curPen = resolvePenForView(curModel, penKey, currentView.opts);
+          const topicTitle = curPen && !curPen.isFreePasture ? String(curPen.title || curPen.key || "").trim() : "";
+          const toMerge = [];
+          const seen = new Set();
+          const pushEntry = (e) => {
+            if (!e || typeof e !== "object") return;
+            const eid = String(e.id || "").trim();
+            if (!eid || seen.has(eid)) return;
+            seen.add(eid);
+            toMerge.push(e);
+          };
+          if (fetched && fetched.entry) pushEntry(fetched.entry);
+          if (fetched && Array.isArray(fetched.entries)) {
+            for (const e of fetched.entries) {
+              if (!e || typeof e !== "object") continue;
+              const et = String(e.topic || "").trim();
+              if (!topicTitle && !et) pushEntry(e);
+              else if (topicTitle && et && et === topicTitle) pushEntry(e);
+            }
+          }
+          if (toMerge.length > 0) {
+            if (store && typeof store.prependTopicHistoryEntries === "function") {
+              store.prependTopicHistoryEntries(penKey, toMerge, { hasMore: true });
+            } else if (curPen) {
+              const existing = Array.isArray(curPen.entries) ? curPen.entries : [];
+              curPen.entries = [...toMerge, ...existing];
+            }
+            const nextModel = store && typeof store.getModel === "function" ? store.getModel() : curModel;
+            updatePenIncremental(nextModel, penKey);
+            if (tryRevealAndScroll()) return true;
+          }
+        } catch (_) {
+          if (!isSameOpenTopic()) return false;
+        }
+      }
+
+      // 4. Graceful fallback for cold archive / unavailable entry using search hit snippet
+      if (cfg.fallbackEntry && currentView && currentView.opts && currentView.opts.archiveTopic) {
+        const arch = currentView.opts.archiveTopic;
+        const hits = Array.isArray(arch.hits) ? arch.hits : [];
+        if (!hits.some((h) => h && String(h.id || "").trim() === cleanId)) {
+          arch.hits = [...hits, {
+            id: cleanId,
+            role: String(cfg.fallbackEntry.role || "collie"),
+            at: String(cfg.fallbackEntry.at || ""),
+            text: String(cfg.fallbackEntry.snippet || cfg.fallbackEntry.text || ""),
+            topic: String(cfg.fallbackEntry.topic || penKey),
+          }];
+        }
+        arch.hydrationFailed = true;
+        updatePenIncremental(store ? store.getModel() : null, penKey);
+        if (tryRevealAndScroll()) return true;
+      }
+
+      return false;
+    }
+
     function getPetName(model) {
       return (model && model.identity && model.identity.displayName) || "Collie";
     }
@@ -2107,12 +2830,40 @@
     function reposition(opts) {
       if (!currentView || !root) return;
       const cfg = opts || {};
+      if (cfg.resetCustomPosition) {
+        resetCustomPosition();
+      }
       const { pRect, viewW, viewH } = getStageMetrics();
       if (!cfg.skipWidthSync && !activeResize) {
         applyPopoverWidth({ animate: false });
       }
       const popW = appliedWidthPx || root.offsetWidth || Math.min(POPOVER_DEFAULT_WIDTH, viewW - 24);
       const popH = root.offsetHeight || Math.min(420, viewH - 120);
+
+      if (customPosition) {
+        const clamped = clampPopoverPosition({
+          left: customPosition.left,
+          top: customPosition.top,
+          popW,
+          popH,
+          viewW,
+          viewH,
+        });
+        customPosition = { left: clamped.left, top: clamped.top };
+        root.dataset.placement = "center";
+        root.style.left = `${clamped.left}px`;
+        root.style.top = `${clamped.top}px`;
+        if (arrowEl) {
+          arrowEl.style.top = "";
+          arrowEl.style.left = "";
+        }
+        syncMinimapDimming(clamped.left, clamped.top, popW, popH);
+        if (penDomState && typeof penDomState.syncPendingFloatBar === "function") {
+          penDomState.syncPendingFloatBar();
+        }
+        return;
+      }
+
       const anchor = currentAnchor || { x: viewW * 0.5, y: viewH * 0.45 };
 
       const pos = computePopoverPosition({
@@ -2172,7 +2923,10 @@
     function close() {
       // Fallback read-cursor sync for all messages already displayed while the topic drawer was open
       flushOpenTopicReadSync();
+      locateEntrySeq += 1;
       endResizeDrag(false);
+      endPopoverDrag(false);
+      resetCustomPosition();
       closePaneStream();
       cleanupBarnSearch();
       selQuoteDismissedKey = "";
@@ -2191,6 +2945,7 @@
       }
       root.classList.remove("open", "popover-width-anim", "resizing");
       root.setAttribute("aria-hidden", "true");
+      clearAgentsSlot();
       footEl.classList.add("hidden");
       footEl.replaceChildren();
       const minimapWrap = typeof document !== "undefined" ? document.getElementById("minimap-wrap") : null;
@@ -2214,10 +2969,25 @@
       if (extraNode) extraEl.appendChild(extraNode);
     }
 
+    function focusTopicReplyInput() {
+      if (!currentView || (currentView.type !== "topic" && currentView.type !== "pen")) return false;
+      if (activeDrag || activeResize) return false;
+      const input = penDomState && penDomState.replyInput;
+      if (!input || input.disabled || typeof input.focus !== "function") return false;
+      try {
+        input.focus({ preventScroll: true });
+      } catch (_) {
+        input.focus();
+      }
+      return true;
+    }
+
     function open(type, id, opts) {
       // Flush read-cursor of any previously open topic drawer before switching views
       flushOpenTopicReadSync();
       endResizeDrag(false);
+      endPopoverDrag(false);
+      resetCustomPosition();
       closePaneStream();
       cleanupBarnSearch();
       selQuoteDismissedKey = "";
@@ -2247,7 +3017,7 @@
         if (store && typeof store.setOpenTopicKey === "function") {
           store.setOpenTopicKey(id);
         }
-        if (prevPen && store && typeof store.markTopicRead === "function") {
+        if (isAutoMarkReadEnabled() && prevPen && store && typeof store.markTopicRead === "function") {
           store.markTopicRead(id);
         }
       } else {
@@ -2264,8 +3034,14 @@
       footEl.replaceChildren();
       render();
       reposition({ skipWidthSync: true });
-      if (currentView && (currentView.type === "topic" || currentView.type === "pen")) {
+      const locateEntryId = String(nextOpts.locateEntryId || "").trim();
+      if (currentView && (currentView.type === "topic" || currentView.type === "pen") && !locateEntryId) {
         scrollBodyToBottom({ settle: true });
+      }
+      const shouldAutoFocusTopic = (type === "topic" || type === "pen") && nextOpts.autoFocus !== false;
+      const expectedTopicInput = shouldAutoFocusTopic && penDomState ? penDomState.replyInput : null;
+      if (shouldAutoFocusTopic) {
+        focusTopicReplyInput();
       }
       if (typeof requestAnimationFrame === "function") {
         requestAnimationFrame(() => {
@@ -2273,10 +3049,31 @@
           if (currentView && (currentView.type === "topic" || currentView.type === "pen") && (!penDomState || penDomState.stickToBottom)) {
             scrollBodyToBottom({ settle: true });
           }
+          if (
+            shouldAutoFocusTopic
+            && currentView
+            && (currentView.type === "topic" || currentView.type === "pen")
+            && currentView.id === id
+            && penDomState
+            && penDomState.replyInput === expectedTopicInput
+            && !activeDrag
+            && !activeResize
+          ) {
+            const ae = typeof document !== "undefined" ? document.activeElement : null;
+            if (!ae || !root.contains(ae) || ae === document.body) {
+              focusTopicReplyInput();
+            }
+          }
         });
       }
       if ((type === "topic" || type === "pen") && id) {
-        hydrateTopicIfNeeded(id, { force: false });
+        const hydratePromise = hydrateTopicIfNeeded(id, { force: false });
+        if (locateEntryId) {
+          locateTopicEntry(id, locateEntryId, {
+            hydratePromise,
+            fallbackEntry: nextOpts.locateFallbackEntry || null,
+          });
+        }
       } else if (type === "peer" && id) {
         if (store && typeof store.markPeerRead === "function") {
           store.markPeerRead(id);
@@ -2341,6 +3138,7 @@
       const model = store.getModel();
       if (!model) return;
       const { type, id, opts } = currentView;
+      if (type !== "topic" && type !== "pen") clearAgentsSlot();
       if (type === "whistle") renderWhistle(model, opts);
       else if (type === "agent") renderAgent(model, id, opts);
       else if (type === "decision") renderDecision(model, id, opts);
@@ -2841,14 +3639,32 @@
         resetRow.append(el("span", "card-meta", `已有 ${customPosCount} ${topicCounter}${topicUnit}自定义摆放`));
         const resetAllBtn = el("button", "btn sm", "重置全部位置");
         resetAllBtn.type = "button";
+        resetAllBtn.title = "清除全部手动摆放，并按最新活跃度重新排布";
         resetAllBtn.addEventListener("click", () => {
-          if (store.clearAllCustomSheepPositions()) {
+          const layoutMod = global.ColliePastureLayout;
+          if (layoutMod && typeof layoutMod.resetStickySpots === "function") layoutMod.resetStickySpots();
+          const cleared = store.clearAllCustomSheepPositions();
+          if (typeof onResortByActivity === "function") onResortByActivity({ clearCustom: false });
+          if (cleared || typeof onResortByActivity === "function") {
             toast(`已恢复全部${topicUnit}自动排布`);
             render();
           }
         });
         resetRow.append(resetAllBtn);
         coatCard.append(resetRow);
+      } else if (Array.isArray(model.meadowTopics) && model.meadowTopics.length > 1 && typeof onResortByActivity === "function") {
+        const resortRow = el("div", "quota-pref-row");
+        resortRow.append(el("span", "card-meta", "按活跃度排布（活跃靠前 · 定时后排）"));
+        const resortBtn = el("button", "btn sm", "按活跃度重排");
+        resortBtn.type = "button";
+        resortBtn.title = `按最新活跃度重新归位全部${topicUnit}（定时任务固定排在最后）`;
+        resortBtn.addEventListener("click", () => {
+          onResortByActivity({ clearCustom: false });
+          toast(`已按最新活跃度重排全部${topicUnit}`);
+          render();
+        });
+        resortRow.append(resortBtn);
+        coatCard.append(resortRow);
       }
       bodyEl.appendChild(coatCard);
 
@@ -3212,6 +4028,14 @@
         setWhistleStatus(pendingWhistleFiles.length ? "正在上传图片并提交…" : "正在提交…");
         try {
           const trustedEv = ev.isTrusted ? ev : { isTrusted: true };
+          const wasZenAtSubmit = Boolean(store && typeof store.getZenMode === "function" && store.getZenMode());
+          const knownTopicsBeforeSubmit = (wasZenAtSubmit && store && typeof store.snapshotKnownTopicKeys === "function")
+            ? store.snapshotKnownTopicKeys()
+            : null;
+          const submitStartedAtMs = Date.now();
+          const submittedTopic = String(topicInput.value || "").trim();
+          let sentRes = null;
+          let clientMsgId = "";
           if (modeTab === "say") {
             if (pendingWhistleFiles.length) await Promise.all(pendingWhistleFiles.map((it) => it.uploadPromise));
             const readyFiles = pendingWhistleFiles.filter((it) => it.status === "ready" && it.path);
@@ -3219,33 +4043,59 @@
             const machineOverride = (String(machineSel.value || "").trim() !== defaultMachineId)
               ? String(machineSel.value || "").trim()
               : "";
-            await actions.whistleSay(trustedEv, {
+            clientMsgId = (actions && typeof actions.newClientMsgId === "function")
+              ? actions.newClientMsgId("whistle")
+              : `pasture_whistle_${submitStartedAtMs.toString(36)}_${Math.random().toString(16).slice(2, 10)}`;
+            sentRes = await actions.whistleSay(trustedEv, {
               text: textVal,
               files: readyFiles,
-              topic: topicInput.value,
+              topic: submittedTopic,
               machine: machineOverride,
               kind: kindSel.value,
+              clientMsgId,
             });
             for (const it of pendingWhistleFiles) { try { URL.revokeObjectURL(it.previewUrl); } catch (_) {} }
             pendingWhistleFiles.length = 0;
             renderWhistleThumbs();
           } else {
-            await actions.directSpawn(trustedEv, {
+            sentRes = await actions.directSpawn(trustedEv, {
               task: textVal,
-              topic: topicInput.value,
+              topic: submittedTopic,
               machine: machineSel.value,
               kind: kindSel.value,
               cwd: cwdInput ? cwdInput.value : "",
               label: labelInput ? labelInput.value : "",
             });
           }
+          let zenEnrollRes = null;
+          if (wasZenAtSubmit && store && typeof store.registerZenTopicCreation === "function") {
+            zenEnrollRes = store.registerZenTopicCreation({
+              explicitTopic: submittedTopic,
+              clientMsgId,
+              sentRes,
+              text: textVal,
+              knownTopicKeys: knownTopicsBeforeSubmit,
+              elapsedMs: Math.max(0, Date.now() - submitStartedAtMs),
+            });
+          }
           taskArea.value = "";
           autoResizeTask();
           syncWhistleSendDisabled();
           const skinCopy = getSkinCopy();
-          setWhistleStatus(modeTab === "say"
-            ? `已发送，新${skinCopy.unit}即将出现在${skinCopy.scene}。`
-            : `已直派 Agent，${skinCopy.scene}即将同步。`);
+          if (wasZenAtSubmit) {
+            const enrolledNow = Boolean(zenEnrollRes && zenEnrollRes.enrolledTopicKey);
+            setWhistleStatus(modeTab === "say"
+              ? (enrolledNow
+                ? `已发送，新${skinCopy.unit}已自动加入 Zen 专注空间。`
+                : `已发送，归类完成后将自动加入 Zen 专注空间。`)
+              : (enrolledNow
+                ? `已直派 Agent，话题已自动加入 Zen 专注空间。`
+                : `已直派 Agent，归类完成后将自动加入 Zen 专注空间。`));
+          } else {
+            setWhistleStatus(modeTab === "say"
+              ? `已发送，新${skinCopy.unit}即将出现在${skinCopy.scene}。`
+              : `已直派 Agent，${skinCopy.scene}即将同步。`);
+          }
           if (typeof taskArea.focus === "function") {
             try { taskArea.focus({ preventScroll: true }); } catch (_) { taskArea.focus(); }
           }
@@ -3980,8 +4830,36 @@
       headExtra.style.gap = "4px";
       const svgNSHead = "http://www.w3.org/2000/svg";
 
+      let zenBtn = null;
+      function syncTopicZenBtn() {
+        if (!zenBtn) return;
+        const inZen = Boolean(store && typeof store.isZenTopic === "function" && store.isZenTopic(pen.key));
+        zenBtn.classList.toggle("active", inZen);
+        zenBtn.setAttribute("aria-pressed", String(inZen));
+        zenBtn.textContent = inZen ? "Zen ✓" : "+ Zen";
+        zenBtn.title = inZen
+          ? "已加入 Zen 专注名单（与 Collie 原生置顶独立）· 点击移出"
+          : "加入 Zen 专注名单（独立于 Collie 原生置顶，开启 Zen 模式后仅聚焦展示）";
+      }
+
       // Subtle single-topic refresh button (GET /api/super/topics/view?topic=...)
       if (!pen.isFreePasture) {
+        if (!pen.isTimerOnly && (typeof onToggleZenTopic === "function" || (store && typeof store.toggleZenTopic === "function"))) {
+          zenBtn = el("button", "btn sm topic-zen-btn", "+ Zen");
+          zenBtn.type = "button";
+          syncTopicZenBtn();
+          zenBtn.addEventListener("click", () => {
+            if (typeof onToggleZenTopic === "function") {
+              onToggleZenTopic(pen.key, pen.title);
+            } else if (store && typeof store.toggleZenTopic === "function") {
+              const nextInZen = store.toggleZenTopic(pen.key);
+              toast(nextInZen ? `已将「${pen.title}」加入 Zen 专注` : `已将「${pen.title}」移出 Zen 专注`);
+            }
+            syncTopicZenBtn();
+          });
+          headExtra.append(zenBtn);
+        }
+
         const refBtn = el("button", "micro-icon-btn");
         refBtn.type = "button";
         refBtn.title = "刷新本话题最新消息";
@@ -4106,7 +4984,11 @@
               saveB.disabled = true;
               hint.textContent = confirmMerge ? "正在合并话题…" : "正在保存新名称…";
               try {
+                const prevKey = pen.key;
                 await actions.renameTopic(ev, pen.title, nextTitle, { confirmMerge });
+                if (store && typeof store.renameZenTopic === "function") {
+                  store.renameZenTopic(prevKey, nextTitle);
+                }
                 pen.title = nextTitle;
                 pen.key = nextTitle;
                 if (currentView) currentView.id = nextTitle;
@@ -4158,6 +5040,28 @@
         });
       }
 
+      const manualReadBtn = el("button", "btn sm topic-mark-read-btn", "标为已读");
+      manualReadBtn.type = "button";
+      manualReadBtn.title = "手动将该话题标记为已读";
+      const showManualReadBtn = Boolean(!isAutoMarkReadEnabled() && pen.hasUnread);
+      manualReadBtn.hidden = !showManualReadBtn;
+      manualReadBtn.classList.toggle("hidden", !showManualReadBtn);
+      manualReadBtn.addEventListener("click", () => {
+        const curModel = store && typeof store.getModel === "function" ? store.getModel() : model;
+        const curPen = resolvePenForView(curModel, penKey, currentView && currentView.id === penKey ? currentView.opts : null) || pen;
+        const curEntries = Array.isArray(curPen?.entries) ? curPen.entries : [];
+        const curCursor = extractDisplayedTopicCursor(curPen, curEntries);
+        clearOpenUnreadHighlights();
+        syncOpenTopicReadNow(penKey, curCursor, { manual: true });
+        if (store && typeof store.markTopicRead === "function") {
+          store.markTopicRead(penKey);
+        }
+        manualReadBtn.hidden = true;
+        manualReadBtn.classList.add("hidden");
+        toast("已标为已读");
+      });
+      headExtra.append(manualReadBtn);
+
       const stateBadge = el("span", "badge " + (pen.state || ""), pen.stateLabel || "近期活跃");
       headExtra.append(stateBadge);
       const petName = getPetName(model);
@@ -4207,6 +5111,40 @@
         if (store && typeof store.markCardResolved === "function") {
           store.markCardResolved(card.id, choiceInfo);
         }
+        if (focusTopic && typeof onFocusTopic === "function") onFocusTopic(penKey);
+        const submittedDecision = Boolean(
+          choiceInfo && (choiceInfo.state === "picked" || choiceInfo.state === "custom")
+        );
+        if (submittedDecision) {
+          clearOpenUnreadHighlights();
+          if (isAutoMarkReadEnabled()) {
+            const nowMs = Date.now();
+            const curEn = Math.max(
+              Number(penDomState && penDomState.penKey === penKey ? penDomState.lastDisplayedEntryNum : 0),
+              s && typeof s.entryIdNum === "function" ? s.entryIdNum(eid) : 0
+            );
+            const curMs = Math.max(
+              Number(penDomState && penDomState.penKey === penKey ? penDomState.lastDisplayedMsgMs : 0),
+              nowMs
+            );
+            if (penDomState && penDomState.penKey === penKey) {
+              penDomState.lastDisplayedEntryNum = curEn;
+              penDomState.lastDisplayedMsgMs = curMs;
+            }
+            cancelOpenReadSyncTimer();
+            syncOpenTopicReadNow(penKey, { maxEntryNum: curEn, readMs: curMs });
+          }
+        }
+        if (
+          submittedDecision
+          && isAutoCloseDrawerAfterActionEnabled()
+          && currentView
+          && (currentView.type === "topic" || currentView.type === "pen")
+          && currentView.id === penKey
+        ) {
+          close();
+          return;
+        }
         const latestModel = store && typeof store.getModel === "function" ? store.getModel() : null;
         if (latestModel && penDomState && penDomState.penKey === penKey) {
           updatePenIncremental(latestModel, penKey);
@@ -4214,7 +5152,6 @@
         if (penDomState && typeof penDomState.syncPendingFloatBar === "function") {
           penDomState.syncPendingFloatBar();
         }
-        if (focusTopic && typeof onFocusTopic === "function") onFocusTopic(penKey);
         if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
       }
 
@@ -4223,8 +5160,11 @@
         const eid = e && e.id ? String(e.id).trim() : "";
         const pendingCard = (eid && pendingMap && pendingMap.get(eid)) || null;
         const isPending = Boolean(pendingCard || (eid && pendingIds && pendingIds.has(eid)));
-        const msg = el("div", "chat-msg" + (isUser ? " user" : "") + (isPending ? " chat-msg-pending-ref" : ""));
+        const isActivity = isDrawerActivityEntry(e, pendingIds);
+        const isQuotingThis = Boolean(activeReplyQuote && eid && activeReplyQuote.entry === eid);
+        const msg = el("div", "chat-msg" + (isUser ? " user" : "") + (isActivity ? " chat-msg-activity" : "") + (isPending ? " chat-msg-pending-ref" : "") + (isQuotingThis ? " is-quoting" : ""));
         msg.dataset.entryKey = buildEntryKey(e, idx, allEntries, pendingIds, pendingMap);
+        msg.dataset.entryKind = isActivity ? "activity" : "dialogue";
         if (eid) msg.dataset.entryId = eid;
         if (e && e.role) msg.dataset.entryRole = String(e.role);
         if (pendingCard) {
@@ -4232,23 +5172,64 @@
           msg.dataset.pendingKind = pendingCard.isAttention ? "attention" : "review";
         }
         const mh = el("div", "chat-msg-head");
-        const whoSpan = el("span", "", isUser ? "我" : e.role === "collie" ? curPetName : "动态");
+        const workerSender = String(e.worker || e.from || e.agent || "").trim();
+        const whoLabel = isUser
+          ? "我"
+          : e.role === "collie"
+            ? curPetName
+            : (workerSender ? `Agent · ${workerSender}` : "动态");
+        const whoSpan = el("span", "chat-msg-who", whoLabel);
+        const headRight = el("div", "chat-msg-head-right");
+        if (canQuoteMessageEntry(e)) {
+          const acts = el("div", "chat-msg-acts");
+          const reBtn = el("button", "chat-msg-act re-btn" + (isQuotingThis ? " is-active" : ""));
+          reBtn.type = "button";
+          reBtn.dataset.re = eid;
+          reBtn.title = "引用回复";
+          reBtn.setAttribute("aria-label", "引用回复");
+          reBtn.setAttribute("aria-pressed", isQuotingThis ? "true" : "false");
+          reBtn.append(svgIcon("quote", 12), el("span", "", "引用"));
+          reBtn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            hideSelectionQuoteAll();
+            setReplyQuote({
+              entryId: eid,
+              entry: e,
+              role: e.role,
+              who: curPetName,
+              text: e.text,
+              files: e.files,
+              excerpt: false,
+              topic: pen.isFreePasture ? "" : pen.title,
+            }, { focus: true });
+          });
+          acts.append(reBtn);
+          headRight.append(acts);
+        }
         const timeSpan = el("span", "chat-msg-time", e.at ? s.formatDuration(e.at) + "前" : "");
-        mh.append(whoSpan, timeSpan);
+        headRight.append(timeSpan);
+        mh.append(whoSpan, headRight);
         msg.append(mh);
 
-        // Render compact native-style excerpt quote badge when message quotes a text excerpt (e.re.excerpt)
-        if (e && e.re && typeof e.re === "object" && e.re.excerpt) {
-          const reText = cleanSelectionQuoteText(e.re.text || "");
+        // Render compact native-style quote reference badge (both selection-excerpt & whole-message quote)
+        if (e && e.re && typeof e.re === "object") {
+          const isExcerptRe = Boolean(e.re.excerpt);
+          const reText = isExcerptRe
+            ? cleanSelectionQuoteText(e.re.text || "")
+            : cleanSelectionQuoteText(plainLine(e.re.text || ""));
           if (reText) {
             const reEntryId = String(e.re.entry || "").trim();
-            const reWho = e.re.who === "Collie" ? curPetName : String(e.re.who || "").trim();
+            const rawReWho = String(e.re.who || "").trim();
+            const reWho = (rawReWho === "Collie" || rawReWho === "collie")
+              ? curPetName
+              : (rawReWho === "user" ? "你" : rawReWho);
             const reTag = reEntryId ? "button" : "div";
-            const reBox = el(reTag, "chat-msg-re is-excerpt");
+            const reBox = el(reTag, "chat-msg-re" + (isExcerptRe ? " is-excerpt" : ""));
             if (reTag === "button") reBox.type = "button";
             reBox.title = reText;
             if (reWho) reBox.append(el("span", "re-who", reWho));
-            reBox.append(el("span", "re-snip", formatExcerptQuotes(reText)));
+            reBox.append(el("span", "re-snip", isExcerptRe ? formatExcerptQuotes(reText) : reText));
             if (reEntryId) {
               reBox.dataset.gotoEntry = reEntryId;
               reBox.addEventListener("click", () => {
@@ -4297,8 +5278,12 @@
         const curLimit = penDomState && penDomState.penKey === penKey
           ? penDomState.visibleLimit
           : TOPIC_INITIAL_VISIBLE_LIMIT;
+        const visibleEntries = filterTopicEntriesForDisplay(curEntries, {
+          hideActivity: isHideDrawerActivityEnabled(),
+          pendingIds: pIds,
+        });
         const shownIds = new Set(
-          selectShownTopicEntries(curEntries, pIds, curLimit, sessionResolvedIds)
+          selectShownTopicEntries(visibleEntries, pIds, curLimit, sessionResolvedIds)
             .map((e) => String(e?.id || "").trim())
             .filter(Boolean)
         );
@@ -4325,8 +5310,12 @@
         const curLimit = penDomState && penDomState.penKey === penKey
           ? penDomState.visibleLimit
           : TOPIC_INITIAL_VISIBLE_LIMIT;
+        const visibleEntries = filterTopicEntriesForDisplay(curEntries, {
+          hideActivity: isHideDrawerActivityEnabled(),
+          pendingIds: pIds,
+        });
         const shownEntryIdSet = new Set(
-          selectShownTopicEntries(curEntries, pIds, curLimit, sessionResolvedIds)
+          selectShownTopicEntries(visibleEntries, pIds, curLimit, sessionResolvedIds)
             .map((e) => String(e?.id || "").trim())
             .filter(Boolean)
         );
@@ -4405,54 +5394,597 @@
         bodyEl.appendChild(strip);
       }
 
-      // 2. Collapsed "执行详情" (compact 1-line disclosure above chat feed so pending decision sits right above composer!)
-      const execDetails = document.createElement("details");
-      execDetails.className = "exec-details";
-      const summaryEl = document.createElement("summary");
-      summaryEl.textContent = `⚙ 执行详情（${pen.agents.length} 个活跃 Agent${pen.barnAgents && pen.barnAgents.length ? ` · ${pen.barnAgents.length} 个历史归档` : ""}）`;
-      execDetails.appendChild(summaryEl);
-
-      const execList = el("div", "exec-details-list");
-      if (!pen.agents.length) {
-        execList.append(el("div", "card-meta", "当前无正在运行的底层 Agent。"));
+      // 2. Collie-aligned Topic Agents Compact Summary Bar + Collapsible Pill Strip + Inline Output Viewer
+      // Mounted in pinned #popover-agents slot ABOVE scrollable #popover-body (matches Collie #td-workers)
+      const TOPIC_AGENT_POLL_MS = 3500;
+      const agentsSection = el("div", "topic-agents-section hidden");
+      agentsSection.hidden = true;
+      const agentsHead = el("div", "topic-agents-head");
+      const agentsSummaryEl = el("div", "topic-agents-summary");
+      agentsSummaryEl.setAttribute("role", "button");
+      agentsSummaryEl.setAttribute("tabindex", "0");
+      agentsSummaryEl.setAttribute("aria-expanded", "false");
+      agentsSummaryEl.dataset.action = "toggle-agents-summary";
+      const agentsActions = el("div", "topic-agents-actions");
+      const agentsToggleBtn = el("button", "topic-agents-toggle-btn hidden", "展开 ▾");
+      agentsToggleBtn.type = "button";
+      agentsToggleBtn.hidden = true;
+      agentsToggleBtn.dataset.action = "toggle-agents-expand";
+      agentsToggleBtn.setAttribute("aria-expanded", "false");
+      const agentsSpawnBtn = el("button", "topic-agents-spawn-btn", "+ 直派 Agent");
+      agentsSpawnBtn.type = "button";
+      agentsSpawnBtn.title = "在此话题下直派一个新 Agent";
+      agentsSpawnBtn.addEventListener("click", () => open("whistle", "", { tab: "spawn", topic: pen.isFreePasture ? "" : pen.title }));
+      agentsActions.append(agentsToggleBtn, agentsSpawnBtn);
+      agentsHead.append(agentsSummaryEl, agentsActions);
+      const agentsStrip = el("div", "topic-agents-strip hidden");
+      agentsStrip.hidden = true;
+      agentsStrip.setAttribute("role", "region");
+      agentsStrip.setAttribute("aria-label", "话题关联 Agent");
+      const agentPanel = el("div", "topic-agent-panel hidden");
+      agentPanel.hidden = true;
+      agentsSection.append(agentsHead, agentsStrip, agentPanel);
+      if (resolvedAgentsSlot) {
+        resolvedAgentsSlot.replaceChildren(agentsSection);
       } else {
-        for (const ag of pen.agents) {
-          const row = el("button", "btn sm");
-          row.type = "button";
-          row.style.justifyContent = "space-between";
-          row.style.width = "100%";
-          row.append(
-            el("span", "", `${ag.label} · ${ag.engine.label}${ag.uptime ? " (" + ag.uptime + ")" : ""}`),
-            el("span", "badge " + ag.state, ag.silencedBlocked ? "处理中" : ag.stateLabel)
-          );
-          row.addEventListener("click", () => open("agent", ag.name, { backTopic: pen.key }));
-          execList.append(row);
+        bodyEl.appendChild(agentsSection);
+      }
+
+      let topicAgentsList = collectTopicAgents(pen);
+      let lastAgentsStripSig = "";
+      let agentsExpanded = false;
+      let selectedAgentName = "";
+
+      function syncAgentsExpandUI(count) {
+        const total = Number(count || 0);
+        const isExp = total > 0 && agentsExpanded;
+        const showToggle = total > 0;
+        agentsSection.classList.toggle("is-expanded", isExp);
+        agentsStrip.hidden = !isExp;
+        agentsStrip.classList.toggle("hidden", !isExp);
+        agentsStrip.classList.toggle("is-expanded", isExp);
+        agentsSummaryEl.setAttribute("aria-expanded", isExp ? "true" : "false");
+        agentsSummaryEl.title = isExp
+          ? "点击收起关联 Agent 列表"
+          : `点击展开查看全部 ${total} 个关联 Agent`;
+        agentsToggleBtn.hidden = !showToggle;
+        agentsToggleBtn.classList.toggle("hidden", !showToggle);
+        agentsToggleBtn.setAttribute("aria-expanded", isExp ? "true" : "false");
+        agentsToggleBtn.textContent = isExp ? "收起 ▴" : "展开 ▾";
+        agentsToggleBtn.title = isExp
+          ? "收起关联 Agent 列表"
+          : `展开查看全部 ${total} 个关联 Agent`;
+      }
+
+      function toggleAgentsExpanded() {
+        if (!topicAgentsList.length) return;
+        agentsExpanded = !agentsExpanded;
+        syncAgentsExpandUI(topicAgentsList.length);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => reposition());
         }
       }
-      if (pen.barnAgents && pen.barnAgents.length) {
-        execList.append(el("div", "card-meta", `历史归档 Agent (${pen.barnAgents.length})`));
-        for (const bag of pen.barnAgents.slice(0, 5)) {
-          const row = el("button", "btn sm");
-          row.type = "button";
-          row.style.justifyContent = "space-between";
-          row.style.width = "100%";
-          row.append(
-            el("span", "", `${bag.label} · ${bag.engine.label}`),
-            el("span", "badge", bag.hibernating ? "已休眠" : "已归档")
-          );
-          row.addEventListener("click", () => open("agent", bag.name, { tab: "detail", backTopic: pen.key }));
-          execList.append(row);
+
+      agentsToggleBtn.addEventListener("click", toggleAgentsExpanded);
+      agentsSummaryEl.addEventListener("click", toggleAgentsExpanded);
+      agentsSummaryEl.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          toggleAgentsExpanded();
+        }
+      });
+      let selectedAgentTab = "log"; // "log" | "screen" | "detail"
+      let inlinePaneEs = null;
+      let inlinePollTimer = null;
+      let inlineReqSeq = 0;
+      let inlineFollowBottom = true;
+      let inlineTermEl = null;
+      let inlineStreamStatusEl = null;
+      let inlineAutoFollowEl = null;
+      let inlineBottomBtn = null;
+      let inlinePanelDotEl = null;
+      let inlinePanelSubEl = null;
+      let inlinePanelWasLive = false;
+
+      function stopInlineAgentStream() {
+        if (inlinePaneEs) {
+          try { inlinePaneEs.close(); } catch (_) {}
+          inlinePaneEs = null;
+        }
+        if (inlinePollTimer) {
+          clearInterval(inlinePollTimer);
+          inlinePollTimer = null;
         }
       }
-      const spawnRow = el("div", "row-wrap");
-      const spawnBtn = el("button", "btn sm", "⚙ 直派单个 Agent");
-      spawnBtn.type = "button";
-      spawnBtn.addEventListener("click", () => open("whistle", "", { tab: "spawn", topic: pen.isFreePasture ? "" : pen.title }));
-      spawnRow.append(spawnBtn);
-      execList.append(spawnRow);
-      execDetails.appendChild(execList);
-      execDetails.addEventListener("toggle", () => requestAnimationFrame(reposition));
-      bodyEl.appendChild(execDetails);
+
+      function cleanupTopicAgentViewer() {
+        inlineReqSeq += 1;
+        stopInlineAgentStream();
+        selectedAgentName = "";
+        inlineTermEl = null;
+        inlineStreamStatusEl = null;
+        inlineAutoFollowEl = null;
+        inlineBottomBtn = null;
+        inlinePanelDotEl = null;
+        inlinePanelSubEl = null;
+        inlinePanelWasLive = false;
+      }
+
+      function renderInlineTermContent(termNode, rawText, mode) {
+        if (!termNode) return;
+        const prevH = root ? root.offsetHeight : 0;
+        const txt = String(rawText || "");
+        if (!txt.trim()) {
+          termNode.textContent = "(暂无输出)";
+          return;
+        }
+        if (mode === "screen" || /\x1b\[[0-9;]*m/.test(txt)) {
+          renderAnsiToNode(termNode, txt);
+        } else {
+          termNode.textContent = stripAnsiAndControl(txt);
+        }
+        if (inlineFollowBottom) {
+          termNode.scrollTop = termNode.scrollHeight;
+        }
+        if (root && root.offsetHeight !== prevH && typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => reposition());
+        }
+      }
+
+      function syncInlineFollowUI() {
+        if (inlineAutoFollowEl) {
+          inlineAutoFollowEl.textContent = inlineFollowBottom ? "自动滚底：开" : "自动滚底：暂停";
+        }
+        if (inlineBottomBtn) {
+          inlineBottomBtn.hidden = inlineFollowBottom;
+          inlineBottomBtn.classList.toggle("hidden", inlineFollowBottom);
+        }
+      }
+
+      function startInlineFallbackPoll(ag, mode, seq) {
+        if (inlinePollTimer || !ag || ag.isEnded) return;
+        inlinePollTimer = setInterval(() => {
+          if (seq !== inlineReqSeq || !selectedAgentName || selectedAgentName !== ag.name) {
+            stopInlineAgentStream();
+            return;
+          }
+          if (typeof document !== "undefined" && document.hidden) return;
+          if (!actions || typeof actions.fetchWorkerScreen !== "function") return;
+          const src = mode === "screen" ? "visible" : "recent-unwrapped";
+          actions.fetchWorkerScreen(ag.name, { source: src, lines: 160 }).then((txt) => {
+            if (seq !== inlineReqSeq || selectedAgentName !== ag.name || !inlineTermEl) return;
+            if (typeof txt === "string") {
+              renderInlineTermContent(inlineTermEl, txt, mode);
+            }
+          }).catch((err) => {
+            if (seq !== inlineReqSeq) return;
+            if (err && (err.status === 409 || err.status === 404)) {
+              stopInlineAgentStream();
+              if (inlineStreamStatusEl) inlineStreamStatusEl.textContent = "Agent 运行已结束";
+            }
+          });
+        }, TOPIC_AGENT_POLL_MS);
+      }
+
+      function loadInlineAgentDetail(ag, detailContainer, seq) {
+        if (!detailContainer) return;
+        detailContainer.replaceChildren(el("div", "card-meta", "正在加载 Agent 任务与汇报…"));
+        const renderFallback = (w) => {
+          detailContainer.replaceChildren();
+          const taskText = String(w?.task || ag.task || "").trim();
+          const reportText = String(w?.last_report || ag.lastReport || "").trim();
+          const errText = String(w?.last_error || ag.lastError || "").trim();
+          if (errText) {
+            detailContainer.append(el("div", "warn-box", `最近错误：${errText}`));
+          }
+          if (reportText) {
+            detailContainer.append(el("div", "topic-agent-detail-lbl", "最新汇报 / 输出摘要"));
+            const repBody = el("div", "card-text topic-agent-detail-text");
+            renderRichText(repBody, reportText);
+            detailContainer.append(repBody);
+          }
+          if (taskText) {
+            detailContainer.append(el("div", "topic-agent-detail-lbl", "任务简报"));
+            detailContainer.append(el("div", "card-text topic-agent-detail-text", taskText));
+          }
+          if (!taskText && !reportText && !errText) {
+            detailContainer.append(el("div", "card-meta", ag.isEnded ? "该 Agent 已结束，暂无更多输出记录。" : "暂无详细汇报，可切换「日志」查看实时输出。"));
+          }
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => reposition());
+          }
+        };
+        if (!actions || typeof actions.fetchWorkerDetail !== "function") {
+          renderFallback(ag);
+          return;
+        }
+        actions.fetchWorkerDetail(ag.name).then((full) => {
+          if (seq !== inlineReqSeq || selectedAgentName !== ag.name) return;
+          const w = (full && full.worker) || full || ag;
+          renderFallback(w);
+          if (inlineStreamStatusEl) {
+            inlineStreamStatusEl.textContent = ag.isEnded ? "已结束 · 最近汇报" : "任务与最新汇报";
+          }
+        }).catch(() => {
+          if (seq !== inlineReqSeq || selectedAgentName !== ag.name) return;
+          renderFallback(ag);
+        });
+      }
+
+      function openInlineAgentOutput(ag, tabOverride) {
+        if (!ag || !ag.name) {
+          collapseInlineAgentOutput();
+          return;
+        }
+        stopInlineAgentStream();
+        const seq = ++inlineReqSeq;
+        selectedAgentName = ag.name;
+        const desiredTab = tabOverride || (ag.hasLivePane ? selectedAgentTab : "detail");
+        selectedAgentTab = (!ag.hasLivePane && desiredTab !== "detail") ? "detail" : desiredTab;
+        inlineFollowBottom = true;
+        inlinePanelWasLive = Boolean(ag.hasLivePane);
+
+        agentPanel.hidden = false;
+        agentPanel.classList.remove("hidden");
+        agentPanel.dataset.agentName = ag.name;
+        agentPanel.dataset.mode = selectedAgentTab;
+        agentPanel.replaceChildren();
+
+        // Panel Header
+        const pHead = el("div", "topic-agent-panel-head");
+        const pTitle = el("div", "topic-agent-panel-title");
+        const pDot = el("span", "dot " + ag.dotStatus);
+        pDot.setAttribute("aria-hidden", "true");
+        inlinePanelDotEl = pDot;
+        const pName = el("span", "topic-agent-panel-name", ag.label || ag.name);
+        const engineLabel = (ag.engine?.label && ag.engine.label !== "其他") ? ag.engine.label : "";
+        const rawNameHint = (ag.label && ag.label !== ag.name) ? ag.name : "";
+        const activeTimeText = !ag.isEnded
+          ? (ag.uptime || "")
+          : (ag.lastActive && s && typeof s.formatDuration === "function" ? s.formatDuration(new Date(ag.lastActive).toISOString()) + "前" : "");
+        const pSubText = [
+          rawNameHint,
+          ag.statusText,
+          engineLabel,
+          ag.model || "",
+          activeTimeText,
+        ].filter(Boolean).join(" · ");
+        const pSub = el("span", "topic-agent-panel-sub", pSubText);
+        inlinePanelSubEl = pSub;
+        pTitle.append(pDot, pName, pSub);
+
+        const pControls = el("div", "topic-agent-panel-actions");
+        if (ag.hasLivePane) {
+          const modeGroup = el("div", "topic-agent-mode-group");
+          for (const [mk, mlbl] of [["log", "日志"], ["screen", "原屏"], ["detail", "详情"]]) {
+            const mb = el("button", "topic-agent-mode-btn" + (selectedAgentTab === mk ? " active" : ""), mlbl);
+            mb.type = "button";
+            mb.dataset.mode = mk;
+            mb.addEventListener("click", () => {
+              if (selectedAgentTab === mk) return;
+              const cur = topicAgentsList.find((x) => x.name === ag.name) || ag;
+              openInlineAgentOutput(cur, mk);
+            });
+            modeGroup.append(mb);
+          }
+          pControls.append(modeGroup);
+        }
+
+        const refreshBtn = el("button", "topic-agent-act-btn", "刷新");
+        refreshBtn.type = "button";
+        refreshBtn.dataset.action = "refresh";
+        refreshBtn.title = "立即刷新 Agent 输出";
+
+        const bottomBtn = el("button", "topic-agent-act-btn topic-agent-bottom-btn hidden", "回到底部");
+        bottomBtn.type = "button";
+        bottomBtn.dataset.action = "bottom";
+        bottomBtn.hidden = true;
+        bottomBtn.title = "滚动到最新输出并恢复自动跟随";
+        inlineBottomBtn = bottomBtn;
+
+        const fullBtn = el("button", "topic-agent-act-btn", "完整");
+        fullBtn.type = "button";
+        fullBtn.dataset.action = "full";
+        fullBtn.title = "打开完整 Agent 视图（支持追问、审批与停机）";
+        fullBtn.addEventListener("click", () => {
+          open("agent", ag.name, { tab: selectedAgentTab, backTopic: pen.key });
+        });
+
+        const closePanelBtn = el("button", "topic-agent-act-btn topic-agent-close-btn", "×");
+        closePanelBtn.type = "button";
+        closePanelBtn.dataset.action = "close";
+        closePanelBtn.title = "收起 Agent 输出";
+        closePanelBtn.setAttribute("aria-label", "收起 Agent 输出");
+        closePanelBtn.addEventListener("click", () => collapseInlineAgentOutput());
+
+        pControls.append(bottomBtn, refreshBtn, fullBtn, closePanelBtn);
+        pHead.append(pTitle, pControls);
+        agentPanel.append(pHead);
+
+        const metaBar = el("div", "topic-agent-term-meta");
+        const streamSt = el("span", "topic-agent-stream-status",
+          selectedAgentTab === "detail"
+            ? (ag.isEnded ? "已结束 · 最近汇报" : "任务与最新汇报")
+            : (ag.hasLivePane ? "正在连接实时输出…" : "该 Agent 无活跃终端"));
+        const followSt = el("span", "topic-agent-follow-status", selectedAgentTab === "detail" ? "" : "自动滚底：开");
+        inlineStreamStatusEl = streamSt;
+        inlineAutoFollowEl = selectedAgentTab === "detail" ? null : followSt;
+        metaBar.append(streamSt, followSt);
+        agentPanel.append(metaBar);
+
+        if (selectedAgentTab === "detail" || !ag.hasLivePane) {
+          inlineTermEl = null;
+          const detailBox = el("div", "topic-agent-detail-box");
+          agentPanel.append(detailBox);
+          loadInlineAgentDetail(ag, detailBox, seq);
+          refreshBtn.addEventListener("click", () => {
+            const cur = topicAgentsList.find((x) => x.name === ag.name) || ag;
+            loadInlineAgentDetail(cur, detailBox, inlineReqSeq);
+          });
+        } else {
+          const mode = selectedAgentTab === "screen" ? "screen" : "log";
+          const term = el("pre", "term-box topic-agent-term-box", "正在加载 Agent 输出…");
+          term.setAttribute("tabindex", "0");
+          term.setAttribute("aria-label", `${ag.label || ag.name} 运行输出`);
+          inlineTermEl = term;
+          agentPanel.append(term);
+
+          term.addEventListener("scroll", () => {
+            const atBottom = (term.scrollHeight - term.scrollTop - term.clientHeight) < 28;
+            if (atBottom !== inlineFollowBottom) {
+              inlineFollowBottom = atBottom;
+              syncInlineFollowUI();
+            }
+          });
+
+          bottomBtn.addEventListener("click", () => {
+            inlineFollowBottom = true;
+            term.scrollTop = term.scrollHeight;
+            syncInlineFollowUI();
+          });
+
+          const fetchSnapshotOnce = (fromManualRefresh) => {
+            if (!actions || typeof actions.fetchWorkerScreen !== "function") return;
+            const src = mode === "screen" ? "visible" : "recent-unwrapped";
+            actions.fetchWorkerScreen(ag.name, { source: src, lines: 160 }).then((txt) => {
+              if (seq !== inlineReqSeq || selectedAgentName !== ag.name) return;
+              if (typeof txt === "string" && (txt.trim() || fromManualRefresh)) {
+                renderInlineTermContent(term, txt, mode);
+              } else if (!txt.trim() && term.textContent === "正在加载 Agent 输出…") {
+                term.textContent = "等待 Agent 输出…";
+              }
+            }).catch((err) => {
+              if (seq !== inlineReqSeq || selectedAgentName !== ag.name) return;
+              if (err && (err.status === 409 || err.status === 404)) {
+                stopInlineAgentStream();
+                streamSt.textContent = "Agent 已结束，已切换为最近汇报";
+                const detailFallback = el("div", "topic-agent-detail-box");
+                term.replaceWith(detailFallback);
+                inlineTermEl = null;
+                loadInlineAgentDetail({ ...ag, isEnded: true, hasLivePane: false }, detailFallback, seq);
+              } else if (fromManualRefresh) {
+                streamSt.textContent = err?.message || "刷新失败，请稍后重试";
+              }
+            });
+          };
+
+          refreshBtn.addEventListener("click", () => fetchSnapshotOnce(true));
+          fetchSnapshotOnce(false);
+
+          if (typeof EventSource === "function" && ag.paneId) {
+            try {
+              inlinePaneEs = new EventSource(`../../api/panes/${encodeURIComponent(ag.paneId)}/stream?mode=${mode}`);
+              inlinePaneEs.addEventListener("open", () => {
+                if (seq !== inlineReqSeq) return;
+                if (inlinePollTimer) { clearInterval(inlinePollTimer); inlinePollTimer = null; }
+                streamSt.textContent = mode === "screen" ? "● 终端原屏实时流" : "● 实时输出中";
+              });
+              inlinePaneEs.addEventListener("frame", (ev) => {
+                if (seq !== inlineReqSeq) return;
+                try {
+                  const frame = JSON.parse(ev.data);
+                  renderInlineTermContent(term, frame?.text || "", mode);
+                } catch (_) {}
+              });
+              inlinePaneEs.addEventListener("gone", () => {
+                if (seq !== inlineReqSeq) return;
+                stopInlineAgentStream();
+                streamSt.textContent = "Agent 运行已结束";
+              });
+              inlinePaneEs.addEventListener("error", () => {
+                if (seq !== inlineReqSeq) return;
+                streamSt.textContent = "实时流重连中（定时刷新兜底）";
+                startInlineFallbackPoll(ag, mode, seq);
+              });
+            } catch (_) {
+              streamSt.textContent = "定时刷新中";
+              startInlineFallbackPoll(ag, mode, seq);
+            }
+          } else {
+            streamSt.textContent = "定时刷新中";
+            startInlineFallbackPoll(ag, mode, seq);
+          }
+        }
+
+        renderTopicAgentsStrip(topicAgentsList, { force: true });
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
+      }
+
+      function collapseInlineAgentOutput(opts) {
+        inlineReqSeq += 1;
+        stopInlineAgentStream();
+        selectedAgentName = "";
+        inlineTermEl = null;
+        inlineStreamStatusEl = null;
+        inlineAutoFollowEl = null;
+        inlineBottomBtn = null;
+        inlinePanelDotEl = null;
+        inlinePanelSubEl = null;
+        inlinePanelWasLive = false;
+        agentPanel.hidden = true;
+        agentPanel.classList.add("hidden");
+        agentPanel.replaceChildren();
+        delete agentPanel.dataset.agentName;
+        if (!opts || !opts.skipStripRerender) {
+          renderTopicAgentsStrip(topicAgentsList, { force: true });
+        }
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(reposition);
+      }
+
+      function renderTopicAgentsStrip(agents, opts) {
+        const list = Array.isArray(agents) ? agents : [];
+        topicAgentsList = list;
+        if (!list.length) {
+          if (!agentsSection.hidden || lastAgentsStripSig !== "") {
+            collapseInlineAgentOutput({ skipStripRerender: true });
+            agentsExpanded = false;
+            syncAgentsExpandUI(0);
+            agentsSection.hidden = true;
+            agentsSection.classList.add("hidden");
+            if (resolvedAgentsSlot) {
+              resolvedAgentsSlot.hidden = true;
+              resolvedAgentsSlot.classList.add("hidden");
+            }
+            agentsSummaryEl.replaceChildren();
+            agentsStrip.replaceChildren();
+            lastAgentsStripSig = "";
+          }
+          return;
+        }
+        const sig = list.map((a) => `${a.name}:${a.label}:${a.engine?.label || ""}:${a.model || ""}:${a.dotStatus}:${a.statusText}:${a.isEnded ? 1 : 0}:${a.hasLivePane ? 1 : 0}`).join("|") + `#sel:${selectedAgentName}`;
+        if (!opts?.force && sig === lastAgentsStripSig && !agentsSection.hidden) return;
+        lastAgentsStripSig = sig;
+
+        if (resolvedAgentsSlot) {
+          resolvedAgentsSlot.hidden = false;
+          resolvedAgentsSlot.classList.remove("hidden");
+        }
+        agentsSection.hidden = false;
+        agentsSection.classList.remove("hidden");
+
+        // Update concise single-line status summary in header
+        let cntBlocked = 0;
+        let cntWorking = 0;
+        let cntWaiting = 0;
+        let cntEnded = 0;
+        for (const a of list) {
+          if (a.isEnded) cntEnded += 1;
+          else if (a.dotStatus === "blocked" || a.dotStatus === "error" || a.dotStatus === "retrying") cntBlocked += 1;
+          else if (a.dotStatus === "working") cntWorking += 1;
+          else if (a.dotStatus === "waiting") cntWaiting += 1;
+          else cntEnded += 1;
+        }
+        const hasLiveActive = cntBlocked > 0 || cntWorking > 0;
+        agentsSection.classList.toggle("has-live", hasLiveActive);
+        agentsSection.classList.toggle("has-attn", cntBlocked > 0);
+        const sumFrag = document.createDocumentFragment();
+        if (hasLiveActive) {
+          const liveDot = el("span", "dot " + (cntBlocked > 0 ? "blocked" : "working"));
+          liveDot.setAttribute("aria-hidden", "true");
+          sumFrag.appendChild(liveDot);
+        }
+        sumFrag.appendChild(el("span", "topic-agents-title", `关联 Agent · 共 ${list.length} 个`));
+        if (cntBlocked > 0) sumFrag.appendChild(el("span", "topic-agents-cnt is-attn", `待答 ${cntBlocked}`));
+        if (cntWorking > 0) sumFrag.appendChild(el("span", "topic-agents-cnt is-working", `运行中 ${cntWorking}`));
+        if (cntWaiting > 0) sumFrag.appendChild(el("span", "topic-agents-cnt is-waiting", `等待 ${cntWaiting}`));
+        if (cntEnded > 0) sumFrag.appendChild(el("span", "topic-agents-cnt is-ended", `已结束 ${cntEnded}`));
+        agentsSummaryEl.replaceChildren(sumFrag);
+
+        const frag = document.createDocumentFragment();
+        for (const ag of list) {
+          const isSelected = selectedAgentName === ag.name;
+          const cls = [
+            "topic-agent-pill",
+            ag.isEnded ? "is-ended" : "",
+            ag.dotStatus === "error" ? "is-error" : "",
+            ag.dotStatus === "retrying" || ag.dotStatus === "blocked" ? "is-retrying" : "",
+            isSelected ? "is-selected" : "",
+          ].filter(Boolean).join(" ");
+          const btn = el("button", cls);
+          btn.type = "button";
+          btn.dataset.agentName = ag.name;
+          btn.dataset.agentStatus = ag.dotStatus;
+          btn.setAttribute("aria-expanded", isSelected ? "true" : "false");
+          const engineLabel = (ag.engine?.label && ag.engine.label !== "其他") ? ag.engine.label : "";
+          const modelShort = String(ag.model || "").trim();
+          const engineModelText = engineLabel && modelShort
+            ? `${engineLabel}/${modelShort}`
+            : (engineLabel || modelShort);
+          const tipParts = [ag.label || ag.name];
+          if (ag.label && ag.label !== ag.name) tipParts.push(ag.name);
+          if (engineModelText) tipParts.push(engineModelText);
+          tipParts.push(ag.statusText);
+          if (ag.lastActive && s && typeof s.formatDuration === "function") {
+            const ago = s.formatDuration(new Date(ag.lastActive).toISOString());
+            if (ago) tipParts.push(`${ago}前`);
+          }
+          if (ag.lastError) tipParts.push(ag.lastError);
+          else if (ag.task) tipParts.push(String(ag.task).slice(0, 80));
+          btn.title = tipParts.join(" · ");
+
+          const dot = el("span", "dot " + ag.dotStatus);
+          dot.setAttribute("aria-hidden", "true");
+          const nameSpan = el("span", "topic-agent-name", ag.label || ag.name);
+          btn.append(dot, nameSpan);
+          if (engineModelText) {
+            btn.append(el("span", "topic-agent-meta", engineModelText));
+          }
+          const stSpan = el("span", "topic-agent-st", ag.statusText);
+          btn.append(stSpan);
+          btn.addEventListener("click", () => {
+            if (selectedAgentName === ag.name) {
+              collapseInlineAgentOutput();
+            } else {
+              const latest = topicAgentsList.find((x) => x.name === ag.name) || ag;
+              openInlineAgentOutput(latest);
+            }
+          });
+          frag.appendChild(btn);
+        }
+        const prevStripScrollTop = agentsStrip.scrollTop;
+        agentsStrip.replaceChildren(frag);
+        agentsStrip.scrollTop = prevStripScrollTop;
+        syncAgentsExpandUI(list.length);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            if (!agentsSection.hidden) syncAgentsExpandUI(topicAgentsList.length);
+          });
+        }
+      }
+
+      function syncTopicAgents(curPen) {
+        const nextList = collectTopicAgents(curPen);
+        renderTopicAgentsStrip(nextList);
+        if (selectedAgentName) {
+          const curAg = nextList.find((x) => x.name === selectedAgentName);
+          if (!curAg) {
+            collapseInlineAgentOutput();
+          } else {
+            if (inlinePanelDotEl) inlinePanelDotEl.className = "dot " + curAg.dotStatus;
+            if (inlinePanelSubEl) {
+              const curEngine = (curAg.engine?.label && curAg.engine.label !== "其他") ? curAg.engine.label : "";
+              const curRawName = (curAg.label && curAg.label !== curAg.name) ? curAg.name : "";
+              const curActiveTime = !curAg.isEnded
+                ? (curAg.uptime || "")
+                : (curAg.lastActive && s && typeof s.formatDuration === "function" ? s.formatDuration(new Date(curAg.lastActive).toISOString()) + "前" : "");
+              inlinePanelSubEl.textContent = [
+                curRawName,
+                curAg.statusText,
+                curEngine,
+                curAg.model || "",
+                curActiveTime,
+              ].filter(Boolean).join(" · ");
+            }
+            if (inlinePanelWasLive && !curAg.hasLivePane) {
+              inlinePanelWasLive = false;
+              stopInlineAgentStream();
+              if (inlineStreamStatusEl) inlineStreamStatusEl.textContent = "Agent 运行已结束";
+            }
+          }
+        }
+      }
+
+      renderTopicAgentsStrip(topicAgentsList, { force: true });
 
       // 3. Main View: Topic Conversation (oldest -> newest at bottom, incremental DOM diff preserving decoded images!)
       const historyBar = el("div", "history-load-bar hidden");
@@ -4465,7 +5997,18 @@
       const entries = Array.isArray(pen.entries) ? pen.entries : [];
       const initialPendingMap = activePendingMap(pen);
       const initialPendingIds = new Set(initialPendingMap.keys());
-      const shownEntries = selectShownTopicEntries(entries, initialPendingIds, TOPIC_INITIAL_VISIBLE_LIMIT, sessionResolvedIds);
+      const pinnedLocateIds = new Set();
+      const initialLocateId = String((currentView && currentView.id === penKey && currentView.opts && currentView.opts.locateEntryId) || "").trim();
+      if (initialLocateId) pinnedLocateIds.add(initialLocateId);
+      const initialKeepIds = new Set([...sessionResolvedIds, ...pinnedLocateIds]);
+      const hideActivityInit = isHideDrawerActivityEnabled();
+      const visibleEntriesInit = filterTopicEntriesForDisplay(entries, {
+        hideActivity: hideActivityInit,
+        pendingIds: initialPendingIds,
+        keepIds: pinnedLocateIds,
+      });
+      const hiddenActivityCountInit = Math.max(0, entries.length - visibleEntriesInit.length);
+      const shownEntries = selectShownTopicEntries(visibleEntriesInit, initialPendingIds, TOPIC_INITIAL_VISIBLE_LIMIT, initialKeepIds);
       const renderedEntryKeys = [];
       const highlightUnreadIds = currentView && currentView.opts && currentView.opts.highlightUnreadIds instanceof Set
         ? currentView.opts.highlightUnreadIds
@@ -4488,6 +6031,10 @@
           renderedEntryKeys.push(node.dataset.entryKey);
           feed.append(node);
         });
+      } else if (hideActivityInit && hiddenActivityCountInit > 0) {
+        const hint = el("div", "card-meta chat-msg-activity-hidden-hint", `已隐藏 ${hiddenActivityCountInit} 条动态记录（可在右上角 ⚙ 设置中关闭「抽屉里隐藏动态」恢复显示）`);
+        hint.dataset.entryKey = "__activity_hidden__";
+        feed.append(hint);
       } else if (pen.latestSummary || pen.preview) {
         const msg = el("div", "chat-msg");
         msg.dataset.entryKey = "__preview__";
@@ -4665,10 +6212,15 @@
 
       function resolveHistoryStatus(curPen) {
         const curEntries = Array.isArray(curPen?.entries) ? curPen.entries : [];
+        const pIds = activePendingSet(curPen);
+        const visibleEntries = filterTopicEntriesForDisplay(curEntries, {
+          hideActivity: isHideDrawerActivityEnabled(),
+          pendingIds: pIds,
+        });
         const shownCount = penDomState && penDomState.penKey === penKey
           ? penDomState.renderedEntryKeys.length
           : renderedEntryKeys.length;
-        const bufferedOlderCount = Math.max(0, curEntries.length - shownCount);
+        const bufferedOlderCount = Math.max(0, visibleEntries.length - shownCount);
         const histState = (store && typeof store.getTopicHistoryState === "function")
           ? store.getTopicHistoryState(penKey)
           : null;
@@ -4852,16 +6404,21 @@
       const pendingSig = buildPendingSig(pen);
       const pendingCardIds = new Set([...(pen.attentionCards || []), ...(pen.reviewCards || [])].map((c) => String(c.id || "")));
       const initialLatestId = entries.length ? String(entries[entries.length - 1]?.id || entries[entries.length - 1]?.at || "") : "";
-      const initialDisplayed = extractDisplayedTopicCursor(pen, shownEntries);
+      const initialDisplayed = extractDisplayedTopicCursor(pen, hideActivityInit ? entries : shownEntries);
       penDomState = {
         penKey,
         stateBadge,
+        manualReadBtn,
+        zenBtn,
+        syncTopicZenBtn,
         historyBar,
         feed,
         pendingWrap,
         pendingFloatBar,
         sessionResolvedIds,
+        pinnedLocateIds,
         renderedEntryKeys,
+        lastHideActivity: hideActivityInit,
         pendingSig,
         pendingCardIds,
         visibleLimit: TOPIC_INITIAL_VISIBLE_LIMIT,
@@ -4875,7 +6432,7 @@
         historyLoading: false,
         historyError: "",
         pendingPrependAnchor: null,
-        stickToBottom: true,
+        stickToBottom: !initialLocateId,
         lastSubText: subParts.join(" · "),
         lastStateCls: "badge " + (pen.state || ""),
         lastStateLbl: pen.stateLabel || "近期活跃",
@@ -4887,6 +6444,7 @@
         buildTopicPendingCards,
         syncPendingFloatBar,
         syncHistoryBar,
+        syncTopicAgents,
         loadOlderHistory,
         scheduleAutoLoadOlder,
         onScrollEnd: () => {
@@ -4899,6 +6457,7 @@
         cleanupPendingFloat: () => {
           clearPendingFloatTimer();
           clearAutoLoadOlderTimer();
+          cleanupTopicAgentViewer();
           locatingEntryId = "";
           locatingUntil = 0;
         },
@@ -5167,15 +6726,55 @@
           }
           const trustedEv = ev.isTrusted ? ev : { isTrusted: true };
           const sentQuote = activeReplyQuote ? { ...activeReplyQuote } : null;
-          await actions.whistleSay(trustedEv, {
+          const isFreeNewTopic = Boolean(pen.isFreePasture);
+          const wasZenAtFreeSubmit = isFreeNewTopic && Boolean(store && typeof store.getZenMode === "function" && store.getZenMode());
+          const knownTopicsBeforeFree = (wasZenAtFreeSubmit && store && typeof store.snapshotKnownTopicKeys === "function")
+            ? store.snapshotKnownTopicKeys()
+            : null;
+          const freeSubmitStartedAtMs = Date.now();
+          const freeClientMsgId = wasZenAtFreeSubmit
+            ? ((actions && typeof actions.newClientMsgId === "function")
+              ? actions.newClientMsgId("whistle")
+              : `pasture_whistle_${freeSubmitStartedAtMs.toString(36)}_${Math.random().toString(16).slice(2, 10)}`)
+            : "";
+          const sentRes = await actions.whistleSay(trustedEv, {
             text: textVal,
             files: readyFiles,
             topic: pen.isFreePasture ? "" : pen.title,
+            ...(freeClientMsgId ? { clientMsgId: freeClientMsgId } : {}),
             ...(sentQuote ? {
               re: sentQuote.entry,
               ...(sentQuote.excerpt && sentQuote.text ? { quoteText: sentQuote.text } : {}),
             } : {}),
           });
+          if (wasZenAtFreeSubmit && store && typeof store.registerZenTopicCreation === "function") {
+            store.registerZenTopicCreation({
+              explicitTopic: "",
+              clientMsgId: freeClientMsgId,
+              sentRes,
+              text: textVal,
+              knownTopicKeys: knownTopicsBeforeFree,
+              elapsedMs: Math.max(0, Date.now() - freeSubmitStartedAtMs),
+            });
+          }
+          const sentEntry = (sentRes && typeof sentRes === "object")
+            ? (sentRes.entry && typeof sentRes.entry === "object" ? sentRes.entry : sentRes)
+            : null;
+          const sentEntryId = sentEntry ? (sentEntry.id || sentEntry.entry_id || "") : "";
+          const sentEntryNum = s && typeof s.entryIdNum === "function" ? s.entryIdNum(sentEntryId) : 0;
+          const sentAtMs = Math.max(Date.now(), sentEntry && sentEntry.at ? (Date.parse(sentEntry.at) || 0) : 0);
+          clearOpenUnreadHighlights();
+          if (penDomState && penDomState.penKey === pen.key) {
+            penDomState.lastDisplayedEntryNum = Math.max(Number(penDomState.lastDisplayedEntryNum || 0), sentEntryNum);
+            penDomState.lastDisplayedMsgMs = Math.max(Number(penDomState.lastDisplayedMsgMs || 0), sentAtMs);
+          }
+          if (isAutoMarkReadEnabled()) {
+            cancelOpenReadSyncTimer();
+            syncOpenTopicReadNow(pen.key, {
+              maxEntryNum: Math.max(Number(penDomState && penDomState.penKey === pen.key ? penDomState.lastDisplayedEntryNum : 0), sentEntryNum),
+              readMs: Math.max(Number(penDomState && penDomState.penKey === pen.key ? penDomState.lastDisplayedMsgMs : 0), sentAtMs),
+            });
+          }
           replyInput.value = "";
           autoResizeReply();
           clearReplyQuote({ reposition: false });
@@ -5187,6 +6786,15 @@
           replyHint.textContent = `已发送，${getSkinCopy().unit}即将更新进展。`;
           if (typeof onFocusTopic === "function" && !pen.isFreePasture) onFocusTopic(pen.key);
           // Silent submit: do not trigger whistleRally / disturb other resting sheep
+          if (
+            isAutoCloseDrawerAfterActionEnabled()
+            && currentView
+            && (currentView.type === "topic" || currentView.type === "pen")
+            && currentView.id === pen.key
+          ) {
+            toast("已发送");
+            close();
+          }
         } catch (err) {
           replyHint.textContent = err.message || "发送失败";
           toast(err.message || "发送失败", true);
@@ -6508,53 +8116,91 @@
       penDomState.lastTotalEntries = msgEntries.length;
       if (nextLatestKey) penDomState.lastLatestEntryKey = nextLatestKey;
 
+      if (penDomState.manualReadBtn) {
+        const showManualRead = Boolean(!isAutoMarkReadEnabled() && pen.hasUnread);
+        penDomState.manualReadBtn.hidden = !showManualRead;
+        penDomState.manualReadBtn.classList.toggle("hidden", !showManualRead);
+      }
+      if (typeof penDomState.syncTopicZenBtn === "function") {
+        penDomState.syncTopicZenBtn();
+      }
+
       const curPendingMap = penDomState.activePendingMap(pen);
       const curPendingIds = new Set(curPendingMap.keys());
       const curLimit = Number(penDomState.visibleLimit) || TOPIC_INITIAL_VISIBLE_LIMIT;
-      const shownEntries = selectShownTopicEntries(msgEntries, curPendingIds, curLimit, penDomState.sessionResolvedIds);
+      const hideActivityNow = isHideDrawerActivityEnabled();
+      const curPinnedLocate = penDomState.pinnedLocateIds instanceof Set ? penDomState.pinnedLocateIds : null;
+      const curKeepIds = curPinnedLocate && curPinnedLocate.size
+        ? new Set([...(penDomState.sessionResolvedIds || []), ...curPinnedLocate])
+        : penDomState.sessionResolvedIds;
+      const visibleEntries = filterTopicEntriesForDisplay(msgEntries, {
+        hideActivity: hideActivityNow,
+        pendingIds: curPendingIds,
+        keepIds: curPinnedLocate,
+      });
+      const hiddenActivityCount = Math.max(0, msgEntries.length - visibleEntries.length);
+      const shownEntries = selectShownTopicEntries(visibleEntries, curPendingIds, curLimit, curKeepIds);
       const nextKeys = shownEntries.map((e, idx) => penDomState.buildEntryKey(e, idx, msgEntries, curPendingIds, curPendingMap));
+      const hideModeChanged = Boolean(penDomState.lastHideActivity) !== hideActivityNow;
+      penDomState.lastHideActivity = hideActivityNow;
       const keysChanged =
+        hideModeChanged ||
         nextKeys.length !== penDomState.renderedEntryKeys.length ||
         nextKeys.some((k, i) => k !== penDomState.renderedEntryKeys[i]);
       let appendedNew = false;
 
-      if (keysChanged && shownEntries.length > 0) {
-        const existingMap = new Map();
-        for (const child of Array.from(penDomState.feed.children)) {
-          if (child.dataset && child.dataset.entryKey) {
-            existingMap.set(child.dataset.entryKey, child);
+      if (keysChanged) {
+        if (shownEntries.length > 0) {
+          const existingMap = new Map();
+          for (const child of Array.from(penDomState.feed.children)) {
+            if (child.dataset && child.dataset.entryKey) {
+              existingMap.set(child.dataset.entryKey, child);
+            }
           }
+          const highlightUnreadIds = currentView && currentView.opts && currentView.opts.highlightUnreadIds instanceof Set
+            ? currentView.opts.highlightUnreadIds
+            : null;
+          // Rebuild feed children in exact chronological order while reusing existing DOM nodes (0 image re-decode & 0 inline-input teardown!)
+          const frag = document.createDocumentFragment();
+          let insertedUnreadDivider = false;
+          shownEntries.forEach((e, idx) => {
+            const k = nextKeys[idx];
+            const eid = String(e.id || `${e.at}:${e.text}`);
+            const isUnread = Boolean(highlightUnreadIds && (highlightUnreadIds.has(eid) || highlightUnreadIds.has(k)));
+            if (isUnread && !insertedUnreadDivider) {
+              insertedUnreadDivider = true;
+              const div = el("div", "unread-divider");
+              div.append(el("span", "", "以下为新消息"));
+              frag.appendChild(div);
+            }
+            let node = existingMap.get(k);
+            if (!node) {
+              node = penDomState.buildChatMsgNode(e, idx, curPetName, msgEntries, curPendingIds, curPendingMap);
+              if (isUnread) node.classList.add("msg-unread-pulse");
+              appendedNew = true;
+            }
+            frag.appendChild(node);
+          });
+          penDomState.feed.replaceChildren(frag);
+          penDomState.renderedEntryKeys = nextKeys;
+        } else if (hideActivityNow && hiddenActivityCount > 0) {
+          const hint = el("div", "card-meta chat-msg-activity-hidden-hint", `已隐藏 ${hiddenActivityCount} 条动态记录（可在右上角 ⚙ 设置中关闭「抽屉里隐藏动态」恢复显示）`);
+          hint.dataset.entryKey = "__activity_hidden__";
+          penDomState.feed.replaceChildren(hint);
+          penDomState.renderedEntryKeys = [];
+        } else if (hideModeChanged && msgEntries.length === 0) {
+          const emp = el("div", "card-meta", "暂无最新对话摘录，可在下方直接向该话题发送回复。");
+          emp.dataset.entryKey = "__empty__";
+          penDomState.feed.replaceChildren(emp);
+          penDomState.renderedEntryKeys = [];
         }
-        const highlightUnreadIds = currentView && currentView.opts && currentView.opts.highlightUnreadIds instanceof Set
-          ? currentView.opts.highlightUnreadIds
-          : null;
-        // Rebuild feed children in exact chronological order while reusing existing DOM nodes (0 image re-decode & 0 inline-input teardown!)
-        const frag = document.createDocumentFragment();
-        let insertedUnreadDivider = false;
-        shownEntries.forEach((e, idx) => {
-          const k = nextKeys[idx];
-          const eid = String(e.id || `${e.at}:${e.text}`);
-          const isUnread = Boolean(highlightUnreadIds && (highlightUnreadIds.has(eid) || highlightUnreadIds.has(k)));
-          if (isUnread && !insertedUnreadDivider) {
-            insertedUnreadDivider = true;
-            const div = el("div", "unread-divider");
-            div.append(el("span", "", "以下为新消息"));
-            frag.appendChild(div);
-          }
-          let node = existingMap.get(k);
-          if (!node) {
-            node = penDomState.buildChatMsgNode(e, idx, curPetName, msgEntries, curPendingIds, curPendingMap);
-            if (isUnread) node.classList.add("msg-unread-pulse");
-            appendedNew = true;
-          }
-          frag.appendChild(node);
-        });
-        penDomState.feed.replaceChildren(frag);
-        penDomState.renderedEntryKeys = nextKeys;
       }
 
       if (typeof penDomState.syncHistoryBar === "function") {
         penDomState.syncHistoryBar(pen);
+      }
+      if (typeof penDomState.syncTopicAgents === "function") {
+        penDomState.syncTopicAgents(pen);
       }
 
       // Compensate scrollTop by exact scrollHeight delta when prepending older history
@@ -6600,7 +8246,7 @@
         scrollBodyToBottom({ settle: true });
       }
       // Track latest displayed entry in the open drawer & auto-advance read_cursor (debounced) when viewing new arrivals
-      const displayedCursor = extractDisplayedTopicCursor(pen, shownEntries);
+      const displayedCursor = extractDisplayedTopicCursor(pen, hideActivityNow ? msgEntries : shownEntries);
       const prevDisplayedEn = Number(penDomState.lastDisplayedEntryNum || 0);
       const prevDisplayedMs = Number(penDomState.lastDisplayedMsgMs || 0);
       penDomState.lastDisplayedEntryNum = Math.max(prevDisplayedEn, displayedCursor.maxEntryNum);
@@ -6657,6 +8303,11 @@
       toggleWide,
       setPopoverWidth,
       scrollToBottom: () => scrollBodyToBottom({ settle: true }),
+      locateEntry: (entryId, locateOpts) => (
+        currentView && (currentView.type === "topic" || currentView.type === "pen")
+          ? locateTopicEntry(currentView.id, entryId, locateOpts)
+          : Promise.resolve(false)
+      ),
       loadOlderHistory: () => (penDomState && typeof penDomState.loadOlderHistory === "function" ? penDomState.loadOlderHistory({ fromApi: true }) : Promise.resolve(false)),
       isWide: () => {
         const { viewW } = getStageMetrics();
@@ -6679,11 +8330,21 @@
       isLightboxOpen: () => Boolean(lightboxEl && lightboxEl.classList.contains("open")),
       isOpen: () => Boolean(currentView),
       getAnchor: () => currentAnchor ? { ...currentAnchor } : null,
+      getCustomPosition: () => customPosition ? { ...customPosition } : null,
+      resetPosition: () => reposition({ resetCustomPosition: true }),
       getReplyQuote: () => activeReplyQuote ? { ...activeReplyQuote } : null,
       setReplyQuote: (target, opts) => setReplyQuote(target, opts),
       clearReplyQuote: (opts) => clearReplyQuote(opts),
       hasOpenSelectionQuote: () => isSelectionQuoteOpen(),
       dismissSelectionQuote: () => dismissSelectionQuote(),
+      applySettings() {
+        if (!currentView) return;
+        const model = store.getModel();
+        if (!model) return;
+        if (currentView.type === "topic" || currentView.type === "pen") {
+          updatePenIncremental(model, currentView.id);
+        }
+      },
       refreshIfOpen() {
         if (!currentView) return;
         const model = store.getModel();
@@ -6760,9 +8421,17 @@
     POPOVER_DEFAULT_WIDTH,
     POPOVER_MIN_WIDTH,
     POPOVER_WIDE_TARGET,
+    POPOVER_DRAG_THRESHOLD_PX,
+    POPOVER_DRAG_EXCLUDE_SEL,
+    clampPopoverPosition,
+    computePopoverDragPosition,
+    isPopoverDragExcludedTarget,
     SEL_QUOTE_MAX_RUNES,
     SEL_QUOTE_MIN_RUNES,
     SEL_EXCLUDE_SEL,
+    plainLine,
+    canQuoteMessageEntry,
+    formatWholeReplyQuoteText,
     cleanSelectionQuoteText,
     formatExcerptQuotes,
     effectiveRangeBoundaryNode,
@@ -6782,12 +8451,17 @@
     shouldShowQuotaPoolDetails,
     resolveEntryDecision,
     buildDecisionReceiptEl,
+    isDrawerActivityEntry,
+    filterTopicEntriesForDisplay,
     selectShownTopicEntries,
     computePendingFloatState,
     resolvePendingCardContent,
     buildArchiveTopicPen,
     resolveWhistlePetControlMode,
     resolveSkinTopicUnitLabel,
+    stripAnsiAndControl,
+    renderAnsiToNode,
+    collectTopicAgents,
     createDrawer,
   });
   global.ColliePastureDrawer = api;

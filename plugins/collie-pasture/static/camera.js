@@ -12,6 +12,8 @@
   const DEFAULT_FOCUS_Y_RATIO = 0.615;
   const DEFAULT_MIN_SCALE = 0.25;
   const DEFAULT_MAX_SCALE = 2.4;
+  const VALID_ZOOM_MODES = new Set(["comfort", "panorama", "close"]);
+  const CLOSE_ZOOM_FACTOR = 1.22;
 
   function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
@@ -40,13 +42,22 @@
       // Extension point: smooth followTarget ({ x, y } or () => ({ x, y }))
       followTarget: null,
       followOpts: { lerp: 5.5, deadzone: 24, lockScale: null },
+      defaultZoomMode: VALID_ZOOM_MODES.has(String(cfg.defaultZoomMode || "")) ? String(cfg.defaultZoomMode) : "comfort",
       initialized: false,
     };
 
-    function computeMinZoomScale() {
+    function computeCoverScale() {
       const sx = state.viewW / Math.max(1, state.worldW);
       const sy = state.viewH / Math.max(1, state.worldH);
-      return Math.max(state.minScale, Math.min(sx, sy));
+      return Math.max(sx, sy);
+    }
+
+    function computeMinZoomScale() {
+      return Math.max(state.minScale, computeCoverScale());
+    }
+
+    function computeMaxZoomScale() {
+      return Math.max(state.maxScale, computeMinZoomScale());
     }
 
     function isExpandedWorld() {
@@ -59,26 +70,21 @@
      * while the 2x map extends beyond the viewport for panning/minimap exploration.
      */
     function computeDefaultScale() {
+      const minS = computeMinZoomScale();
+      const maxS = computeMaxZoomScale();
+      const worldCover = computeCoverScale();
+      if (!isExpandedWorld()) {
+        return clamp(worldCover, minS, maxS);
+      }
       const refSx = state.viewW / REF_VIEW_W;
       const refSy = state.viewH / REF_VIEW_H;
       const refContain = Math.min(refSx, refSy);
       const refCover = Math.max(refSx, refSy);
       const refScale = refCover <= refContain * 1.18 ? refCover : refContain * 1.06;
-      if (!isExpandedWorld()) {
-        const sx = state.viewW / Math.max(1, state.worldW);
-        const sy = state.viewH / Math.max(1, state.worldH);
-        const contain = Math.min(sx, sy);
-        const cover = Math.max(sx, sy);
-        return clamp(cover <= contain * 1.18 ? cover : contain * 1.06, computeMinZoomScale(), state.maxScale);
-      }
-      const worldCover = Math.max(
-        state.viewW / Math.max(1, state.worldW),
-        state.viewH / Math.max(1, state.worldH)
-      );
       return clamp(
         Math.max(worldCover, clamp(refScale, COMFORT_SCALE_MIN, COMFORT_SCALE_MAX)),
-        computeMinZoomScale(),
-        state.maxScale
+        minS,
+        maxS
       );
     }
 
@@ -101,9 +107,25 @@
       return { tx: nextTx, ty: nextTy };
     }
 
+    function clampState() {
+      const minS = computeMinZoomScale();
+      const maxS = computeMaxZoomScale();
+      state.targetScale = clamp(state.targetScale, minS, maxS);
+      state.scale = clamp(state.scale, minS, maxS);
+      const clTarget = clampTranslation(state.targetTx, state.targetTy, state.targetScale);
+      state.targetTx = clTarget.tx;
+      state.targetTy = clTarget.ty;
+      const clCur = clampTranslation(state.tx, state.ty, state.scale);
+      state.tx = clCur.tx;
+      state.ty = clCur.ty;
+    }
+
     function setWorldSize(w, h) {
       state.worldW = Math.max(320, Number(w || WORLD_W));
       state.worldH = Math.max(200, Number(h || WORLD_H));
+      if (state.initialized) {
+        clampState();
+      }
     }
 
     function setViewport(w, h) {
@@ -115,28 +137,51 @@
         fitWorld(false);
         state.initialized = true;
       } else if (prevW !== state.viewW || prevH !== state.viewH) {
-        // Keep current world center anchored across resizes
+        // Keep current world center anchored across resizes while enforcing cover minScale
         const center = screenToWorld(prevW / 2, prevH / 2);
         const minS = computeMinZoomScale();
-        state.targetScale = clamp(state.targetScale, minS, state.maxScale);
-        state.scale = clamp(state.scale, minS, state.maxScale);
-        const cl = clampTranslation(
+        const maxS = computeMaxZoomScale();
+        state.targetScale = clamp(state.targetScale, minS, maxS);
+        state.scale = clamp(state.scale, minS, maxS);
+        const clTarget = clampTranslation(
           state.viewW / 2 - center.x * state.targetScale,
           state.viewH / 2 - center.y * state.targetScale,
           state.targetScale
         );
-        state.targetTx = state.tx = cl.tx;
-        state.targetTy = state.ty = cl.ty;
+        const clCur = state.scale === state.targetScale
+          ? clTarget
+          : clampTranslation(
+              state.viewW / 2 - center.x * state.scale,
+              state.viewH / 2 - center.y * state.scale,
+              state.scale
+            );
+        state.targetTx = clTarget.tx;
+        state.targetTy = clTarget.ty;
+        state.tx = clCur.tx;
+        state.ty = clCur.ty;
       }
     }
 
+    function setDefaultZoomMode(mode) {
+      const m = String(mode || "").trim().toLowerCase();
+      state.defaultZoomMode = VALID_ZOOM_MODES.has(m) ? m : "comfort";
+      return state.defaultZoomMode;
+    }
+
     /**
-     * Default landing & Space-reset view: 1:1 comfortable character scale centered on the active meadow courtyard.
-     * The 2784x1566 world extends naturally beyond the viewport for drag-pan, wheel zoom-out, and minimap navigation.
+     * Default landing & Space-reset view: respects configured defaultZoomMode
+     * ("comfort" = 1:1 character scale, "panorama" = full-world overview, "close" = 1.22x close-up).
      */
     function fitWorld(animate) {
+      if (state.defaultZoomMode === "panorama") {
+        fitPanorama(animate);
+        return;
+      }
       state.followTarget = null;
-      const s = computeDefaultScale();
+      const baseScale = computeDefaultScale();
+      const s = state.defaultZoomMode === "close"
+        ? clamp(baseScale * CLOSE_ZOOM_FACTOR, computeMinZoomScale(), computeMaxZoomScale())
+        : baseScale;
       const focusX = state.worldW * DEFAULT_FOCUS_X_RATIO;
       const focusY = state.worldH * (isExpandedWorld() ? DEFAULT_FOCUS_Y_RATIO : 0.5);
       const cl = clampTranslation(
@@ -155,15 +200,11 @@
     }
 
     /**
-     * Panoramic full-world framing (e.g., for mini-games that need the entire 2784x1566 arena visible at once).
+     * Panoramic full-world framing (widest borderless cover framing without exposing background bars).
      */
     function fitPanorama(animate) {
       state.followTarget = null;
-      const sx = state.viewW / state.worldW;
-      const sy = state.viewH / state.worldH;
-      const contain = Math.min(sx, sy);
-      const cover = Math.max(sx, sy);
-      const s = clamp(cover <= contain * 1.18 ? cover : contain * 1.06, computeMinZoomScale(), state.maxScale);
+      const s = clamp(computeCoverScale(), computeMinZoomScale(), computeMaxZoomScale());
       const cl = clampTranslation(
         (state.viewW - state.worldW * s) / 2,
         (state.viewH - state.worldH * s) / 2,
@@ -184,7 +225,7 @@
       const p = pad ?? 90;
       const sx = (state.viewW - p * 2) / Math.max(220, rw);
       const sy = (state.viewH - p * 2) / Math.max(180, rh);
-      const nextScale = clamp(Math.min(sx, sy, 1.35), computeMinZoomScale(), state.maxScale);
+      const nextScale = clamp(Math.min(sx, sy, 1.35), computeMinZoomScale(), computeMaxZoomScale());
       const cl = clampTranslation(
         state.viewW / 2 - (rx + rw / 2) * nextScale,
         state.viewH / 2 - (ry + rh / 2) * nextScale,
@@ -197,8 +238,8 @@
 
     function focusWorldPoint(wx, wy, desiredScale) {
       const nextScale = desiredScale
-        ? clamp(desiredScale, computeMinZoomScale(), state.maxScale)
-        : state.targetScale;
+        ? clamp(desiredScale, computeMinZoomScale(), computeMaxZoomScale())
+        : clamp(state.targetScale, computeMinZoomScale(), computeMaxZoomScale());
       const cl = clampTranslation(
         state.viewW / 2 - wx * nextScale,
         state.viewH / 2 - wy * nextScale,
@@ -213,7 +254,8 @@
       const px = screenCx ?? state.viewW / 2;
       const py = screenCy ?? state.viewH / 2;
       const minS = computeMinZoomScale();
-      const nextScale = clamp(state.targetScale * factor, minS, state.maxScale);
+      const maxS = computeMaxZoomScale();
+      const nextScale = clamp(state.targetScale * factor, minS, maxS);
       const wx = (px - state.targetTx) / state.targetScale;
       const wy = (py - state.targetTy) / state.targetScale;
       const cl = clampTranslation(px - wx * nextScale, py - wy * nextScale, nextScale);
@@ -235,7 +277,7 @@
         state.followOpts = {
           lerp: Number(opts.lerp || 5.5),
           deadzone: Number(opts.deadzone ?? 24),
-          lockScale: opts.scale ? clamp(opts.scale, state.minScale, state.maxScale) : null,
+          lockScale: opts.scale ? clamp(opts.scale, computeMinZoomScale(), computeMaxZoomScale()) : null,
         };
       }
     }
@@ -286,10 +328,12 @@
 
     function step(dt) {
       // Smoothly track followTarget when active (future walkable farmer / Collie follow mode)
+      const minS = computeMinZoomScale();
+      const maxS = computeMaxZoomScale();
       if (state.followTarget) {
         const pt = typeof state.followTarget === "function" ? state.followTarget() : state.followTarget;
         if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
-          const desiredScale = state.followOpts.lockScale || state.targetScale;
+          const desiredScale = clamp(state.followOpts.lockScale || state.targetScale, minS, maxS);
           const desiredTx = state.viewW / 2 - pt.x * desiredScale;
           const desiredTy = state.viewH / 2 - pt.y * desiredScale;
           const cl = clampTranslation(desiredTx, desiredTy, desiredScale);
@@ -304,14 +348,20 @@
 
       const speed = state.followTarget ? state.followOpts.lerp : 11.5;
       const alpha = 1 - Math.exp(-speed * Math.max(0.001, dt));
-      state.scale += (state.targetScale - state.scale) * alpha;
-      state.tx += (state.targetTx - state.tx) * alpha;
-      state.ty += (state.targetTy - state.ty) * alpha;
+      state.scale = clamp(state.scale + (state.targetScale - state.scale) * alpha, minS, maxS);
+      const clStep = clampTranslation(
+        state.tx + (state.targetTx - state.tx) * alpha,
+        state.ty + (state.targetTy - state.ty) * alpha,
+        state.scale
+      );
+      state.tx = clStep.tx;
+      state.ty = clStep.ty;
 
       if (!state.followTarget && isSettled()) {
-        state.scale = state.targetScale;
-        state.tx = state.targetTx;
-        state.ty = state.targetTy;
+        state.scale = clamp(state.targetScale, minS, maxS);
+        const clFinal = clampTranslation(state.targetTx, state.targetTy, state.scale);
+        state.tx = state.targetTx = clFinal.tx;
+        state.ty = state.targetTy = clFinal.ty;
         return true;
       }
       return false;
@@ -321,8 +371,13 @@
       state,
       setWorldSize,
       setViewport,
+      clampState,
+      setDefaultZoomMode,
+      getDefaultZoomMode: () => state.defaultZoomMode,
+      computeCoverScale,
       computeDefaultScale,
       computeMinZoomScale,
+      computeMaxZoomScale,
       fitWorld,
       resetCamera: fitWorld,
       fitPanorama,

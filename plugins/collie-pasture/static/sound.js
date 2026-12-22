@@ -13,6 +13,8 @@
   const STORAGE_KEY = "collie.pasture.sound";
   const BGM_STORAGE_KEY = "collie.pasture.bgm";
   const BGM_LOOP_STORAGE_KEY = "collie.pasture.bgmLoop";
+  const BGM_VOLUME_STORAGE_KEY = "collie.pasture.bgmVolume";
+  const SFX_VOLUME_STORAGE_KEY = "collie.pasture.sfxVolume";
   const BGM_LOOP_MODES = Object.freeze(["playlist", "single"]);
   const DEFAULT_BGM_LOOP_MODE = "playlist";
   const DEFAULT_BGM_VOLUME = 0.20;
@@ -457,6 +459,36 @@
       bgmLoopMode = DEFAULT_BGM_LOOP_MODE;
     }
 
+    let bgmVolumeScale = 1.0;
+    try {
+      if (storage) {
+        const rawBv = storage.getItem(BGM_VOLUME_STORAGE_KEY);
+        if (rawBv !== null && rawBv !== "") {
+          const n = Number(rawBv);
+          if (Number.isFinite(n)) {
+            bgmVolumeScale = clamp01(n > 1 ? n / 100 : n);
+          }
+        }
+      }
+    } catch (_) {
+      bgmVolumeScale = 1.0;
+    }
+
+    let sfxVolumeScale = 1.0;
+    try {
+      if (storage) {
+        const rawSv = storage.getItem(SFX_VOLUME_STORAGE_KEY);
+        if (rawSv !== null && rawSv !== "") {
+          const n = Number(rawSv);
+          if (Number.isFinite(n)) {
+            sfxVolumeScale = clamp01(n > 1 ? n / 100 : n);
+          }
+        }
+      }
+    } catch (_) {
+      sfxVolumeScale = 1.0;
+    }
+
     let activeSkinAudio = normalizeSkinAudio(cfg.skinAudio || null);
     let audioCtx = null;
     let noiseBuffer = null;
@@ -655,7 +687,8 @@
 
     function getEffectiveBgmVolume() {
       const base = clampBgmVolume(bgmTargetBaseVolume);
-      return bgmDucked ? clamp01(base * bgmDuckFactor) : base;
+      const scaled = clamp01(base * bgmVolumeScale);
+      return bgmDucked ? clamp01(scaled * bgmDuckFactor) : scaled;
     }
 
     function fadeOutAndPauseElement(el, durationMs, disposeAfter) {
@@ -1634,11 +1667,12 @@
 
     function playDecodedBuffer(ctx, buf, gainVal, sampleKey) {
       if (!ctx || !buf) return false;
+      if (sfxVolumeScale <= 0) return false;
       try {
         const src = ctx.createBufferSource();
         src.buffer = buf;
         const gain = ctx.createGain();
-        setVal(gain.gain, gainVal ?? 0.68, ctx.currentTime);
+        setVal(gain.gain, (gainVal ?? 0.68) * sfxVolumeScale, ctx.currentTime);
         src.connect(gain);
         gain.connect(ctx.destination);
         if (sampleKey === "sheep") {
@@ -1813,8 +1847,10 @@
       }
 
       const atk = Math.max(0.004, attack !== undefined ? attack : Math.min(0.022, dur * 0.22));
+      const scaledPeak = peakGain * sfxVolumeScale;
+      if (scaledPeak <= 0.0001) return false;
       setVal(gain.gain, 0.0001, startAt);
-      rampLin(gain.gain, peakGain, startAt + atk);
+      rampLin(gain.gain, scaledPeak, startAt + atk);
       rampExp(gain.gain, 0.0001, startAt + dur);
 
       if (filterType && filterFreq && typeof ctx.createBiquadFilter === "function") {
@@ -1871,8 +1907,10 @@
       const noise = ctx.createBufferSource();
       noise.buffer = nBuf;
       const gain = ctx.createGain();
+      const scaledPeak = peakGain * sfxVolumeScale;
+      if (scaledPeak <= 0.0001) return false;
       setVal(gain.gain, 0.0001, startAt);
-      rampLin(gain.gain, peakGain, startAt + Math.min(0.015, dur * 0.25));
+      rampLin(gain.gain, scaledPeak, startAt + Math.min(0.015, dur * 0.25));
       rampExp(gain.gain, 0.0001, startAt + dur);
 
       if (typeof ctx.createBiquadFilter === "function") {
@@ -1936,8 +1974,10 @@
         setVal(lp.frequency, 2400, now);
 
         const env = ctx.createGain();
+        const scaledSheepGain = 0.11 * sfxVolumeScale;
+        if (scaledSheepGain <= 0.0001) return false;
         setVal(env.gain, 0.0001, now);
-        rampLin(env.gain, 0.11, now + 0.045);
+        rampLin(env.gain, scaledSheepGain, now + 0.045);
         rampExp(env.gain, 0.0001, now + dur);
 
         osc.connect(f1);
@@ -1982,8 +2022,10 @@
           setVal(bodyFilter.frequency, b.formant, t0);
           setVal(bodyFilter.Q, 2.2, t0);
           const env = ctx.createGain();
+          const scaledBarkGain = b.gain * sfxVolumeScale;
+          if (scaledBarkGain <= 0.0001) continue;
           setVal(env.gain, 0.0001, t0);
-          rampLin(env.gain, b.gain, t0 + 0.014);
+          rampLin(env.gain, scaledBarkGain, t0 + 0.014);
           rampExp(env.gain, 0.0001, t0 + b.dur);
           osc.connect(bodyFilter);
           bodyFilter.connect(env);
@@ -1996,7 +2038,7 @@
             noise.buffer = nBuf;
             const nGain = ctx.createGain();
             setVal(nGain.gain, 0.0001, t0);
-            rampLin(nGain.gain, 0.05, t0 + 0.008);
+            rampLin(nGain.gain, Math.max(0.0002, 0.05 * sfxVolumeScale), t0 + 0.008);
             rampExp(nGain.gain, 0.0001, t0 + 0.042);
             noise.connect(nGain);
             nGain.connect(ctx.destination);
@@ -2704,6 +2746,42 @@
       return advanceBgmTrack(true);
     }
 
+    function getBgmVolumeScale() {
+      return bgmVolumeScale;
+    }
+
+    function setBgmVolumeScale(nextScale) {
+      const n = Number(nextScale);
+      const clamped = Number.isFinite(n) ? clamp01(n > 1 ? n / 100 : n) : 1.0;
+      bgmVolumeScale = Math.round(clamped * 1000) / 1000;
+      try {
+        if (storage) storage.setItem(BGM_VOLUME_STORAGE_KEY, String(bgmVolumeScale));
+      } catch (_) { /* ignore */ }
+      const eff = getEffectiveBgmVolume();
+      if (bgmEl && bgmPlaying) {
+        fadeAudioVolume(bgmEl, eff, Math.min(80, bgmFadeMs));
+      }
+      if (bgmSeamlessSession && !bgmSeamlessSession.disposed) {
+        rampBgmMasterGain(eff, Math.min(80, bgmFadeMs));
+      }
+      notifyBgmChange();
+      return bgmVolumeScale;
+    }
+
+    function getSfxVolume() {
+      return sfxVolumeScale;
+    }
+
+    function setSfxVolume(nextScale) {
+      const n = Number(nextScale);
+      const clamped = Number.isFinite(n) ? clamp01(n > 1 ? n / 100 : n) : 1.0;
+      sfxVolumeScale = Math.round(clamped * 1000) / 1000;
+      try {
+        if (storage) storage.setItem(SFX_VOLUME_STORAGE_KEY, String(sfxVolumeScale));
+      } catch (_) { /* ignore */ }
+      return sfxVolumeScale;
+    }
+
     function getBgmState() {
       const playlist = getActivePlaylist();
       return {
@@ -2711,6 +2789,8 @@
         available: playlist.length > 0,
         url: bgmUrl || (activeSkinAudio && activeSkinAudio.bgm ? activeSkinAudio.bgm : null),
         volume: activeSkinAudio ? activeSkinAudio.bgmVolume : DEFAULT_BGM_VOLUME,
+        volumeScale: bgmVolumeScale,
+        effectiveVolume: getEffectiveBgmVolume(),
         playing: bgmPlaying,
         ducked: bgmDucked,
         pendingUnlock: bgmPendingUnlock,
@@ -2742,6 +2822,10 @@
       getBgmLoopMode,
       setBgmLoopMode,
       toggleBgmLoopMode,
+      getBgmVolumeScale,
+      setBgmVolumeScale,
+      getSfxVolume,
+      setSfxVolume,
       hasBgm,
       getCurrentBgmTrack,
       nextBgmTrack,
@@ -2772,6 +2856,8 @@
     STORAGE_KEY,
     BGM_STORAGE_KEY,
     BGM_LOOP_STORAGE_KEY,
+    BGM_VOLUME_STORAGE_KEY,
+    SFX_VOLUME_STORAGE_KEY,
     BGM_LOOP_MODES,
     DEFAULT_BGM_LOOP_MODE,
     DEFAULT_BGM_VOLUME,

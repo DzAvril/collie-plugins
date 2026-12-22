@@ -273,16 +273,17 @@
 
   /**
    * Build the exact POST /api/super/say request body matching Collie native web composer.
-   * Supports plain text, uploaded attachments, topic anchoring, and selection-quote (`re` + `quote_text`).
+   * Supports plain text, uploaded attachments, topic anchoring, whole-message quote (`re`),
+   * and selection-quote (`re` + `quote_text`).
    */
-  function buildSayPayload({ text, files, topic, machine, kind, model, effort, re, quoteText, quote_text, clientMsgId } = {}) {
+  function buildSayPayload({ text, files, topic, machine, kind, model, effort, re, replyTo, reply_to, quoteText, quote_text, clientMsgId } = {}) {
     const finalText = formatMessageWithFiles(files, text);
     if (!finalText) throw new Error("请输入内容或添加图片附件");
     const body = {
       text: finalText,
       client_msg_id: clientMsgId || newClientMsgId("whistle"),
     };
-    const reId = String(re || "").trim();
+    const reId = String(re || replyTo || reply_to || "").trim();
     if (reId) {
       body.re = reId;
       const rawQuote = quote_text !== undefined ? quote_text : quoteText;
@@ -383,18 +384,36 @@
     return res.data;
   }
 
+  const WORKER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+  const WORKER_SCREEN_SOURCES = new Set(["visible", "recent-unwrapped", "recent", "detection"]);
+
+  function validateWorkerName(name) {
+    const clean = String(name || "").trim();
+    if (!clean || clean.includes("..") || !WORKER_NAME_RE.test(clean)) {
+      throw new Error("无效的 Agent 名称");
+    }
+    return clean;
+  }
+
   /** Read-only helper queries for drawers. */
   async function fetchWorkerDetail(name) {
-    const res = await hubFetch(`/super/worker/${encodeURIComponent(name)}`, { method: "GET" });
+    const clean = validateWorkerName(name);
+    const res = await hubFetch(`/super/worker/${encodeURIComponent(clean)}`, { method: "GET" });
     return res.data;
   }
 
-  async function fetchWorkerScreen(name) {
+  async function fetchWorkerScreen(name, opts) {
+    const clean = validateWorkerName(name);
+    const cfg = opts && typeof opts === "object" ? opts : {};
+    const rawSource = String(cfg.source || "recent-unwrapped").trim();
+    const source = WORKER_SCREEN_SOURCES.has(rawSource) ? rawSource : "recent-unwrapped";
+    const rawLines = Number(cfg.lines);
+    const lines = Number.isFinite(rawLines) ? Math.max(1, Math.min(400, Math.round(rawLines))) : 160;
     const res = await hubFetch(
-      `/super/show/${encodeURIComponent(name)}?screen=1&source=recent-unwrapped&lines=80`,
+      `/super/show/${encodeURIComponent(clean)}?screen=1&source=${encodeURIComponent(source)}&lines=${lines}`,
       { method: "GET" }
     );
-    return res.data;
+    return typeof res.data === "string" ? res.data : "";
   }
 
   async function fetchPaneAsk(paneId) {
@@ -550,18 +569,28 @@
     return res.data;
   }
 
+  const SEARCH_SCOPES = new Set(["chat", "topic", "worker", "memory", "file", "all"]);
+
   /**
    * Read-only full-database history search via Collie Hub native GET /api/super/search?q=...
-   * Supports caller AbortSignal for race-free debounced cancellation.
+   * Aligns with Collie native Cmd+K (supports optional scope=chat|topic|worker|memory|file|all,
+   * thread, cursor, limit, and caller AbortSignal for race-free debounced cancellation).
    */
   async function searchSuperHistory(query, opts) {
     const clean = String(query || "").trim();
-    if (!clean) {
-      return { query: "", results: [], total: 0, has_more: false, scope: "chat" };
-    }
     const cfg = opts || {};
+    const rawScope = String(cfg.scope || "").trim().toLowerCase();
+    const scope = rawScope && SEARCH_SCOPES.has(rawScope) ? rawScope : "";
+    if (!clean) {
+      return { query: "", results: [], total: 0, has_more: false, scope: scope || "chat" };
+    }
     const limit = Math.max(1, Math.min(50, Number(cfg.limit) || 50));
-    const qs = `?q=${encodeURIComponent(clean)}&limit=${limit}`;
+    let qs = `?q=${encodeURIComponent(clean)}&limit=${limit}`;
+    if (scope) qs += `&scope=${encodeURIComponent(scope)}`;
+    const thread = String(cfg.thread || "").trim();
+    if (thread) qs += `&thread=${encodeURIComponent(thread)}`;
+    const cursor = String(cfg.cursor || "").trim();
+    if (cursor) qs += `&cursor=${encodeURIComponent(cursor)}`;
     const res = await hubFetch(`/super/search${qs}`, {
       method: "GET",
       signal: cfg.signal,
@@ -569,7 +598,65 @@
     });
     return (res.data && typeof res.data === "object")
       ? res.data
-      : { query: clean, results: [], total: 0, has_more: false, scope: "chat" };
+      : { query: clean, results: [], total: 0, has_more: false, scope: scope || "chat" };
+  }
+
+  /**
+   * Parallel Collie native Cmd+K search across chat replies (default scope), topics (scope=topic),
+   * and Agents (scope=worker). Mirrors web/js/05a-collie-search.js runSuperSearch().
+   */
+  async function searchCollieCmdK(query, opts) {
+    const clean = String(query || "").trim();
+    if (!clean) {
+      return {
+        query: "",
+        chat: { query: "", results: [], total: 0, has_more: false, scope: "chat" },
+        topics: { query: "", results: [], total: 0, has_more: false, scope: "topic" },
+        workers: { query: "", results: [], total: 0, has_more: false, scope: "worker" },
+      };
+    }
+    const cfg = opts || {};
+    const signal = cfg.signal;
+    const timeoutMs = Number(cfg.timeoutMs) || 8000;
+    const chatLimit = Math.max(1, Math.min(50, Number(cfg.chatLimit) || 30));
+    const topicLimit = Math.max(1, Math.min(50, Number(cfg.topicLimit) || 15));
+    const workerLimit = Math.max(1, Math.min(50, Number(cfg.workerLimit) || 20));
+    const includeWorkers = cfg.includeWorkers !== false;
+
+    const settled = await Promise.allSettled([
+      searchSuperHistory(clean, { limit: chatLimit, signal, timeoutMs }),
+      searchSuperHistory(clean, { limit: topicLimit, scope: "topic", signal, timeoutMs }),
+      includeWorkers
+        ? searchSuperHistory(clean, { limit: workerLimit, scope: "worker", signal, timeoutMs })
+        : Promise.resolve({ query: clean, results: [], total: 0, has_more: false, scope: "worker" }),
+    ]);
+
+    if (signal && signal.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      throw err;
+    }
+
+    const [chatRes, topicRes, workerRes] = settled;
+    const chatOk = chatRes.status === "fulfilled";
+    const topicOk = topicRes.status === "fulfilled";
+    const workerOk = includeWorkers && workerRes.status === "fulfilled";
+    if (!chatOk && !topicOk && !workerOk) {
+      const firstErr = (chatRes.status === "rejected" && chatRes.reason)
+        || (topicRes.status === "rejected" && topicRes.reason)
+        || (workerRes.status === "rejected" && workerRes.reason)
+        || new Error("搜索服务暂不可用");
+      throw firstErr;
+    }
+    return {
+      query: clean,
+      chat: chatOk ? chatRes.value : { query: clean, results: [], total: 0, has_more: false, scope: "chat" },
+      topics: topicOk ? topicRes.value : { query: clean, results: [], total: 0, has_more: false, scope: "topic" },
+      workers: workerRes.status === "fulfilled"
+        ? workerRes.value
+        : { query: clean, results: [], total: 0, has_more: false, scope: "worker" },
+      partialError: !(chatOk && topicOk && (!includeWorkers || workerOk)),
+    };
   }
 
   /**
@@ -723,6 +810,7 @@
 
   const api = Object.freeze({
     SEL_QUOTE_MAX_RUNES,
+    newClientMsgId,
     cleanSelectionQuoteText,
     buildSayPayload,
     buildDecisionPickPayload,
@@ -743,6 +831,7 @@
     addTimer,
     deleteTimer,
     refreshQuota,
+    validateWorkerName,
     fetchWorkerDetail,
     fetchWorkerScreen,
     fetchPaneAsk,
@@ -754,6 +843,7 @@
     fetchAllTopics,
     fetchEntryById,
     searchSuperHistory,
+    searchCollieCmdK,
     renameTopic,
     saveCoatPref,
     fetchPeers,

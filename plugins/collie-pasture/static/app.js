@@ -41,22 +41,41 @@
     const SpritesMod = global.ColliePastureSprites;
     const SoundMod = global.ColliePastureSound;
     const GameMod = global.ColliePastureGame;
+    const SettingsMod = global.ColliePastureSettings;
 
     let activeGameSession = null;
     let activeGameId = GameMod ? GameMod.DEFAULT_GAME_ID : "herding";
     let savedCameraBeforeGame = null;
     let lastGameSummary = null;
     let gamePopoverOpen = false;
+    let settingsModal = null;
 
     let viewMode = "topic";
     let skinPopoverOpen = false;
+    let zenPopoverOpen = false;
+    let contextMenuOpen = false;
     let activeFilter = null; // null | "working" | "scheduled" | "attention" | "idle"
     let expandedTopicKey = null;
     let searchFilterTimer = 0;
-    let historySearch = null;
+    let searchPalette = null;
     let attentionCycleIdx = 0;
     let currentLayout = null;
     const attentionTracker = { initialized: false, knownCardIds: new Set(), knownAgentNames: new Set() };
+    const completedAgentTracker = {
+      initialized: false,
+      seededAtMs: 0,
+      workingAgents: new Map(),
+      knownEndedAgents: new Set(),
+    };
+    const messageTracker = {
+      initialized: false,
+      knownEntryIds: new Set(),
+      knownMaxByTopic: new Map(),
+      knownMaxTsByTopic: new Map(),
+      pendingAgentFinishByTopic: new Map(),
+      maxEntryNum: 0,
+    };
+    let celebratedTopicsInTick = new Set();
     let emptyHintDismissed = false;
 
     const EFFECTS_STORAGE_KEY = "collie.pasture.effects";
@@ -105,9 +124,436 @@
 
     const sound = SoundMod
       ? SoundMod.createSoundEngine()
-      : { isEnabled: () => false, toggle: () => false, isBgmEnabled: () => false, setBgmEnabled: () => false, toggleBgm: () => false, hasBgm: () => false, getCurrentBgmTrack: () => null, nextBgmTrack: () => null, getBgmState: () => ({ enabled: false, available: false, url: null, volume: 0.2, playing: false, ducked: false, pendingUnlock: false, hiddenPaused: false, trackCount: 0, track: null }), onBgmChange: () => () => {}, unlock: () => false, setSkinAudio: () => null, getSkinAudio: () => null, playEvent: () => false, playSheepBaa: () => false, playDogBark: () => false, playWhistle: () => false, playPet: () => false, playChime: () => false };
+      : { isEnabled: () => false, setEnabled: () => false, toggle: () => false, isBgmEnabled: () => false, setBgmEnabled: () => false, toggleBgm: () => false, getBgmLoopMode: () => "playlist", setBgmLoopMode: () => "playlist", toggleBgmLoopMode: () => "playlist", getBgmVolumeScale: () => 1, setBgmVolumeScale: () => 1, getSfxVolume: () => 1, setSfxVolume: () => 1, hasBgm: () => false, getCurrentBgmTrack: () => null, nextBgmTrack: () => null, getBgmState: () => ({ enabled: false, available: false, url: null, volume: 0.2, volumeScale: 1, effectiveVolume: 0.2, playing: false, ducked: false, pendingUnlock: false, hiddenPaused: false, trackCount: 0, track: null }), onBgmChange: () => () => {}, unlock: () => false, setSkinAudio: () => null, getSkinAudio: () => null, playEvent: () => false, playSheepBaa: () => false, playDogBark: () => false, playWhistle: () => false, playPet: () => false, playChime: () => false };
     const store = Store.createLiveStore();
     const tooltip = $("tooltip");
+
+    const settingsCtx = {
+      getSkinOptions: () => {
+        if (SpritesMod && typeof SpritesMod.listSkins === "function") {
+          return SpritesMod.listSkins().map((sk) => ({
+            value: sk.id,
+            label: sk.source === "external" ? `${sk.label || sk.id}（扩展）` : (sk.label || sk.id),
+          }));
+        }
+        return [
+          { value: "pasture", label: "水彩草原" },
+          { value: "shanshui", label: "国风山水" },
+        ];
+      },
+      getBgmHint: (vals) => {
+        if (!vals || !vals.bgmEnabled) return "";
+        const hasBgm = typeof sound.hasBgm === "function" ? sound.hasBgm() : false;
+        if (!hasBgm) return "当前皮肤暂无配乐，切换到含 BGM 的皮肤后将自动播放";
+        const track = typeof sound.getCurrentBgmTrack === "function" ? sound.getCurrentBgmTrack() : null;
+        return track ? `当前曲目：${track.title}` : "";
+      },
+    };
+    let settingsStorage = null;
+    try { settingsStorage = typeof localStorage !== "undefined" ? localStorage : null; } catch (_) { settingsStorage = null; }
+    const settings = SettingsMod
+      ? SettingsMod.createSettingsManager({ storage: settingsStorage, ctx: settingsCtx })
+      : {
+          get: (k) => ({
+            hideDrawerActivity: false,
+            autoCloseDrawerAfterAction: false,
+            autoMarkRead: true,
+            activitySortMode: "activity",
+            autoPenIdleMs: 6 * 3600 * 1000,
+            skin: "pasture",
+            weatherMode: "auto",
+            ecoMode: false,
+            showMinimap: true,
+            defaultZoom: "comfort",
+            hideLabels: false,
+            zenMode: false,
+            bgmEnabled: false,
+            bgmVolume: 100,
+            bgmLoopMode: "playlist",
+            sfxEnabled: false,
+            sfxVolume: 100,
+            notifyOnlyOnTaskFinish: false,
+          })[k],
+          getAll: () => ({}),
+          set: () => false,
+          patch: () => [],
+          reset: () => [],
+          subscribe: () => () => {},
+          getModifiedKeys: () => [],
+          isDefault: () => true,
+        };
+
+    // Hydrate runtime states from unified settings manager (with legacy migration already applied)
+    effectsEnabled = !settings.get("ecoMode");
+    labelsHidden = Boolean(settings.get("hideLabels"));
+    let activitySortMode = String(settings.get("activitySortMode") || "activity");
+    if (typeof sound.setBgmVolumeScale === "function") {
+      sound.setBgmVolumeScale(Number(settings.get("bgmVolume") ?? 100) / 100);
+    }
+    if (typeof sound.setSfxVolume === "function") {
+      sound.setSfxVolume(Number(settings.get("sfxVolume") ?? 100) / 100);
+    }
+    if (typeof sound.setBgmLoopMode === "function" && sound.getBgmLoopMode() !== settings.get("bgmLoopMode")) {
+      sound.setBgmLoopMode(settings.get("bgmLoopMode"));
+    }
+    if (typeof sound.setBgmEnabled === "function" && sound.isBgmEnabled() !== Boolean(settings.get("bgmEnabled"))) {
+      sound.setBgmEnabled(Boolean(settings.get("bgmEnabled")));
+    }
+    if (typeof sound.setEnabled === "function" && sound.isEnabled() !== Boolean(settings.get("sfxEnabled"))) {
+      sound.setEnabled(Boolean(settings.get("sfxEnabled")));
+    }
+    if (typeof store.getAutoPenIdleMs === "function" && typeof store.setAutoPenIdleMs === "function") {
+      const targetAutoPen = Number(settings.get("autoPenIdleMs"));
+      if (Number.isFinite(targetAutoPen) && store.getAutoPenIdleMs() !== targetAutoPen) {
+        store.setAutoPenIdleMs(targetAutoPen);
+      }
+    }
+    if (typeof store.setHideDrawerActivity === "function") {
+      store.setHideDrawerActivity(Boolean(settings.get("hideDrawerActivity")));
+    }
+    if (typeof store.setZenMode === "function") {
+      const savedZen = Boolean(settings.get("zenMode"));
+      if (store.getZenMode() !== savedZen) {
+        store.setZenMode(savedZen);
+      }
+    }
+
+    function isZenModeActive() {
+      return Boolean(store && typeof store.getZenMode === "function" && store.getZenMode());
+    }
+
+    function closeZenPopover() {
+      if (!zenPopoverOpen) return;
+      zenPopoverOpen = false;
+      const pop = $("zen-outside-popover");
+      const btn = $("btn-zen-outside-attn");
+      if (pop) pop.classList.add("hidden");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "false");
+        btn.classList.remove("is-open");
+      }
+    }
+
+    function closeTopicContextMenu() {
+      if (!contextMenuOpen) return;
+      contextMenuOpen = false;
+      const menu = $("topic-context-menu");
+      if (menu) {
+        menu.classList.add("hidden");
+        menu.replaceChildren();
+      }
+    }
+
+    function handleToggleZenTopic(topicKey, topicTitle) {
+      const key = String(topicKey || "").trim();
+      if (!key || !store || typeof store.toggleZenTopic !== "function") return false;
+      const model = store.getModel();
+      const tp = model?.allPens?.find((p) => p.key === key) || model?.barnTopics?.find((p) => p.key === key);
+      const label = topicTitle || tp?.title || key;
+      const nextInZen = store.toggleZenTopic(key);
+      const isOnMeadow = Boolean(model?.meadowTopics?.some((t) => t.key === key));
+      if (nextInZen) {
+        const sc = getActiveSkinCopy();
+        showToast(isOnMeadow
+          ? `已将「${label}」加入 Zen 专注`
+          : `已将「${label}」加入 Zen 专注（当前在${sc.barn}）`);
+      } else {
+        showToast(`已将「${label}」移出 Zen 专注`);
+      }
+      if (isZenModeActive() && typeof renderer !== "undefined" && renderer && typeof renderer.focusZenCenter === "function") {
+        renderer.focusZenCenter(true);
+      }
+      return nextInZen;
+    }
+
+    function setZenMode(enabled, opts) {
+      const cfg = opts || {};
+      const next = Boolean(enabled);
+      closeZenPopover();
+      closeTopicContextMenu();
+      if (typeof store.setZenMode === "function") {
+        store.setZenMode(next);
+      }
+      if (!cfg.fromSettings) {
+        settings.set("zenMode", next, { source: "external" });
+      }
+      if (next && activeFilter) {
+        activeFilter = null;
+        syncFilterPills();
+        if (typeof renderer !== "undefined" && renderer) renderer.setFilter(null, "");
+      }
+      if (typeof renderer !== "undefined" && renderer) {
+        recomputeAndDraw(false);
+        if (!cfg.skipCamera) {
+          if (next && typeof renderer.focusZenCenter === "function") {
+            renderer.focusZenCenter(cfg.animate !== false);
+          } else if (!next) {
+            renderer.fitWorld(cfg.animate !== false);
+          }
+        }
+      }
+      syncZenUI(store.getModel());
+      if (cfg.toast) {
+        if (next) {
+          const zCnt = store.getZenTopicKeys ? store.getZenTopicKeys().length : 0;
+          showToast(zCnt > 0
+            ? `已进入 Zen 专注模式（${zCnt} 个关注话题 · 按 Z 退出）`
+            : "已进入 Zen 专注模式（关注名单为空，按 / 搜索或右键人物加入）");
+        } else {
+          const sc = getActiveSkinCopy();
+          showToast(`已退出 Zen 模式，恢复全量${sc.scene}`);
+        }
+      }
+      return next;
+    }
+
+    function jumpToZenOutsideAttentionTopic(tp) {
+      if (!tp) return;
+      closeZenPopover();
+      const key = String(tp.key || "").trim();
+      if (!key) return;
+      clearAllSpotlightFilters();
+      if (tp.isFreePasture || key === "__free__") {
+        setZenMode(false, { skipCamera: true });
+        drawer.open("decision", "__free__", { anchor: renderer.getEntityScreenPoint("mailbox") });
+        return;
+      }
+      setZenMode(false, { skipCamera: true });
+      const landing = renderer.flyToTopic(key, "#e37e22", { durationMs: 1800 });
+      drawer.open("topic", key, {
+        anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", key),
+        anchorBox: landing ? landing.anchorBox : renderer.getEntityScreenRect("topic", key),
+        anchorClearance: 64,
+      });
+    }
+
+    function renderZenOutsidePopover(outsideTopics) {
+      const listEl = $("zop-list");
+      const subEl = $("zop-sub");
+      if (!listEl) return;
+      listEl.replaceChildren();
+      const list = Array.isArray(outsideTopics) ? outsideTopics : [];
+      if (subEl) {
+        subEl.textContent = list.length ? `${list.length} 个话题待拍板 · 点击定位` : "暂无 Zen 外待拍板";
+      }
+      for (const tp of list) {
+        const row = document.createElement("div");
+        row.className = "zop-item";
+        row.setAttribute("role", "menuitem");
+
+        const mainBtn = document.createElement("button");
+        mainBtn.type = "button";
+        mainBtn.className = "zop-item-main";
+        const topLine = document.createElement("span");
+        topLine.className = "zop-item-top";
+        const dot = document.createElement("span");
+        dot.className = "zop-item-dot";
+        dot.setAttribute("aria-hidden", "true");
+        const titleEl = document.createElement("span");
+        titleEl.className = "zop-item-title";
+        titleEl.textContent = tp.title || tp.key;
+        const cntEl = document.createElement("span");
+        cntEl.className = "zop-item-cnt";
+        const nAttn = Math.max(1, Number(tp.attentionTotal || 0));
+        cntEl.textContent = `! ${nAttn}`;
+        topLine.append(dot, titleEl, cntEl);
+        mainBtn.appendChild(topLine);
+        if (tp.latestSummary) {
+          const sumEl = document.createElement("span");
+          sumEl.className = "zop-item-sub";
+          sumEl.textContent = tp.latestSummary.slice(0, 68);
+          mainBtn.appendChild(sumEl);
+        }
+        mainBtn.addEventListener("click", () => jumpToZenOutsideAttentionTopic(tp));
+        row.appendChild(mainBtn);
+
+        if (!tp.isFreePasture && tp.key !== "__free__") {
+          const addBtn = document.createElement("button");
+          addBtn.type = "button";
+          addBtn.className = "zop-add-zen";
+          addBtn.textContent = "+ Zen";
+          addBtn.title = `将「${tp.title || tp.key}」直接加入 Zen 专注`;
+          addBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            handleToggleZenTopic(tp.key, tp.title);
+          });
+          row.appendChild(addBtn);
+        }
+        listEl.appendChild(row);
+      }
+    }
+
+    function openZenPopover() {
+      if (skinPopoverOpen) closeSkinPopover();
+      if (weatherPopoverOpen) closeWeatherPopover();
+      if (gamePopoverOpen) closeGamePopover();
+      closeTopicContextMenu();
+      const model = store.getModel();
+      const outsideTopics = model?.zenSummary?.outsideAttentionTopics || [];
+      if (!outsideTopics.length) {
+        closeZenPopover();
+        return;
+      }
+      zenPopoverOpen = true;
+      renderZenOutsidePopover(outsideTopics);
+      const pop = $("zen-outside-popover");
+      const btn = $("btn-zen-outside-attn");
+      if (pop) pop.classList.remove("hidden");
+      if (btn) {
+        btn.setAttribute("aria-expanded", "true");
+        btn.classList.add("is-open");
+      }
+    }
+
+    function syncZenUI(model) {
+      const zenOn = isZenModeActive();
+      const zenKeys = store.getZenTopicKeys ? store.getZenTopicKeys() : [];
+      const summary = model?.zenSummary
+        || (typeof Store.computeZenViewSummary === "function" ? Store.computeZenViewSummary(model, zenKeys) : null);
+      const outsideTopics = summary ? summary.outsideAttentionTopics : [];
+      const visibleCount = summary ? summary.visibleCount : 0;
+
+      const zenBtn = $("btn-zen");
+      const zenCntEl = $("zen-count");
+      if (zenBtn) {
+        zenBtn.classList.toggle("active", zenOn);
+        zenBtn.setAttribute("aria-pressed", String(zenOn));
+        zenBtn.title = zenOn
+          ? `Zen 专注模式已开启（已关注 ${zenKeys.length} 个 · 快捷键 Z 退出）`
+          : `Zen 专注模式：仅展示关注名单内的话题（当前已关注 ${zenKeys.length} 个 · 快捷键 Z）`;
+      }
+      if (zenCntEl) {
+        zenCntEl.textContent = String(zenKeys.length);
+        zenCntEl.classList.toggle("hidden", zenKeys.length === 0);
+      }
+
+      const outBtn = $("btn-zen-outside-attn");
+      const outTxt = $("zen-outside-text");
+      const showOutside = zenOn && outsideTopics.length > 0;
+      if (outBtn) {
+        outBtn.classList.toggle("hidden", !showOutside);
+        if (showOutside) {
+          const lines = [`Zen 外待拍板（${outsideTopics.length} 个话题）：`];
+          for (const tp of outsideTopics.slice(0, 6)) {
+            const n = Math.max(1, Number(tp.attentionTotal || 0));
+            lines.push(`• ${tp.title || tp.key}${n > 1 ? ` (${n})` : ""}`);
+          }
+          if (outsideTopics.length > 6) lines.push(`… 共 ${outsideTopics.length} 个`);
+          lines.push(outsideTopics.length === 1 ? "点击切回全量并定位处理" : "点击展开列表快速定位处理");
+          outBtn.title = lines.join("\n");
+        }
+      }
+      if (outTxt && showOutside) {
+        outTxt.textContent = `外 +${outsideTopics.length} !`;
+      }
+      if (!showOutside && zenPopoverOpen) {
+        closeZenPopover();
+      } else if (zenPopoverOpen) {
+        renderZenOutsidePopover(outsideTopics);
+      }
+
+      const zenEmpty = $("zen-empty-hint");
+      const zenEmptyTxt = $("zen-empty-text");
+      const showZenEmpty = zenOn && visibleCount === 0 && !activeGameSession;
+      if (zenEmpty) {
+        zenEmpty.classList.toggle("hidden", !showZenEmpty);
+      }
+      if (zenEmptyTxt && showZenEmpty) {
+        const sc = getActiveSkinCopy();
+        zenEmptyTxt.replaceChildren(
+          document.createTextNode(zenKeys.length === 0
+            ? "Zen 关注名单为空 · 按 "
+            : `Zen 关注的话题当前均在${sc.barn} · 按 `),
+          (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "/"; return k; })(),
+          document.createTextNode(zenKeys.length === 0
+            ? " 搜索或右键人物加入 Zen，按 "
+            : " 搜索添加或放回，按 "),
+          (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "Z"; return k; })(),
+          document.createTextNode(" 退出")
+        );
+      }
+      const stageWrap = $("stage-wrap");
+      if (stageWrap) stageWrap.classList.toggle("zen-mode-active", zenOn);
+    }
+
+    function openTopicContextMenu(hit, screenPt, extra) {
+      const menu = $("topic-context-menu");
+      const stageWrap = $("stage-wrap");
+      if (!menu || !stageWrap || !hit || hit.kind !== "topic") return;
+      const tp = hit.data;
+      if (!tp || tp.isFreePasture || tp.isTimerOnly) return;
+      closeWeatherPopover();
+      closeSkinPopover();
+      closeGamePopover();
+      closeZenPopover();
+      tooltip.classList.remove("visible");
+
+      const inZen = Boolean(store.isZenTopic && store.isZenTopic(hit.id));
+      const sc = getActiveSkinCopy();
+      menu.replaceChildren();
+
+      const head = document.createElement("div");
+      head.className = "tcm-head";
+      head.textContent = tp.title || hit.id;
+      menu.appendChild(head);
+
+      const addItem = (label, opts, handler) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tcm-item" + (opts?.active ? " is-active" : "") + (opts?.danger ? " is-danger" : "");
+        btn.setAttribute("role", "menuitem");
+        if (opts?.dot) {
+          const d = document.createElement("span");
+          d.className = "tcm-dot";
+          d.setAttribute("aria-hidden", "true");
+          btn.appendChild(d);
+        }
+        const txt = document.createElement("span");
+        txt.textContent = label;
+        btn.appendChild(txt);
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeTopicContextMenu();
+          handler();
+        });
+        menu.appendChild(btn);
+      };
+
+      addItem(inZen ? "移出 Zen 专注" : "加入 Zen 专注", { active: inZen, dot: true }, () => {
+        handleToggleZenTopic(hit.id, tp.title);
+      });
+
+      addItem("查看话题详情", {}, () => {
+        renderer.setSelected({ kind: "topic", id: hit.id });
+        drawer.open("topic", hit.id, {
+          anchor: renderer.getEntityScreenPoint("topic", hit.id),
+          anchorBox: renderer.getEntityScreenRect("topic", hit.id),
+          anchorClearance: 64,
+        });
+      });
+
+      if (extra && extra.customPlaced && !isZenModeActive()) {
+        addItem("恢复自动排布", {}, () => {
+          handleResetTopicSheepPosition(hit.id, tp.title);
+        });
+      }
+
+      if (tp.state !== "working" && tp.state !== "attention") {
+        addItem(`收进${sc.barn}`, {}, () => {
+          handleSendTopicToPen(hit.id, tp.title);
+        });
+      }
+
+      menu.classList.remove("hidden");
+      contextMenuOpen = true;
+      const stageRect = stageWrap.getBoundingClientRect();
+      const mw = menu.offsetWidth || 176;
+      const mh = menu.offsetHeight || 132;
+      const left = Math.max(10, Math.min(stageRect.width - mw - 10, (screenPt?.x || 0) + 6));
+      const top = Math.max(54, Math.min(stageRect.height - mh - 10, (screenPt?.y || 0) + 6));
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+    }
 
     function getActiveSkinCopy(skinIdOverride) {
       const sid = skinIdOverride
@@ -188,25 +634,42 @@
       }
     }
 
+    function handleResortByActivity(opts) {
+      if (Layout && typeof Layout.resetStickySpots === "function") {
+        Layout.resetStickySpots();
+      }
+      if (opts && opts.clearCustom && store && typeof store.clearAllCustomSheepPositions === "function") {
+        if (store.clearAllCustomSheepPositions()) return;
+      }
+      recomputeAndDraw(false);
+    }
+
     const drawer = Drawer.createDrawer({
       root: $("popover"),
       arrowEl: $("popover-arrow"),
       titleEl: $("popover-title"),
       subEl: $("popover-sub"),
       extraEl: $("popover-head-extra"),
+      agentsEl: $("popover-agents"),
       bodyEl: $("popover-body"),
       footEl: $("popover-foot"),
       widenBtn: $("popover-widen"),
       closeBtn: $("popover-close"),
       store,
       actions: Actions,
+      settings,
       toast: showToast,
       onFocusTopic: (topicKey) => renderer.focusCollieOnTopic(topicKey, "router"),
       onSendToPen: handleSendTopicToPen,
       onReleaseToMeadow: handleReleaseTopicToMeadow,
+      onToggleZenTopic: handleToggleZenTopic,
       onSelectPetVariant: selectPetVariant,
+      onResortByActivity: handleResortByActivity,
       onFlyToTopic: (topicKey) => {
-        const landing = renderer.flyToTopic(topicKey);
+        if (isZenModeActive() && store.isZenTopic && !store.isZenTopic(topicKey)) {
+          setZenMode(false, { skipCamera: true });
+        }
+        const landing = renderer.flyToTopic(topicKey, undefined, { durationMs: 1800 });
         drawer.open("topic", topicKey, {
           anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", topicKey),
           anchorBox: landing ? landing.anchorBox : renderer.getEntityScreenRect("topic", topicKey),
@@ -232,9 +695,20 @@
       const model = store.getModel();
       if (!model) return;
       const hostCoat = Appearance ? Appearance.getState().coat : "border-collie";
-      currentLayout = Layout.computeLayout(model, viewMode, { expandedTopicKey, hostCoat });
+      const zenOn = isZenModeActive();
+      const zenKeys = store.getZenTopicKeys ? store.getZenTopicKeys() : [];
+      currentLayout = Layout.computeLayout(model, viewMode, {
+        expandedTopicKey,
+        hostCoat,
+        activitySortMode,
+        zenMode: zenOn,
+        zenTopicKeys: zenKeys,
+      });
       renderer.setData(model, currentLayout, viewMode);
-      if (shouldFit) renderer.fitWorld(true);
+      if (shouldFit) {
+        if (zenOn && typeof renderer.focusZenCenter === "function") renderer.focusZenCenter(true);
+        else renderer.fitWorld(true);
+      }
     }
 
     function formatSourceLabel(env) {
@@ -481,6 +955,8 @@
         if (tp.attentionAgentCount > 0) mParts.push(`待答 ${tp.attentionAgentCount}`);
         if (tp.hasWaitingTimer) mParts.push(`定时 ${tp.timerCountdown || "等待"}`);
         if (!mParts.length) mParts.push("近期活跃话题");
+        const inZen = Boolean(store.isZenTopic && store.isZenTopic(tp.key));
+        if (inZen) mParts.push("已加入 Zen");
         meta = mParts.join(" · ");
         const parts = [];
         if (tp.latestSummary) parts.push(tp.latestSummary.slice(0, 100));
@@ -488,8 +964,8 @@
         const scHover = getActiveSkinCopy();
         const hasCustomPos = Boolean(model?.customSheepPositions && model.customSheepPositions[tp.key]);
         parts.push(hasCustomPos
-          ? `已自定义位置 · 拖动可移位或收进${scHover.barn}，右键恢复自动排布`
-          : `点击查看话题进展与回复 · 拖动可自由换位或收进${scHover.barn}`);
+          ? `已自定义位置 · 拖动可移位或收进${scHover.barn}，右键快捷管理 Zen / 复位`
+          : `点击查看进展与回复 · 右键可快捷${inZen ? "移出" : "加入"} Zen 专注`);
         body = parts.join("\n");
       } else if (hit.kind === "collie") {
         const r = model?.router;
@@ -588,7 +1064,8 @@
       minimapWrap: $("minimap-wrap"),
       onHover: renderTooltip,
       onWeatherChange: updateWeatherPill,
-      onCelebrate: () => {
+      onCelebrate: (topicKey) => {
+        if (topicKey) celebratedTopicsInTick.add(String(topicKey));
         if (typeof sound.playEvent === "function") sound.playEvent("sheep");
         else if (typeof sound.playSheepBaa === "function") sound.playSheepBaa();
         else sound.playChime("complete");
@@ -596,12 +1073,15 @@
       onDropTopicToBarn: handleSendTopicToPen,
       onMoveTopicSheep: handleMoveTopicSheep,
       onResetTopicSheepPosition: handleResetTopicSheepPosition,
+      onTopicContextMenu: openTopicContextMenu,
       onClick: (hit, worldPt, screenInfo) => {
         tooltip.classList.remove("visible");
+        closeTopicContextMenu();
+        closeZenPopover();
         if (!hit) {
           if (drawer.isOpen()) {
             drawer.close();
-          } else if (activeFilter || ($("search-input") && $("search-input").value.trim()) || (renderer.hasActiveFilter && renderer.hasActiveFilter())) {
+          } else if (activeFilter || (renderer.hasActiveFilter && renderer.hasActiveFilter())) {
             clearAllSpotlightFilters();
           }
           if (expandedTopicKey) {
@@ -676,6 +1156,9 @@
         $("foot-fps").textContent = (tier && tier.includes("输入静默")) ? "输入静默" : "";
       },
     });
+    if (typeof renderer.setNotifyOnlyOnTaskFinish === "function") {
+      renderer.setNotifyOnlyOnTaskFinish(Boolean(settings.get("notifyOnlyOnTaskFinish")));
+    }
 
     function getActiveSkinConfig() {
       const activeId = (Appearance && typeof Appearance.getSkin === "function")
@@ -763,9 +1246,10 @@
         viewTopicBtn.textContent = sc.isDefaultPasture ? "话题羊群" : `活跃${sc.unit}`;
         viewTopicBtn.title = `快捷键 V：每${sc.counter}${sc.unit}代表一个活跃话题`;
       }
-      const searchInp = $("search-input");
-      if (searchInp) {
-        searchInp.title = `快捷键 /：搜索本地${sc.scene}、${sc.barn}与全库历史归档话题`;
+      const btnSearchEl = $("btn-search");
+      if (btnSearchEl) {
+        const keyHint = (global.ColliePastureSearch && global.ColliePastureSearch.isMacPlatform()) ? "⌘K" : "Ctrl+K";
+        btnSearchEl.title = `搜索${sc.scene}、${sc.barn}与全库历史话题及回复内容（快捷键 / 或 ${keyHint}）`;
       }
       const emptyHint = $("empty-hint");
       if (emptyHint) {
@@ -889,6 +1373,8 @@
           renderer.setSkin(activeSkin, { force: true });
         }
         syncSkinUI(activeSkin);
+        settings.set("skin", activeSkin, { source: "external" });
+        if (settingsModal) settingsModal.sync();
         return SpritesMod.listSkins();
       } catch (_) {
         return SpritesMod ? SpritesMod.listSkins() : [];
@@ -898,6 +1384,8 @@
     function openSkinPopover() {
       if (weatherPopoverOpen) closeWeatherPopover();
       if (gamePopoverOpen) closeGamePopover();
+      if (zenPopoverOpen) closeZenPopover();
+      if (contextMenuOpen) closeTopicContextMenu();
       skinPopoverOpen = true;
       syncSkinUI();
       const pop = $("skin-popover");
@@ -923,6 +1411,10 @@
         renderer.setSkin(resolved);
       }
       const syncRes = syncSkinUI(resolved, { suppressUnsupportedToast: false });
+      if (!opts || !opts.fromSettings) {
+        settings.set("skin", resolved, { source: "external" });
+      }
+      if (settingsModal) settingsModal.sync();
       const exitedFromGame = Boolean((syncRes && syncRes.exitedUnsupportedGame) || (wasInGame && !activeGameSession));
       if (opts && opts.toast && !exitedFromGame) {
         const cfg = (SpritesMod && typeof SpritesMod.getSkinConfig === "function")
@@ -1128,6 +1620,12 @@
     renderer.setEffectsEnabled(effectsEnabled);
     renderer.setReducedMotion(reducedMotion);
     renderer.setLabelsHidden(labelsHidden);
+    if (typeof renderer.setMinimapEnabled === "function") {
+      renderer.setMinimapEnabled(Boolean(settings.get("showMinimap")));
+    }
+    if (typeof renderer.setDefaultZoomMode === "function") {
+      renderer.setDefaultZoomMode(String(settings.get("defaultZoom") || "comfort"), { applyNow: true, animate: false });
+    }
     syncWindCssVars(renderer.getWeatherState());
     try {
       if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
@@ -1245,7 +1743,7 @@
       setAttrIfChanged("hud-silo", "title", siloTitle);
 
       const isEmptyPasture = (model.meadowTopics?.length || 0) === 0 && (model.barnTopics?.length || 0) === 0;
-      const hideEmpty = !isEmptyPasture || emptyHintDismissed;
+      const hideEmpty = !isEmptyPasture || emptyHintDismissed || isZenModeActive();
       if (prevHud.hideEmpty !== hideEmpty) {
         prevHud.hideEmpty = hideEmpty;
         const emptyHint = $("empty-hint");
@@ -1294,18 +1792,8 @@
     function clearAllSpotlightFilters() {
       clearTimeout(searchFilterTimer);
       searchFilterTimer = 0;
-      if (historySearch) historySearch.cancel({ silent: true });
       activeFilter = null;
       syncFilterPills();
-      const si = $("search-input");
-      const sc = $("search-clear");
-      const sd = $("search-dropdown");
-      if (si) si.value = "";
-      if (sc) sc.classList.remove("visible");
-      if (sd) {
-        sd.classList.add("hidden");
-        sd.replaceChildren();
-      }
       renderer.setFilter(null, "");
     }
 
@@ -1316,8 +1804,7 @@
         ? Renderer.normalizeFilterState(next)
         : (next || null);
       const target = activeFilter === normalizedNext ? null : normalizedNext;
-      const si = $("search-input");
-      const queryVal = si ? si.value : "";
+      const queryVal = "";
 
       if (target) {
         const model = store.getModel();
@@ -1348,8 +1835,7 @@
         activeFilter = null;
         syncFilterPills();
       }
-      const si = $("search-input");
-      renderer.setFilter(activeFilter, si ? si.value : "");
+      renderer.setFilter(activeFilter, "");
       $("view-topic").classList.toggle("active", viewMode === "topic");
       $("view-topic").setAttribute("aria-selected", String(viewMode === "topic"));
       $("view-machine").classList.toggle("active", viewMode === "machine");
@@ -1363,12 +1849,23 @@
       const model = store.getModel();
       if (!model) return;
       const Creatures = global.ColliePastureCreatures;
-      const pick = Creatures.pickNextTopicForState(model.meadowTopics || [], stateKey, stateCycleCursors[stateKey] || 0);
+      const zenOn = isZenModeActive();
+      const visibleMeadow = zenOn
+        ? (model.zenSummary?.visibleMeadowTopics || [])
+        : (model.meadowTopics || []);
+      let pick = Creatures.pickNextTopicForState(visibleMeadow, stateKey, stateCycleCursors[stateKey] || 0);
+      if (!pick.topic && zenOn && stateKey === "attention") {
+        const outsideAttn = model.zenSummary?.outsideAttentionTopics || [];
+        if (outsideAttn.length > 0) {
+          jumpToZenOutsideAttentionTopic(outsideAttn[0]);
+          return;
+        }
+      }
       if (pick.topic) {
         stateCycleCursors[stateKey] = pick.nextCursor;
         tooltip.classList.remove("visible");
         const color = stateKey === "attention" ? "#e37e22" : stateKey === "working" ? "#2a8c57" : "#3f7196";
-        const landing = renderer.flyToTopic(pick.topic.key, color);
+        const landing = renderer.flyToTopic(pick.topic.key, color, { durationMs: 1800 });
         drawer.open("topic", pick.topic.key, {
           anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", pick.topic.key),
           anchorBox: landing ? landing.anchorBox : renderer.getEntityScreenRect("topic", pick.topic.key),
@@ -1402,7 +1899,8 @@
 
     // Subscribe to live store updates (uses terrainDirty fast path to skip O(N^2) layout recompute when topology unchanged!)
     let appliedDefaultView = false;
-    store.subscribe(({ state, model, terrainDirty }) => {
+    let prevZenVisibleCount = 0;
+    store.subscribe(({ state, model, terrainDirty, reason }) => {
       if (!appliedDefaultView && state.config?.default_view) {
         appliedDefaultView = true;
         if (state.config.default_view === "machine") {
@@ -1412,38 +1910,111 @@
         }
       }
       updateHUD(state, model);
+      syncZenUI(model);
       syncGameAttentionBadge(model);
+      const zenOn = isZenModeActive();
+      const zenKeys = store.getZenTopicKeys ? store.getZenTopicKeys() : [];
+      const zenKeySet = new Set(zenKeys);
+      const activeMeadowPool = zenOn
+        ? (model.zenSummary?.visibleMeadowTopics || [])
+        : (model.meadowTopics || []);
+      const curZenVisibleCount = zenOn ? activeMeadowPool.length : 0;
+      const shouldFocusZenAutoEnroll = zenOn && (
+        reason === "zen-topic-auto-enroll"
+        || (prevZenVisibleCount === 0 && curZenVisibleCount > 0)
+      );
+      prevZenVisibleCount = curZenVisibleCount;
       // Auto-clear active 4-state spotlight filter if SSE state transitions leave 0 matching sheep on the meadow
       if (activeFilter && typeof Renderer.reconcileSpotlightFilter === "function") {
-        const rec = Renderer.reconcileSpotlightFilter(activeFilter, model.meadowTopics || []);
+        const rec = Renderer.reconcileSpotlightFilter(activeFilter, activeMeadowPool);
         if (rec.cleared) {
           const prevLabel = FILTER_LABELS[activeFilter] || activeFilter;
           activeFilter = null;
           syncFilterPills();
-          const si = $("search-input");
-          renderer.setFilter(null, si ? si.value : "");
+          renderer.setFilter(null, "");
           showToast(`「${prevLabel}」已无匹配小羊，已恢复全草原显示`);
         }
       }
-      if (Store.detectNewAttentionAlerts(attentionTracker, model, Boolean(state.superSnap))) {
+      if (searchPalette && searchPalette.isOpen()) {
+        searchPalette.refresh();
+      }
+      const hasNewAttention = Store.detectNewAttentionAlerts(attentionTracker, model, Boolean(state.superSnap));
+      const hasInZenAttention = !zenOn || (
+        (model.attentionCards || []).some((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+        || activeMeadowPool.some((t) => t && t.state === "attention")
+      );
+      if (hasNewAttention && hasInZenAttention) {
         if (!activeGameSession) {
           if (typeof sound.playEvent === "function") sound.playEvent("alert");
           else if (typeof sound.playDogBark === "function") sound.playDogBark();
           else sound.playChime("attention");
-          const alertTopicKey = model.attentionCards[0]?.topic
-            || (model.meadowTopics || []).find((t) => t.state === "attention")?.key;
+          const alertTopicKey = (zenOn
+            ? (model.attentionCards || []).find((c) => c && zenKeySet.has(String(c.topic || "").trim()))?.topic
+            : model.attentionCards[0]?.topic)
+            || activeMeadowPool.find((t) => t.state === "attention")?.key;
           if (alertTopicKey) renderer.focusCollieOnTopic(alertTopicKey, "attention");
         }
       }
+      const layoutOpts = { expandedTopicKey, hostCoat: Appearance ? Appearance.getState().coat : "border-collie", activitySortMode, zenMode: zenOn, zenTopicKeys: zenKeys };
       if (!terrainDirty && currentLayout && currentLayout.mode === viewMode && typeof Layout.syncLayoutData === "function") {
-        const synced = Layout.syncLayoutData(currentLayout, model);
-        const hostCoat = Appearance ? Appearance.getState().coat : "border-collie";
-        currentLayout = synced || Layout.computeLayout(model, viewMode, { expandedTopicKey, hostCoat });
+        const synced = Layout.syncLayoutData(currentLayout, model, layoutOpts);
+        currentLayout = synced || Layout.computeLayout(model, viewMode, layoutOpts);
       } else {
-        const hostCoat = Appearance ? Appearance.getState().coat : "border-collie";
-        currentLayout = Layout.computeLayout(model, viewMode, { expandedTopicKey, hostCoat });
+        currentLayout = Layout.computeLayout(model, viewMode, layoutOpts);
       }
+      const completedAgents = typeof Store.detectCompletedAgents === "function"
+        ? Store.detectCompletedAgents(completedAgentTracker, model, Boolean(state.superSnap))
+        : [];
+      celebratedTopicsInTick = new Set();
       renderer.setData(model, currentLayout, viewMode);
+      if (shouldFocusZenAutoEnroll && typeof renderer.focusZenCenter === "function") {
+        renderer.focusZenCenter(true);
+      }
+      const msgDiff = typeof Store.detectNewTopicMessages === "function"
+        ? Store.detectNewTopicMessages(messageTracker, model, Boolean(state.superSnap), {
+            notifyOnlyOnTaskFinish: Boolean(settings.get("notifyOnlyOnTaskFinish")),
+            completedAgents,
+          })
+        : { events: [], notifyEvents: [], suppressedEvents: [] };
+      if (!activeGameSession) {
+        let playedTickNotifySound = (hasNewAttention && hasInZenAttention) || celebratedTopicsInTick.size > 0;
+        const freshMsgEvents = msgDiff.notifyEvents.filter(
+          (ev) => !ev.isAttention && !celebratedTopicsInTick.has(ev.topicKey) && (!zenOn || zenKeySet.has(ev.topicKey))
+        );
+        const partialCompletedAgents = completedAgents.filter(
+          (ca) => ca && ca.topicKey && !celebratedTopicsInTick.has(ca.topicKey) && (!zenOn || zenKeySet.has(ca.topicKey))
+        );
+
+        const playNotifyCueOnce = () => {
+          if (playedTickNotifySound) return;
+          playedTickNotifySound = true;
+          if (typeof sound.playEvent === "function") sound.playEvent("sheep");
+          else if (typeof sound.playSheepBaa === "function") sound.playSheepBaa();
+          else sound.playChime("complete");
+        };
+
+        if (partialCompletedAgents.length > 0) {
+          playNotifyCueOnce();
+          const lastCa = partialCompletedAgents[partialCompletedAgents.length - 1];
+          const matchingMsg = freshMsgEvents.find((ev) => ev.topicKey === lastCa.topicKey);
+          if (typeof renderer.notifyTopicMessage === "function") {
+            const label = matchingMsg
+              ? matchingMsg.preview
+              : `${lastCa.agentLabel || lastCa.agentName} 已完成`;
+            renderer.notifyTopicMessage(lastCa.topicKey, label);
+          }
+        }
+
+        const partialTopicSet = new Set(partialCompletedAgents.map((ca) => ca.topicKey));
+        const extraMsgEvents = freshMsgEvents.filter((ev) => !partialTopicSet.has(ev.topicKey));
+        if (extraMsgEvents.length > 0) {
+          playNotifyCueOnce();
+          if (typeof renderer.notifyTopicMessage === "function") {
+            const latestEv = extraMsgEvents[extraMsgEvents.length - 1];
+            renderer.notifyTopicMessage(latestEv.topicKey, latestEv.preview);
+          }
+        }
+      }
       drawer.refreshIfOpen();
     });
 
@@ -1478,11 +2049,14 @@
       if (icOn) icOn.classList.toggle("hidden", labelsHidden);
       if (icOff) icOff.classList.toggle("hidden", !labelsHidden);
     }
-    function setLabelsHidden(next) {
+    function setLabelsHidden(next, opts) {
       labelsHidden = Boolean(next);
       try { localStorage.setItem(LABELS_STORAGE_KEY, labelsHidden ? "1" : "0"); } catch (_) {}
       renderer.setLabelsHidden(labelsHidden);
       syncLabelsBtn();
+      if (!opts || !opts.fromSettings) {
+        settings.set("hideLabels", labelsHidden, { source: "external" });
+      }
       return labelsHidden;
     }
     syncLabelsBtn();
@@ -1509,12 +2083,15 @@
       if (icOn) icOn.classList.toggle("hidden", !effectsEnabled);
       if (icOff) icOff.classList.toggle("hidden", effectsEnabled);
     }
-    function setEffectsEnabled(next) {
+    function setEffectsEnabled(next, opts) {
       effectsEnabled = Boolean(next);
       try { localStorage.setItem(EFFECTS_STORAGE_KEY, effectsEnabled ? "1" : "0"); } catch (_) {}
       renderer.setEffectsEnabled(effectsEnabled);
       syncEffectsBtn();
       syncWindCssVars(renderer.getWeatherState());
+      if (!opts || !opts.fromSettings) {
+        settings.set("ecoMode", !effectsEnabled, { source: "external" });
+      }
       return effectsEnabled;
     }
     syncEffectsBtn();
@@ -1557,6 +2134,7 @@
       soundBtn.addEventListener("click", () => {
         const on = sound.toggle();
         syncSoundBtn();
+        settings.set("sfxEnabled", on, { source: "external" });
         if (on) {
           if (typeof sound.playEvent === "function") sound.playEvent("sheep", { force: true });
           else if (typeof sound.playSheepBaa === "function") sound.playSheepBaa({ force: true });
@@ -1671,6 +2249,7 @@
         if (typeof sound.toggleBgm !== "function") return;
         const on = sound.toggleBgm();
         syncBgmBtn();
+        settings.set("bgmEnabled", on, { source: "external" });
         const avail = typeof sound.hasBgm === "function" ? sound.hasBgm() : false;
         const track = typeof sound.getCurrentBgmTrack === "function" ? sound.getCurrentBgmTrack() : null;
         if (!avail) {
@@ -1701,6 +2280,7 @@
         if (typeof sound.toggleBgmLoopMode !== "function") return;
         const mode = sound.toggleBgmLoopMode();
         syncBgmBtn();
+        settings.set("bgmLoopMode", mode, { source: "external" });
         showToast(mode === "single"
           ? "已切换：单曲无限循环（无缝续播）"
           : "已切换：歌单轮播");
@@ -1749,6 +2329,8 @@
     function openWeatherPopover() {
       if (skinPopoverOpen) closeSkinPopover();
       if (gamePopoverOpen) closeGamePopover();
+      if (zenPopoverOpen) closeZenPopover();
+      if (contextMenuOpen) closeTopicContextMenu();
       weatherPopoverOpen = true;
       renderWeatherPopover(renderer.getWeatherState());
       const pop = $("weather-popover");
@@ -1784,6 +2366,9 @@
       const ws = renderer.getWeatherState();
       updateWeatherPill(ws);
       renderWeatherPopover(ws);
+      if (!opts || !opts.fromSettings) {
+        settings.set("weatherMode", previewId || "auto", { source: "external" });
+      }
       return ws;
     }
 
@@ -2402,7 +2987,127 @@
       currentEnv = WeatherMod.computeLocalFallbackEnvironment(new Date());
       renderer.setAutoEnvironment(autoEnvEnabled, { snap: true });
       renderer.setEnvironmentData(currentEnv, { snap: true });
-      updateWeatherPill(renderer.getWeatherState());
+      const savedWeatherMode = String(settings.get("weatherMode") || "auto");
+      if (savedWeatherMode && savedWeatherMode !== "auto") {
+        applyWeatherPreview(savedWeatherMode, { snap: true, fromSettings: true });
+      } else {
+        updateWeatherPill(renderer.getWeatherState());
+      }
+    }
+
+    // Unified Settings Modal & Live Reactive Subscription (instant effect, zero page reload)
+    settingsModal = SettingsMod
+      ? SettingsMod.createSettingsModal({
+          root: $("settings-modal"),
+          manager: settings,
+          triggerBtn: $("btn-settings"),
+          ctx: settingsCtx,
+          onOpen: () => {
+            if (weatherPopoverOpen) closeWeatherPopover();
+            if (skinPopoverOpen) closeSkinPopover();
+            if (gamePopoverOpen) closeGamePopover();
+            fetchExternalSkins();
+          },
+          onReset: (changedKeys) => {
+            showToast(changedKeys && changedKeys.length ? "已恢复全部默认设置" : "当前已是默认配置");
+          },
+        })
+      : { open: () => false, close: () => false, toggle: () => false, isOpen: () => false, sync: () => {} };
+
+    const settingsBtnEl = $("btn-settings");
+    if (settingsBtnEl) {
+      settingsBtnEl.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        settingsModal.toggle();
+      });
+    }
+
+    settings.subscribe(({ changedKeys, values, source }) => {
+      if (source === "external") {
+        settingsModal.sync();
+        return;
+      }
+      const changed = new Set(changedKeys || []);
+      if (changed.has("hideDrawerActivity") && typeof store.setHideDrawerActivity === "function") {
+        store.setHideDrawerActivity(Boolean(values.hideDrawerActivity));
+      }
+      if (changed.has("hideDrawerActivity") || changed.has("autoCloseDrawerAfterAction") || changed.has("autoMarkRead")) {
+        if (typeof drawer.applySettings === "function") drawer.applySettings();
+      }
+      if (changed.has("activitySortMode")) {
+        activitySortMode = String(values.activitySortMode || "activity");
+        if (activitySortMode !== "stable" && Layout && typeof Layout.resetStickySpots === "function") {
+          Layout.resetStickySpots();
+        }
+        recomputeAndDraw(false);
+      }
+      if (changed.has("autoPenIdleMs") && typeof store.setAutoPenIdleMs === "function") {
+        const nextMs = Number(values.autoPenIdleMs);
+        if (Number.isFinite(nextMs) && store.getAutoPenIdleMs() !== nextMs) {
+          store.setAutoPenIdleMs(nextMs);
+        }
+      }
+      if (changed.has("skin")) {
+        applySkin(values.skin, { toast: false, fromSettings: true });
+      }
+      if (changed.has("weatherMode")) {
+        const mode = String(values.weatherMode || "auto");
+        if (mode === "auto") {
+          setAutoEnvState(true, { persist: true });
+          applyWeatherPreview(null, { fromSettings: true });
+        } else {
+          applyWeatherPreview(mode, { fromSettings: true });
+        }
+      }
+      if (changed.has("ecoMode")) {
+        setEffectsEnabled(!values.ecoMode, { fromSettings: true });
+      }
+      if (changed.has("showMinimap") && typeof renderer.setMinimapEnabled === "function") {
+        renderer.setMinimapEnabled(Boolean(values.showMinimap));
+      }
+      if (changed.has("defaultZoom") && typeof renderer.setDefaultZoomMode === "function") {
+        renderer.setDefaultZoomMode(String(values.defaultZoom || "comfort"), { applyNow: true, animate: true });
+      }
+      if (changed.has("hideLabels")) {
+        setLabelsHidden(Boolean(values.hideLabels), { fromSettings: true });
+      }
+      if (changed.has("zenMode")) {
+        setZenMode(Boolean(values.zenMode), { fromSettings: true, toast: false });
+      }
+      if (changed.has("bgmEnabled") && typeof sound.setBgmEnabled === "function") {
+        sound.setBgmEnabled(Boolean(values.bgmEnabled));
+        syncBgmBtn();
+      }
+      if (changed.has("bgmVolume") && typeof sound.setBgmVolumeScale === "function") {
+        sound.setBgmVolumeScale(Number(values.bgmVolume ?? 100) / 100);
+        syncBgmBtn();
+      }
+      if (changed.has("bgmLoopMode") && typeof sound.setBgmLoopMode === "function") {
+        sound.setBgmLoopMode(String(values.bgmLoopMode || "playlist"));
+        syncBgmBtn();
+      }
+      if (changed.has("sfxEnabled") && typeof sound.setEnabled === "function") {
+        sound.setEnabled(Boolean(values.sfxEnabled));
+        syncSoundBtn();
+      }
+      if (changed.has("sfxVolume") && typeof sound.setSfxVolume === "function") {
+        sound.setSfxVolume(Number(values.sfxVolume ?? 100) / 100);
+      }
+      if (changed.has("notifyOnlyOnTaskFinish") && typeof renderer.setNotifyOnlyOnTaskFinish === "function") {
+        renderer.setNotifyOnlyOnTaskFinish(Boolean(values.notifyOnlyOnTaskFinish));
+      }
+      settingsModal.sync();
+    });
+
+    if (typeof sound.onBgmChange === "function") {
+      sound.onBgmChange(() => settingsModal.sync());
+    }
+    if (typeof store.subscribe === "function") {
+      store.subscribe((m) => {
+        if (m && Number.isFinite(Number(m.autoPenIdleMs)) && Number(m.autoPenIdleMs) !== Number(settings.get("autoPenIdleMs"))) {
+          settings.set("autoPenIdleMs", Number(m.autoPenIdleMs), { source: "external" });
+        }
+      });
     }
 
     // Manual theme button: always works cleanly & takes precedence over auto-theme until user re-enables Auto-Environment
@@ -2410,6 +3115,7 @@
       manualThemeOverride = true;
       if (renderer.getWeatherState()?.previewId) {
         renderer.setWeatherPreview(null, { snap: true });
+        settings.set("weatherMode", "auto", { source: "external" });
       }
       renderer.setAutoEnvironment(false, { snap: true });
       Appearance.toggleTheme();
@@ -2489,297 +3195,163 @@
     $("view-topic").addEventListener("click", () => setViewMode("topic"));
     $("view-machine").addEventListener("click", () => setViewMode("machine"));
 
-    const searchInput = $("search-input");
-    const searchClear = $("search-clear");
-    const searchDropdown = $("search-dropdown");
-
-    historySearch = (typeof Store.createHistorySearchController === "function" && typeof Actions.searchSuperHistory === "function")
-      ? Store.createHistorySearchController({
-          searchFn: (q, signal) => Actions.searchSuperHistory(q, { signal, limit: 50 }),
-          debounceMs: Store.HISTORY_SEARCH_DEBOUNCE_MS || 260,
-          onUpdate: () => {
-            if (!searchInput || !searchInput.value.trim()) return;
-            const dropdownVisible = searchDropdown && !searchDropdown.classList.contains("hidden");
-            if (document.activeElement === searchInput || dropdownVisible) {
-              renderSearchDropdown(searchInput.value);
-            }
-          },
-        })
-      : null;
-
-    function hideSearchDropdown() {
-      if (searchDropdown) {
-        searchDropdown.classList.add("hidden");
-        searchDropdown.replaceChildren();
-      }
+    const SearchMod = global.ColliePastureSearch;
+    const btnSearch = $("btn-search");
+    const btnSearchKbd = $("btn-search-kbd");
+    const footSearchKbd = $("foot-search-kbd");
+    const isMacEnv = SearchMod && typeof SearchMod.isMacPlatform === "function"
+      ? SearchMod.isMacPlatform()
+      : /Mac|iPhone|iPad|iPod/i.test(navigator.platform || "");
+    const cmdKLabel = isMacEnv ? "⌘K" : "Ctrl+K";
+    if (btnSearchKbd) btnSearchKbd.textContent = cmdKLabel;
+    if (footSearchKbd) footSearchKbd.textContent = cmdKLabel;
+    if (btnSearch) {
+      const scInit = getActiveSkinCopy();
+      btnSearch.title = `搜索${scInit.scene}、${scInit.barn}与全库历史话题及回复内容（快捷键 / 或 ${cmdKLabel}）`;
     }
 
-    function clearSearchAll() {
-      clearTimeout(searchFilterTimer);
-      searchFilterTimer = 0;
-      if (historySearch) historySearch.cancel({ silent: true });
-      searchInput.value = "";
-      searchClear.classList.remove("visible");
-      hideSearchDropdown();
-      renderer.setFilter(activeFilter, "");
-    }
-
-    function openSearchedTopic(tp, isMeadow) {
-      // Clear search spotlight once the user picks a topic so non-matching meadow sheep never stay dimmed behind the popover
-      clearSearchAll();
-      if (isMeadow) {
-        const landing = renderer.flyToTopic(tp.key);
-        drawer.open("topic", tp.key, {
-          anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", tp.key),
-          anchorBox: landing ? landing.anchorBox : renderer.getEntityScreenRect("topic", tp.key),
+    function openTopicFromSearchResult(topicKey, locationKind, topicObj, extraOpts) {
+      const extra = extraOpts || {};
+      const key = String(topicKey || "").trim();
+      if (!key) return;
+      clearAllSpotlightFilters();
+      closeZenPopover();
+      closeTopicContextMenu();
+      if (locationKind === "meadow") {
+        if (isZenModeActive() && store.isZenTopic && !store.isZenTopic(key)) {
+          setZenMode(false, { skipCamera: true });
+        }
+        const landing = renderer.flyToTopic(key, undefined, { durationMs: 1800 });
+        drawer.open("topic", key, {
+          anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", key),
+          anchorBox: landing ? landing.anchorBox : renderer.getEntityScreenRect("topic", key),
           anchorClearance: 64,
+          ...extra,
         });
-      } else {
-        drawer.open("topic", tp.key, {
-          anchor: anchorFromElement(searchInput),
-          ...(tp.isArchive ? { archiveTopic: tp } : {}),
-        });
+        return;
       }
-      searchInput.blur();
-    }
-
-    function openArchiveTopic(tp) {
-      if (!tp || !tp.key) return;
-      clearSearchAll();
-      drawer.open("topic", tp.key, {
-        anchor: anchorFromElement(searchInput),
-        archiveTopic: tp,
+      const isArch = locationKind === "archive" || Boolean(topicObj && topicObj.isArchive);
+      drawer.open("topic", key, {
+        anchor: anchorFromElement(btnSearch),
+        ...(isArch && topicObj ? { archiveTopic: topicObj } : {}),
+        ...extra,
       });
-      searchInput.blur();
     }
 
-    function getArchiveSearchMatches(model, q, excludeKeys) {
-      if (!historySearch || typeof Store.aggregateSearchHistoryTopics !== "function") {
-        return { items: [], status: "idle" };
-      }
-      const hs = historySearch.getState();
-      if (hs.query !== q) {
-        return { items: [], status: "idle" };
-      }
-      if (hs.status === "done") {
-        return {
-          items: Store.aggregateSearchHistoryTopics(hs.rawData, model, q, { maxItems: 8, excludeKeys }),
-          status: "done",
-        };
-      }
-      return { items: [], status: hs.status };
-    }
-
-    function renderSearchDropdown(rawQuery) {
-      if (!searchDropdown) return;
-      const q = String(rawQuery || "").trim();
-      if (!q) { hideSearchDropdown(); return; }
-      const model = store.getModel();
-      const res = Store.searchTopics(model, q);
-      const recentBarn = (res.barn || []).filter((t) => !t.isArchive);
-      const titleArchive = (res.barn || []).filter((t) => Boolean(t.isArchive));
-      const localMatchedKeys = new Set([
-        ...(res.meadow || []).map((t) => t.key),
-        ...recentBarn.map((t) => t.key),
-        ...titleArchive.map((t) => t.key),
-      ]);
-      const remote = getArchiveSearchMatches(model, q, localMatchedKeys);
-      const seenArchiveKeys = new Set();
-      const archiveItems = [];
-      for (const tp of [...titleArchive, ...(remote.items || [])]) {
-        if (!tp || !tp.key || seenArchiveKeys.has(tp.key)) continue;
-        seenArchiveKeys.add(tp.key);
-        archiveItems.push(tp);
-      }
-      searchDropdown.replaceChildren();
-      searchDropdown.classList.remove("hidden");
-
-      const totalCombined = res.meadow.length + recentBarn.length + archiveItems.length;
-      if (!totalCombined && remote.status !== "loading") {
-        const emp = document.createElement("div");
-        emp.className = "search-drop-empty";
-        emp.textContent = remote.status === "error"
-          ? `本地未找到「${q}」，全库历史检索暂不可用`
-          : `未找到包含「${q}」的话题`;
-        searchDropdown.appendChild(emp);
-        return;
-      }
-
-      let isFirst = true;
-      const appendGroup = (groupTitle, items, isMeadow) => {
-        if (!items.length) return;
-        const g = document.createElement("div");
-        g.className = "search-drop-group";
-        g.textContent = groupTitle;
-        searchDropdown.appendChild(g);
-        for (const tp of items) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "search-drop-item" + (isFirst ? " first" : "");
-          btn.setAttribute("role", "option");
-          isFirst = false;
-          const tSpan = document.createElement("span");
-          tSpan.className = "barn-topic-title";
-          tSpan.textContent = tp.title;
-          tSpan.title = tp.title;
-          const bSpan = document.createElement("span");
-          bSpan.className = "badge barn-topic-time " + (isMeadow ? (tp.state || "") : "");
-          bSpan.textContent = isMeadow ? (tp.stateLabel || "草地") : "羊圈";
-          btn.append(tSpan, bSpan);
-          btn.addEventListener("mousedown", (ev) => {
-            ev.preventDefault(); // avoid blur hiding dropdown before click runs
-            openSearchedTopic(tp, isMeadow);
-          });
-          searchDropdown.appendChild(btn);
-        }
-      };
-
-      const appendArchiveGroup = (items) => {
-        if (!items.length) return;
-        const g = document.createElement("div");
-        g.className = "search-drop-group";
-        g.textContent = `历史归档 (${items.length})`;
-        searchDropdown.appendChild(g);
-        for (const tp of items) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "search-drop-item is-archive" + (isFirst ? " first" : "");
-          btn.setAttribute("role", "option");
-          isFirst = false;
-
-          const top = document.createElement("span");
-          top.className = "search-drop-item-top";
-          const tSpan = document.createElement("span");
-          tSpan.className = "barn-topic-title";
-          tSpan.textContent = tp.title;
-          tSpan.title = tp.title;
-          const bSpan = document.createElement("span");
-          bSpan.className = "badge barn-topic-time archive";
-          bSpan.textContent = "历史归档";
-          top.append(tSpan, bSpan);
-
-          const ago = tp.latestAt ? Store.formatDuration(tp.latestAt) : "";
-          const metaParts = [];
-          if (tp.hitCount > 0) metaParts.push(`命中 ${tp.hitCount} 条`);
-          else if (tp.entryCount > 0) metaParts.push(`${tp.entryCount} 条对话`);
-          if (ago) metaParts.push(`${ago}前`);
-          if (tp.latestSummary) metaParts.push(tp.latestSummary);
-          const mSpan = document.createElement("span");
-          mSpan.className = "search-drop-item-meta";
-          mSpan.textContent = metaParts.join(" · ") || "点击加载完整历史对话";
-          mSpan.title = tp.latestSummary || tp.title;
-
-          btn.append(top, mSpan);
-          btn.addEventListener("mousedown", (ev) => {
-            ev.preventDefault();
-            openArchiveTopic(tp);
-          });
-          searchDropdown.appendChild(btn);
-        }
-      };
-
-      appendGroup(`草地话题 (${res.meadow.length})`, res.meadow, true);
-      appendGroup(`羊圈 (${recentBarn.length})`, recentBarn, false);
-      appendArchiveGroup(archiveItems);
-
-      if (remote.status === "loading") {
-        const st = document.createElement("div");
-        st.className = "search-drop-status";
-        st.textContent = "正在检索全库历史归档…";
-        searchDropdown.appendChild(st);
-      } else if (remote.status === "error" && totalCombined > 0) {
-        const st = document.createElement("div");
-        st.className = "search-drop-status";
-        st.textContent = "全库历史检索暂不可用";
-        searchDropdown.appendChild(st);
-      }
-    }
-
-    function syncSearchFilterNow() {
-      clearTimeout(searchFilterTimer);
-      searchFilterTimer = 0;
-      const val = searchInput.value;
-      searchClear.classList.toggle("visible", val.length > 0);
-      if (!val.trim()) {
-        if (historySearch) historySearch.cancel({ silent: true });
-        hideSearchDropdown();
-      }
-      renderer.setFilter(activeFilter, val);
-    }
-
-    searchInput.addEventListener("input", () => {
-      const val = searchInput.value;
-      searchClear.classList.toggle("visible", val.length > 0);
-      if (historySearch) historySearch.schedule(val);
-      renderSearchDropdown(val);
-      clearTimeout(searchFilterTimer);
-      searchFilterTimer = 0;
-      // Clearing search restores every sheep to opacity 1 immediately with 0ms debounce!
-      if (!val.trim()) {
-        renderer.setFilter(activeFilter, "");
-        return;
-      }
-      searchFilterTimer = setTimeout(() => {
-        searchFilterTimer = 0;
-        renderer.setFilter(activeFilter, searchInput.value);
-      }, 90);
-    });
-    searchInput.addEventListener("change", syncSearchFilterNow);
-    searchInput.addEventListener("search", syncSearchFilterNow);
-    searchInput.addEventListener("focus", () => {
-      if (searchInput.value.trim()) {
-        if (historySearch) historySearch.schedule(searchInput.value);
-        renderSearchDropdown(searchInput.value);
-      }
-    });
-    searchInput.addEventListener("blur", () => {
-      setTimeout(hideSearchDropdown, 120);
-      if (!searchInput.value.trim() && renderer.getFilterState && renderer.getFilterState().searchQuery) {
-        syncSearchFilterNow();
-      }
-    });
-    searchInput.addEventListener("keydown", async (ev) => {
-      if (ev.isComposing || ev.keyCode === 229) return;
-      if (ev.key === "Enter") {
-        const q = searchInput.value.trim();
-        if (!q) return;
-        ev.preventDefault();
-        const model = store.getModel();
-        const res = Store.searchTopics(model, q);
-        if (res.meadow.length) {
-          openSearchedTopic(res.meadow[0], true);
-          return;
-        }
-        if (res.barn.length) {
-          openSearchedTopic(res.barn[0], false);
-          return;
-        }
-        let archiveItems = getArchiveSearchMatches(model, q).items;
-        if (!archiveItems.length && historySearch) {
-          await historySearch.runNow(q);
-          if (searchInput.value.trim() !== q) return;
-          archiveItems = getArchiveSearchMatches(store.getModel(), q).items;
-        }
-        if (archiveItems.length) {
-          openArchiveTopic(archiveItems[0]);
-        } else {
-          showToast(`未找到包含「${q}」的话题`);
-        }
-      } else if (ev.key === "Escape") {
-        ev.preventDefault();
+    const zenBtnEl = $("btn-zen");
+    if (zenBtnEl) {
+      zenBtnEl.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        clearSearchAll();
-        searchInput.blur();
+        setZenMode(!isZenModeActive(), { toast: true });
+      });
+    }
+    const zenOutsideBtnEl = $("btn-zen-outside-attn");
+    if (zenOutsideBtnEl) {
+      zenOutsideBtnEl.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const outsideTopics = store.getModel()?.zenSummary?.outsideAttentionTopics || [];
+        if (outsideTopics.length === 1) {
+          jumpToZenOutsideAttentionTopic(outsideTopics[0]);
+        } else if (zenPopoverOpen) {
+          closeZenPopover();
+        } else {
+          openZenPopover();
+        }
+      });
+    }
+    const zopExitZenBtn = $("zop-exit-zen");
+    if (zopExitZenBtn) {
+      zopExitZenBtn.addEventListener("click", () => {
+        setZenMode(false, { toast: true });
+      });
+    }
+    const zenEmptySearchBtn = $("zen-empty-search");
+    if (zenEmptySearchBtn) {
+      zenEmptySearchBtn.addEventListener("click", () => {
+        if (searchPalette) searchPalette.open({ selectExisting: false, triggerEl: btnSearch });
+      });
+    }
+    const zenEmptyExitBtn = $("zen-empty-exit");
+    if (zenEmptyExitBtn) {
+      zenEmptyExitBtn.addEventListener("click", () => {
+        setZenMode(false, { toast: true });
+      });
+    }
+    document.addEventListener("mousedown", (ev) => {
+      if (zenPopoverOpen) {
+        const wrap = $("btn-zen-outside-attn")?.parentElement;
+        if (wrap && !wrap.contains(ev.target)) closeZenPopover();
+      }
+      if (contextMenuOpen) {
+        const menu = $("topic-context-menu");
+        if (menu && !menu.contains(ev.target)) closeTopicContextMenu();
       }
     });
-    searchClear.addEventListener("click", clearSearchAll);
-    global.addEventListener("resize", () => {
-      // If responsive CSS hides .search-wrap at narrow widths, never leave an unreachable search query dimming the flock!
-      const wrap = searchInput.closest(".search-wrap");
-      if (wrap && searchInput.value.trim() && global.getComputedStyle(wrap).display === "none") {
-        clearSearchAll();
-      }
-    });
+    syncZenUI(store.getModel());
+
+    if (SearchMod && typeof SearchMod.createSearchPalette === "function") {
+      searchPalette = SearchMod.createSearchPalette({
+        modalEl: $("search-modal"),
+        cardEl: $("search-card"),
+        inputEl: $("search-input"),
+        clearEl: $("search-clear"),
+        closeEl: $("search-close"),
+        metaEl: $("search-meta"),
+        panelEl: $("search-panel"),
+        listEl: $("search-dropdown"),
+        hintEl: $("search-hint"),
+        triggerBtn: btnSearch,
+        getModel: () => store.getModel(),
+        getPetName: () => {
+          const m = store.getModel();
+          return (m && m.identity && m.identity.displayName) || "Collie";
+        },
+        getSkinCopy: () => getActiveSkinCopy(),
+        isZenTopic: (k) => Boolean(store.isZenTopic && store.isZenTopic(k)),
+        onToggleZenTopic: (k, title) => handleToggleZenTopic(k, title),
+        searchRemote: (q, opts) => {
+          if (typeof Actions.searchCollieCmdK === "function") {
+            return Actions.searchCollieCmdK(q, opts);
+          }
+          return Actions.searchSuperHistory(q, { signal: opts?.signal, limit: 30 });
+        },
+        onOpenChange: (isOpen) => {
+          if (isOpen) {
+            closeWeatherPopover();
+            closeSkinPopover();
+            closeGamePopover();
+            closeZenPopover();
+            closeTopicContextMenu();
+            if (drawer.hasOpenSelectionQuote && drawer.hasOpenSelectionQuote()) drawer.dismissSelectionQuote();
+          }
+        },
+        onSelectTopic: (tp) => {
+          if (!tp) return;
+          openTopicFromSearchResult(tp.topicKey, tp.locationKind, tp.topicObj);
+        },
+        onSelectReply: (hit) => {
+          if (!hit) return;
+          const targetId = String(hit.targetId || hit.id || "").trim();
+          const key = hit.locationKind === "free" ? "__free__" : String(hit.topicKey || hit.topic || "").trim();
+          if (!key) return;
+          openTopicFromSearchResult(key, hit.locationKind, hit.topicObj, {
+            locateEntryId: targetId,
+            locateFallbackEntry: hit,
+          });
+        },
+        onSelectAgent: (ag) => {
+          if (!ag) return;
+          clearAllSpotlightFilters();
+          if (ag.topicKey) {
+            openTopicFromSearchResult(ag.topicKey, ag.locationKind || "barn", ag.topicObj);
+            return;
+          }
+          if (ag.name) {
+            drawer.open("agent", ag.name, { anchor: anchorFromElement(btnSearch) });
+          }
+        },
+      });
+    }
 
     $("btn-zoom-in").addEventListener("click", () => renderer.zoomBy(1.22));
     $("btn-zoom-out").addEventListener("click", () => renderer.zoomBy(0.82));
@@ -3008,6 +3580,8 @@
     function openGamePopover() {
       if (skinPopoverOpen) closeSkinPopover();
       if (weatherPopoverOpen) closeWeatherPopover();
+      if (zenPopoverOpen) closeZenPopover();
+      if (contextMenuOpen) closeTopicContextMenu();
       gamePopoverOpen = true;
       renderGamePopover();
       const pop = $("game-popover");
@@ -3354,7 +3928,9 @@
       if (drawer.isOpen()) drawer.close();
       if (skinPopoverOpen) closeSkinPopover();
       if (weatherPopoverOpen) closeWeatherPopover();
-      hideSearchDropdown();
+      closeZenPopover();
+      closeTopicContextMenu();
+      if (searchPalette && searchPalette.isOpen()) searchPalette.close({ refocus: false });
       tooltip.classList.remove("visible");
       if (typeof renderer.cancelDrag === "function") renderer.cancelDrag();
       if (document.activeElement && isEditableTarget(document.activeElement)) {
@@ -3427,6 +4003,7 @@
       } else {
         renderer.renderOnce();
       }
+      syncZenUI(store.getModel());
       if (opts && opts.openAttention) {
         cycleNextAttention();
       }
@@ -3493,6 +4070,7 @@
       gameSoundBtn.addEventListener("click", () => {
         const on = sound.toggle();
         syncSoundBtn();
+        settings.set("sfxEnabled", on, { source: "external" });
         const sc = getActiveSkinCopy();
         showToast(on ? (sc.isDefaultPasture ? "游戏与牧场音效已开启" : `游戏与${sc.scene}音效已开启`) : "已静音");
       });
@@ -3584,7 +4162,32 @@
         // Prevent normal pasture shortcuts while in Game Mode
         return;
       }
+      const shortcutCtx = {
+        gameModeActive: Boolean(activeGameSession),
+        settingsModalOpen: Boolean(settingsModal && settingsModal.isOpen()),
+        lightboxOpen: Boolean(drawer.isLightboxOpen && drawer.isLightboxOpen()),
+        activeElement: document.activeElement,
+      };
+      if (searchPalette && SearchMod && SearchMod.shouldTriggerCmdKShortcut(e, shortcutCtx)) {
+        e.preventDefault();
+        searchPalette.open({ selectExisting: true, triggerEl: btnSearch });
+        return;
+      }
+      if (searchPalette && searchPalette.isOpen()) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          searchPalette.close({ refocus: true });
+        }
+        return;
+      }
       const typing = isEditableTarget(e.target) || isEditableTarget(document.activeElement);
+      if (settingsModal && settingsModal.isOpen()) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          settingsModal.close();
+        }
+        return;
+      }
       if (typing) {
         if (e.key === "Escape") {
           const active = isEditableTarget(e.target) ? e.target : document.activeElement;
@@ -3595,17 +4198,30 @@
       if (e.key === "Escape") {
         if (drawer.hasOpenSelectionQuote && drawer.hasOpenSelectionQuote()) drawer.dismissSelectionQuote();
         else if (renderer.isDragging && renderer.isDragging()) renderer.cancelDrag();
+        else if (contextMenuOpen) closeTopicContextMenu();
+        else if (zenPopoverOpen) closeZenPopover();
         else if (gamePopoverOpen) closeGamePopover();
         else if (skinPopoverOpen) closeSkinPopover();
         else if (weatherPopoverOpen) closeWeatherPopover();
         else if (drawer.isLightboxOpen && drawer.isLightboxOpen()) drawer.closeLightbox();
         else if (drawer.isOpen()) drawer.close();
-        else if (activeFilter || searchInput.value.trim() || (renderer.hasActiveFilter && renderer.hasActiveFilter())) clearAllSpotlightFilters();
+        else if (activeFilter || (renderer.hasActiveFilter && renderer.hasActiveFilter())) clearAllSpotlightFilters();
         else if (expandedTopicKey) { expandedTopicKey = null; recomputeAndDraw(false); }
         return;
       }
+      if (SearchMod && typeof SearchMod.shouldTriggerZenShortcut === "function" && SearchMod.shouldTriggerZenShortcut(e, {
+        ...shortcutCtx,
+        searchModalOpen: Boolean(searchPalette && searchPalette.isOpen()),
+      })) {
+        e.preventDefault();
+        setZenMode(!isZenModeActive(), { toast: true });
+        return;
+      }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === "/") { e.preventDefault(); searchInput.focus(); }
+      if (e.key === "/") {
+        e.preventDefault();
+        if (searchPalette) searchPalette.open({ selectExisting: false, triggerEl: btnSearch });
+      }
       else if (e.key === "n" || e.key === "N") {
         e.preventDefault();
         drawer.open("whistle", "", {
@@ -3615,7 +4231,11 @@
           anchorClearance: 64,
         });
       }
-      else if (e.key === " ") { e.preventDefault(); renderer.fitWorld(true); }
+      else if (e.key === " ") {
+        e.preventDefault();
+        if (isZenModeActive() && typeof renderer.focusZenCenter === "function") renderer.focusZenCenter(true);
+        else renderer.fitWorld(true);
+      }
       else if (e.key === "v" || e.key === "V") { e.preventDefault(); setViewMode(viewMode === "topic" ? "machine" : "topic"); }
       else if (e.key === "w" || e.key === "W") {
         e.preventDefault();
@@ -3651,6 +4271,12 @@
       getCreatureStates: () => renderer.getCreatureStates(),
       getSheepOpacityStates: () => renderer.getSheepOpacityStates(),
       getFilterState: () => renderer.getFilterState(),
+      getHighlightState: () => (renderer.getHighlightState ? renderer.getHighlightState() : null),
+      getZenState: () => ({
+        zenMode: isZenModeActive(),
+        zenTopicKeys: store.getZenTopicKeys ? store.getZenTopicKeys() : [],
+        outsideAttentionCount: store.getModel()?.zenSummary?.outsideAttentionTopicCount || 0,
+      }),
       getContextAlpha: () => renderer.getContextAlpha(),
       getWindCssVars: () => {
         const rootEl = document.documentElement;
@@ -3676,6 +4302,21 @@
       store,
       drawer,
       sound,
+      settings,
+      openSettingsModal: () => settingsModal.open(),
+      closeSettingsModal: () => settingsModal.close(),
+      isSettingsModalOpen: () => settingsModal.isOpen(),
+      openSearchPalette: (opts) => (searchPalette ? searchPalette.open(opts) : false),
+      closeSearchPalette: (opts) => (searchPalette ? searchPalette.close(opts) : false),
+      isSearchPaletteOpen: () => Boolean(searchPalette && searchPalette.isOpen()),
+      getZenMode: isZenModeActive,
+      setZenMode,
+      toggleZenMode: () => setZenMode(!isZenModeActive(), { toast: true }),
+      getZenTopicKeys: () => (store.getZenTopicKeys ? store.getZenTopicKeys() : []),
+      isZenTopic: (k) => Boolean(store.isZenTopic && store.isZenTopic(k)),
+      toggleZenTopic: (k, title) => handleToggleZenTopic(k, title),
+      getHighlightState: () => (renderer.getHighlightState ? renderer.getHighlightState() : null),
+      flyToTopic: (k, color, opts) => renderer.flyToTopic(k, color, opts),
       camera: renderer.camera,
       weather: renderer.weather,
       setEffectsEnabled,

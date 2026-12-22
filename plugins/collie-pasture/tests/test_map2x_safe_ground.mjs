@@ -40,11 +40,18 @@ test("2x World Map: 1:1 default character scale, wheel zoom-out panorama, zero b
   assert.ok(Math.abs(cam.state.tx - (1440 - layout.WORLD_W * cam.state.scale)) < 0.01, "Panning past right edge must clamp cleanly");
   assert.ok(Math.abs(cam.state.ty - (900 - layout.WORLD_H * cam.state.scale)) < 0.01, "Panning past bottom edge must clamp cleanly");
 
-  // 3. Wheel zoom-out still reaches full 2784x1566 panorama
+  // 3. Wheel zoom-out reaches widest borderless cover panorama (full height on 16:10 viewport, zero borders on all 4 sides)
   for (let i = 0; i < 12; i++) cam.zoomBy(0.85, 720, 450);
   for (let i = 0; i < 50; i++) cam.step(0.03);
   const rectFull = cam.getViewportWorldRect();
-  assert.ok(rectFull.w >= layout.WORLD_W - 2, `Wheel zoom-out must reach full 2784 world width, got ${rectFull.w}`);
+  assert.ok(
+    Math.abs(cam.state.scale - cam.computeMinZoomScale()) < 0.001,
+    `Wheel zoom-out must clamp at cover minScale (${cam.computeMinZoomScale()}), got ${cam.state.scale}`
+  );
+  assert.ok(rectFull.h >= layout.WORLD_H - 1 && rectFull.h <= layout.WORLD_H + 1, `On 1440x900 (16:10), cover zoom-out must span full 1566 world height, got ${rectFull.h}`);
+  assert.ok(rectFull.w <= layout.WORLD_W + 0.5 && rectFull.x >= -0.01 && rectFull.y >= -0.01, "Cover zoom-out must never expose borders outside world bounds");
+  assert.ok(cam.state.tx <= 0.001 && cam.state.tx + layout.WORLD_W * cam.state.scale >= 1440 - 0.001);
+  assert.ok(cam.state.ty <= 0.001 && cam.state.ty + layout.WORLD_H * cam.state.scale >= 900 - 0.001);
 
   // 4. Space / resetCamera restores comfortable 1:1 scale
   cam.resetCamera(false);
@@ -356,4 +363,149 @@ test("Skin scene.landmarks override: scales 1920x1080 barn/bowl/pen/mailbox & ke
   } finally {
     sprites.unregisterExternalSkins();
   }
+});
+
+test("Cover minScale & zero-border invariant: ultrawide, standard, portrait & 390px mobile across all map aspect ratios, resize, zoom presets & minimap", () => {
+  function assertBorderless(cam, label) {
+    const { viewW, viewH, worldW, worldH, scale, tx, ty } = cam.state;
+    const cover = Math.max(viewW / worldW, viewH / worldH);
+    assert.ok(
+      scale >= cover - 1e-6,
+      `[${label}] scale ${scale} fell below cover floor ${cover} (${viewW}x${viewH} vs ${worldW}x${worldH})`
+    );
+    assert.ok(tx <= 0.01, `[${label}] left border exposed: tx=${tx}`);
+    assert.ok(ty <= 0.01, `[${label}] top border exposed: ty=${ty}`);
+    assert.ok(tx + worldW * scale >= viewW - 0.01, `[${label}] right border exposed: right=${tx + worldW * scale} < ${viewW}`);
+    assert.ok(ty + worldH * scale >= viewH - 0.01, `[${label}] bottom border exposed: bottom=${ty + worldH * scale} < ${viewH}`);
+
+    const wr = cam.getViewportWorldRect();
+    assert.ok(wr.x >= -0.05 && wr.y >= -0.05, `[${label}] viewport world rect has negative origin (${wr.x}, ${wr.y})`);
+    assert.ok(wr.x + wr.w <= worldW + 0.05, `[${label}] viewport world rect overflows right (${wr.x + wr.w} > ${worldW})`);
+    assert.ok(wr.y + wr.h <= worldH + 0.05, `[${label}] viewport world rect overflows bottom (${wr.y + wr.h} > ${worldH})`);
+  }
+
+  const worldConfigs = [
+    { name: "2x-16:9", w: 2784, h: 1566 },
+    { name: "1x-16:9", w: 1920, h: 1080 },
+    { name: "ultrawide-skin", w: 3200, h: 1200 },
+    { name: "square-skin", w: 2048, h: 2048 },
+  ];
+  const viewports = [
+    { name: "ultrawide-2560x1000", w: 2560, h: 1000 },
+    { name: "wide-2000x1000", w: 2000, h: 1000 },
+    { name: "desktop-1920x1080", w: 1920, h: 1080 },
+    { name: "laptop-1440x900", w: 1440, h: 900 },
+    { name: "tablet-768x1024", w: 768, h: 1024 },
+    { name: "mobile-390x844", w: 390, h: 844 },
+    { name: "mobile-390x664", w: 390, h: 664 },
+    { name: "8k-7680x4320", w: 7680, h: 4320 },
+  ];
+
+  for (const wc of worldConfigs) {
+    for (const vp of viewports) {
+      const cam = camera.createCamera({ worldW: wc.w, worldH: wc.h });
+      cam.setViewport(vp.w, vp.h);
+
+      // 1. All 3 defaultZoom modes must be strictly borderless
+      const scales = {};
+      for (const mode of ["panorama", "comfort", "close"]) {
+        cam.setDefaultZoomMode(mode);
+        cam.fitWorld(false);
+        assertBorderless(cam, `${wc.name}@${vp.name}/${mode}`);
+        scales[mode] = cam.state.scale;
+      }
+      assert.ok(scales.panorama <= scales.comfort + 1e-6, `${wc.name}@${vp.name}: panorama (${scales.panorama}) <= comfort (${scales.comfort})`);
+      assert.ok(scales.comfort <= scales.close + 1e-6, `${wc.name}@${vp.name}: comfort (${scales.comfort}) <= close (${scales.close})`);
+
+      // 2. Aggressive wheel zoom-out at corners must NEVER expose borders on any intermediate frame
+      cam.zoomBy(1.5, vp.w * 0.5, vp.h * 0.5);
+      for (let i = 0; i < 20; i++) cam.step(0.03);
+      cam.panImmediate(-99999, -99999);
+      assertBorderless(cam, `${wc.name}@${vp.name}/pan-br`);
+
+      for (let i = 0; i < 25; i++) {
+        cam.zoomBy(0.8, vp.w * 0.1, vp.h * 0.9);
+        cam.step(0.03);
+        assertBorderless(cam, `${wc.name}@${vp.name}/zoom-out-step-${i}`);
+      }
+      for (let i = 0; i < 40; i++) cam.step(0.05);
+      assertBorderless(cam, `${wc.name}@${vp.name}/zoom-out-settled`);
+      assert.ok(
+        Math.abs(cam.state.scale - cam.computeMinZoomScale()) < 0.001,
+        `${wc.name}@${vp.name}: min zoom must settle at cover floor ${cam.computeMinZoomScale()}, got ${cam.state.scale}`
+      );
+
+      // 3. Extreme pan clamp at min zoom
+      cam.panImmediate(50000, 50000);
+      assertBorderless(cam, `${wc.name}@${vp.name}/min-pan-tl`);
+      cam.panImmediate(-50000, -50000);
+      assertBorderless(cam, `${wc.name}@${vp.name}/min-pan-br`);
+
+      // 4. focusWorldRect, focusWorldPoint, and setFollowTarget with tiny scale must respect cover floor
+      cam.focusWorldRect(0, 0, wc.w * 2, wc.h * 2, 0);
+      for (let i = 0; i < 30; i++) cam.step(0.04);
+      assertBorderless(cam, `${wc.name}@${vp.name}/focusRect-huge`);
+
+      cam.focusWorldPoint(wc.w * 0.5, wc.h * 0.5, 0.05);
+      for (let i = 0; i < 30; i++) cam.step(0.04);
+      assertBorderless(cam, `${wc.name}@${vp.name}/focusPoint-tiny`);
+
+      cam.setFollowTarget({ x: wc.w * 0.2, y: wc.h * 0.8 }, { lerp: 8, deadzone: 2, scale: 0.05 });
+      for (let i = 0; i < 30; i++) cam.step(0.04);
+      assertBorderless(cam, `${wc.name}@${vp.name}/followTarget-tiny`);
+      cam.setFollowTarget(null);
+    }
+  }
+
+  // 5. Window resize sequence (including mid-animation resize) + setWorldSize + clampState
+  const camResize = camera.createCamera({ worldW: 2784, worldH: 1566 });
+  camResize.setViewport(1440, 900);
+  camResize.fitPanorama(false);
+  assertBorderless(camResize, "resize-start-1440x900");
+
+  // Trigger animated zoom then resize across ultrawide -> mobile -> 16:9
+  camResize.zoomBy(1.4, 720, 450);
+  camResize.step(0.016);
+  for (const [rw, rh] of [[2560, 1000], [390, 844], [2000, 1000], [1920, 1080], [390, 664]]) {
+    camResize.setViewport(rw, rh);
+    assertBorderless(camResize, `resize-${rw}x${rh}`);
+  }
+
+  // Dynamic world size switch after initialization
+  camResize.setWorldSize(3200, 1200);
+  assertBorderless(camResize, "setWorldSize-3200x1200");
+  camResize.setWorldSize(2784, 1566);
+  assertBorderless(camResize, "setWorldSize-2784x1566");
+
+  // Stale snapshot restored after resize to ultrawide -> clampState eliminates any border
+  camResize.setViewport(2560, 1000);
+  camResize.state.scale = 0.5;
+  camResize.state.targetScale = 0.5;
+  camResize.state.tx = 200;
+  camResize.state.ty = 120;
+  camResize.clampState();
+  assertBorderless(camResize, "clampState-after-stale-snapshot");
+
+  // 6. Minimap viewport box math & visibility consistency across aspect ratios at panorama
+  const mw = 168, mh = 96;
+  const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const checkMinimap = (vw, vh, expectVisible) => {
+    const c = camera.createCamera({ worldW: 2784, worldH: 1566 });
+    c.setViewport(vw, vh);
+    c.fitPanorama(false);
+    const wr = c.getViewportWorldRect();
+    const visible = wr.w < 2784 * 0.92 || wr.h < 1566 * 0.92;
+    assert.equal(visible, expectVisible, `Minimap visibility at ${vw}x${vh} panorama`);
+    const sx = mw / 2784, sy = mh / 1566;
+    const vx1 = clampNum(wr.x * sx, 1, mw - 9);
+    const vy1 = clampNum(wr.y * sy, 1, mh - 9);
+    const vx2 = clampNum((wr.x + wr.w) * sx, vx1 + 8, mw - 1);
+    const vy2 = clampNum((wr.y + wr.h) * sy, vy1 + 8, mh - 1);
+    assert.ok(vx1 >= 1 && vx2 <= mw - 1 && vx2 - vx1 >= 8, `Minimap X box valid at ${vw}x${vh}`);
+    assert.ok(vy1 >= 1 && vy2 <= mh - 1 && vy2 - vy1 >= 8, `Minimap Y box valid at ${vw}x${vh}`);
+  };
+  checkMinimap(1920, 1080, false); // exact 16:9 covers 100% -> minimap hidden
+  checkMinimap(1440, 900, true);   // 16:10 crops ~10% width -> minimap visible
+  checkMinimap(2560, 1000, true);  // ultrawide crops ~30% height -> minimap visible
+  checkMinimap(390, 844, true);    // 390px mobile portrait crops ~74% width -> minimap visible
 });

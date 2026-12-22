@@ -20,9 +20,10 @@ Collie Topic-first 2.5D 可视化交互草原插件（支持 **Linux** 与 **mac
 
 ## Key Features / 核心特性
 
-- **Topic-First 2.5D Meadow (`话题羊群` ↔ `机器分布`) & 2× Panoramic Map (`2784×1566`)**:
-  - 1 sheep = 1 active topic (parallel workers roll up cleanly with badge counts), with 4-direction walk cycles, ground shadows, clean `!` pending corner badges, and anti-overlap layout across a **2× wide panoramic world (`2784×1566`)**.
-  - Opens at a comfortable **1:1 default character scale** with strict zero-black-bar pan clamping, scroll-wheel zoom-out to full panorama, and an interactive **Minimap** (red/white viewport box with click/drag jump).
+- **Topic-First 2.5D Meadow (`话题羊群` ↔ `机器分布`), Activity-Based Depth Sorting & 2× Panoramic Map (`2784×1566`)**:
+  - 1 sheep = 1 active topic (parallel workers roll up cleanly with badge counts), with 4-direction walk cycles, ground shadows, clean `!` pending corner badges, **activity-based Y-axis depth layering** (active topics foreground, stale topics behind, scheduled/timer-only topics in the backmost row with one-click re-sort), and anti-overlap layout across a **2× wide panoramic world (`2784×1566`)**.
+  - Opens at a comfortable **1:1 default character scale** with **cover `minScale` viewport-border clamping** across ultrawide/portrait/mobile ratios, scroll-wheel zoom-out to full panorama, and an interactive **Minimap** (red/white viewport box with click/drag jump).
+  - **Zen Focus Mode (`专注模式` / `Z`)**: Toggle an independent Zen watchlist that concentrates only focused topics in the foreground comfort zone, surfaces a quiet outside-attention badge for off-list alerts with smooth locate halo, and **auto-enrolls newly created topics** (including async topic classification).
   - **Full Wide-Ground Free-Drag**: Drag any topic sheep freely across the entire wide flat meadow with perspective/boundary clamping, `localStorage` persistence, and one-click reset.
   - Press `V` (or toggle in the top bar) to switch between **Topic Flock** and **Machine Camps**.
 - **2 Built-in Original Themes & External DIY Skin Pack Protocol (`画风皮肤` / Skin SDK v1)**:
@@ -38,9 +39,12 @@ Collie Topic-first 2.5D 可视化交互草原插件（支持 **Linux** 与 **mac
   - Automatically adapts sky, lighting, multi-variant watercolor/ink clouds with pixel-accurate mountain/tree foreground occlusion, rain, snow, fog, thunder, and unified **real-time wind speed coupling** (windmill blades, grass/wildflowers, tree canopies, drifting clouds, and sparse leaves) to your local weather (gracefully falls back to local system clock offline).
   - Supports **Pinned City** search & server-side persistence (`location.json` in `${COLLIE_DIR}/collie-pasture/`, never committed), weather & wind-speed preview presets, and an Eco Mode toggle.
   - Browser geolocation (`navigator.geolocation`) is **never** prompted automatically on page load — it is only requested when you explicitly click the locate/refresh button in the weather popover.
-- **Widenable Topic Popover, Earlier-History Pagination, Auto-Read Sync, Inline Decisions, Selection-Quote Reply & Silent `N` Composer**:
-  - Click any sheep to open a nearby non-overlapping chat & decision popover with full GFM Markdown (tables, code blocks, callouts, image attachments), **upward earlier-history pagination** (`/api/super/earlier` with `scrollTop` anchoring), **live open-drawer `read_cursor` auto-advance** (debounced + immediate flush on close/switch), one-click **Widen / Restore** & edge drag-resize, auto-scroll to latest message, **inline pending decision buttons & native `补充一句` custom reply** directly on the original message bubble, and an independent non-overlapping offscreen reminder strip with one-click locate & session dismiss.
-  - **Native-Parity Selection Quote Reply**: Select any text inside a topic message bubble to reveal a floating `引用回复` button; sends structured `re` + `quote_text` fields via Collie Hub `/api/super/say` (matching Collie's native quote reply protocol rather than prepending `> quote` to the message text).
+- **Widenable & Draggable Topic Popover, Inline Agent Output Viewer, Unified Settings (`⚙️`) & Native Full-Text Search (`/` / `Cmd+K`)**:
+  - Click any sheep to open a nearby non-overlapping chat & decision popover (draggable by header with viewport clamping, one-click **Widen / Restore** & edge drag-resize) with full GFM Markdown (tables, code blocks, callouts, image attachments), **upward earlier-history pagination** (`/api/super/earlier` with `scrollTop` anchoring), **live open-drawer `read_cursor` auto-advance** (debounced + immediate flush on close/switch, regression-hardened so sending replies never reverts read state), auto-scroll to latest message, **inline pending decision buttons & native `补充一句` custom reply** directly on the original message bubble, and an independent non-overlapping offscreen reminder strip with one-click locate & session dismiss.
+  - **Inline Topic Agent Output Viewer**: Pinned collapsible single-line Agents summary strip above the scrollable chat feed (expandable with wrapping for 11+ workers) allowing inline inspection of each topic worker's output aligned with Collie.
+  - **Native-Parity Quote Reply**: Quote main Agent replies directly via button or select any text inside a topic message bubble to reveal a floating `引用回复` button; sends structured `re` + `quote_text` fields via Collie Hub `/api/super/say` (matching Collie's native quote reply protocol rather than prepending `> quote` to the message text).
+  - **Native-Aligned Full-Text Search Palette (`/` or `Cmd+K` / `Ctrl+K`)**: Unified modal search palette aligned with Collie's native search experience across meadow topics, Barn archive, agents, and full-database message history with snippet highlighting and direct jump-to-message.
+  - **Unified Extensible Settings Modal (`⚙️`)**: Centralized preferences modal for notification granularity (including **per-Agent `notifyOnlyOnTaskFinish`**), drawer activity visibility (`hideDrawerActivity` with synchronized unread count), audio/BGM, camera, Zen defaults, and auto-pen thresholds.
   - **Native-Aligned Whistle Composer**: Press `N` to silently open the auto-focusing composer (without startling the flock) aligned with Collie's native new-topic composer and collapsible dispatch options.
 - **Full-DB Historical Search & Configurable Auto-Pen Barn (`羊圈`)**:
   - Idle completed topics automatically return to the Barn after a configurable threshold (hours, days, or custom duration), while active/open-dialog topics are shielded; release any archived topic back to the meadow in one click.
@@ -104,7 +108,8 @@ rm -rf "${COLLIE_DIR:-$HOME/.collie}/collie-pasture"
 
 | Key | Action |
 | --- | --- |
-| `/` | Focus search bar (searches both meadow & Barn topics) |
+| `/` or `Cmd+K` / `Ctrl+K` | Open native-aligned full-text search palette (meadow, Barn, agents & DB history) |
+| `Z` | Toggle **Zen Focus Mode** (`专注模式`) |
 | `N` | Open Whistle dispatch drawer (new topic or direct agent spawn) |
 | `V` | Toggle **Topic Flock** ↔ **Machine Camps** view |
 | `W` | Toggle weather & environment preview popover |
@@ -119,8 +124,8 @@ rm -rf "${COLLIE_DIR:-$HOME/.collie}/collie-pasture"
 # Python backend, weather security & proxy_guard tests
 python3 -m unittest discover -s plugins/collie-pasture/tests -v
 
-# Frontend store, layout, Markdown, actions, popover & weather tests (Node 20+)
-node --test plugins/collie-pasture/tests/test_store.mjs plugins/collie-pasture/tests/test_whistle_pet_control.mjs
+# Frontend store, layout, settings, search, Zen mode, drawer, audio & weather tests (Node 20+)
+node --test plugins/collie-pasture/tests/test_*.mjs
 
 # Strict manifest validation
 collie plugin validate --strict plugins/collie-pasture

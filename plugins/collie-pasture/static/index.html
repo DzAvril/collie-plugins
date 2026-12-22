@@ -56,6 +56,27 @@
               <button id="view-topic" type="button" class="active" role="tab" aria-selected="true" title="快捷键 V：一只羊代表一个活跃话题">话题羊群</button>
               <button id="view-machine" type="button" role="tab" aria-selected="false" title="快捷键 V：按机器分布查看">机器分布</button>
             </div>
+            <div class="zen-wrap">
+              <button id="btn-zen" class="pill pill-zen" type="button" aria-pressed="false" title="Zen 专注模式：仅展示关注名单内的话题并前景居中（快捷键 Z）">
+                <span class="zen-dot" aria-hidden="true"></span>
+                <span class="zen-label">Zen</span>
+                <span id="zen-count" class="count hidden">0</span>
+              </button>
+              <button id="btn-zen-outside-attn" class="pill pill-zen-outside hidden" type="button" aria-expanded="false" aria-controls="zen-outside-popover" title="Zen 外待拍板话题">
+                <span class="zen-outside-dot" aria-hidden="true"></span>
+                <span id="zen-outside-text">外 +0 !</span>
+              </button>
+              <div id="zen-outside-popover" class="zen-outside-popover hidden" role="dialog" aria-label="Zen 外待拍板话题">
+                <div class="zop-head">
+                  <span class="zop-title">Zen 外待拍板</span>
+                  <span id="zop-sub" class="zop-sub">点击定位并处理</span>
+                </div>
+                <div id="zop-list" class="zop-list" role="menu" aria-label="Zen 外待拍板列表"></div>
+                <div class="zop-foot">
+                  <button id="zop-exit-zen" class="zop-exit-btn" type="button">退出 Zen 查看全量</button>
+                </div>
+              </div>
+            </div>
             <div class="weather-wrap">
               <button id="btn-weather" class="pill pill-weather" type="button" aria-expanded="false" aria-controls="weather-popover" title="点击展开环境天气面板（快捷键 W 切换预览）">
                 <span id="weather-icon" class="weather-icon">☀</span>
@@ -126,11 +147,14 @@
                 <div id="wp-wind-grid" class="wp-wind-grid" role="group" aria-label="预览草原风速档位"></div>
               </div>
             </div>
-            <div class="search-wrap">
-              <input id="search-input" class="search-input" type="text" role="searchbox" placeholder="筛选 (/)" title="快捷键 /：搜索本地草地、羊圈与全库历史归档话题" aria-label="搜索本地与全库历史话题或 Agent" autocomplete="off">
-              <button id="search-clear" class="search-clear" type="button" aria-label="清空筛选">×</button>
-              <div id="search-dropdown" class="search-dropdown hidden" role="listbox" aria-label="话题筛选结果"></div>
-            </div>
+            <button id="btn-search" class="pill pill-search" type="button" aria-expanded="false" aria-controls="search-modal" aria-label="搜索话题、回复内容与 Agent" title="搜索话题、回复内容与 Agent（快捷键 / 或 Cmd+K）">
+              <svg class="search-btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="6.5"></circle>
+                <path d="M16 16l4.2 4.2"></path>
+              </svg>
+              <span class="btn-search-label">搜索</span>
+              <span id="btn-search-kbd" class="btn-search-kbd" aria-hidden="true">/</span>
+            </button>
             <button id="btn-labels" class="btn-icon" type="button" aria-pressed="true" title="隐藏/显示话题羊名称（当前显示，点击隐藏）" aria-label="隐藏/显示话题羊名称">
               <svg id="labels-icon-on" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
@@ -233,6 +257,12 @@
               </div>
             </div>
             <button id="btn-theme" class="btn-icon" type="button" title="切换日景 / 月夜主题">◐</button>
+            <button id="btn-settings" class="btn-icon btn-settings" type="button" aria-expanded="false" aria-controls="settings-modal" aria-label="打开牧场设置" title="牧场设置（话题与抽屉、场景与画面、音频与提醒）">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+              </svg>
+            </button>
             <button id="btn-whistle" class="btn-primary" type="button" title="快捷键 N：吹哨给 Collie 统筹或直派 Agent">♪ 吹哨</button>
           </div>
         </header>
@@ -243,6 +273,12 @@
           <button id="empty-hint-start" class="foot-btn" type="button">发起话题</button>
           <button id="empty-hint-close" class="empty-hint-close" type="button" aria-label="收起提示">×</button>
         </div>
+        <div id="zen-empty-hint" class="empty-hint zen-empty-hint hidden" role="status">
+          <span id="zen-empty-text">Zen 关注名单为空 · 按 <span class="kbd">/</span> 搜索或右键人物加入 Zen，按 <span class="kbd">Z</span> 退出</span>
+          <button id="zen-empty-search" class="foot-btn" type="button">搜索加入</button>
+          <button id="zen-empty-exit" class="foot-btn" type="button">退出 Zen</button>
+        </div>
+        <div id="topic-context-menu" class="topic-context-menu hidden" role="menu" aria-label="话题快捷操作"></div>
         <div id="tooltip" class="tooltip" role="tooltip"></div>
         <div id="minimap-wrap" class="minimap-wrap" title="缩略导航图（点击跳转视角）">
           <canvas id="minimap-canvas"></canvas>
@@ -430,7 +466,8 @@
             <span id="foot-sse">连接中…</span>
             <span id="foot-fps" class="kbd-hint"></span>
             <span class="kbd-hint foot-keys">
-              <span><span class="kbd">/</span> 筛</span>
+              <span><span class="kbd">/</span> <span id="foot-search-kbd" class="kbd">⌘K</span> 搜</span>
+              <span><span class="kbd">Z</span> Zen</span>
               <span><span class="kbd">N</span> 吹哨</span>
               <span><span class="kbd">W</span> 天气</span>
               <span><span class="kbd">V</span> 视图</span>
@@ -479,6 +516,7 @@
               <button id="popover-close" class="popover-close" type="button" aria-label="关闭弹窗" title="关闭 (Esc)">×</button>
             </div>
           </div>
+          <div id="popover-agents" class="popover-agents hidden" aria-label="话题关联 Agent" hidden></div>
           <div id="popover-body" class="popover-body"></div>
           <div id="popover-foot" class="popover-foot hidden"></div>
           <div class="popover-resize-handle popover-resize-left hidden" data-resize-edge="left" role="separator" aria-orientation="vertical" aria-label="向左拖拽调整弹窗宽度" title="拖拽调整宽度（双击切换加宽/还原）"></div>
@@ -507,6 +545,35 @@
     </button>
   </div>
 
+  <div id="settings-modal" class="settings-backdrop hidden" aria-hidden="true"></div>
+
+  <!-- Centered Cmd+K / '/' Full-Text Search Palette (aligned with Collie native Cmd+K) -->
+  <div id="search-modal" class="pasture-search hidden" role="dialog" aria-modal="true" aria-label="搜索话题、回复内容与 Agent" aria-hidden="true">
+    <div id="search-card" class="ss-card">
+      <div class="ss-bar">
+        <div class="ss-field">
+          <label class="ss-ico" for="search-input">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.5"></circle>
+              <path d="M16 16l4.2 4.2"></path>
+            </svg>
+          </label>
+          <input id="search-input" class="search-input ss-input" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-dropdown" placeholder="搜索话题、回复内容或 Agent（多词用空格分隔）…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          <span id="search-meta" class="ss-meta hidden"></span>
+          <button id="search-clear" class="search-clear ss-clear" type="button" aria-label="清空搜索" title="清空输入" hidden>清空</button>
+          <button id="search-close" class="ss-close" type="button" aria-label="关闭搜索" title="关闭搜索 (Esc)">×</button>
+        </div>
+      </div>
+      <div id="search-panel" class="ss-panel hidden">
+        <div id="search-dropdown" class="ss-list search-dropdown" role="listbox" aria-label="搜索结果"></div>
+      </div>
+      <footer id="search-foot" class="ss-foot">
+        <span id="search-hint" class="ss-foot-hint">多词用空格分隔 · 回车打开话题或定位消息</span>
+        <span class="ss-foot-keys" aria-hidden="true"><span><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span><kbd>↵</kbd> 定位</span><span><kbd>Esc</kbd> 关闭</span></span>
+      </footer>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="./store.js"></script>
@@ -520,6 +587,8 @@
   <script src="./actions.js"></script>
   <script src="./sound.js"></script>
   <script src="./markdown.js"></script>
+  <script src="./settings.js"></script>
+  <script src="./search.js"></script>
   <script src="./drawer.js"></script>
   <script src="./app.js"></script>
 </body>

@@ -1787,7 +1787,7 @@ test("R15: Declarative sheep opacity, spotlight filter auto-reconciliation, sear
   const rendererSrc = fs.readFileSync(path.resolve(baseDir, "../static/renderer.js"), "utf-8");
   const cssSrc = fs.readFileSync(path.resolve(baseDir, "../static/style.css"), "utf-8");
   assert.ok(appSrc.includes("reconcileSpotlightFilter") && appSrc.includes("clearAllSpotlightFilters"));
-  assert.ok(appSrc.includes("renderer.cancelDrag") && appSrc.includes("syncSearchFilterNow"));
+  assert.ok(appSrc.includes("renderer.cancelDrag") && appSrc.includes("createSearchPalette"));
   assert.ok(rendererSrc.includes("shouldCancelDragOnMouseMove") && rendererSrc.includes("pointercancel") && rendererSrc.includes("contextmenu"));
   assert.equal(cssSrc.includes("var(--ink)"), false, "style.css must not reference undefined var(--ink) on .pill-idle.active");
 });
@@ -2856,8 +2856,10 @@ test("R20: Full-DB /api/super/search fallback — dedup/aggregation, debounce/ra
   assert.equal(/\sstyle=/.test(htmlSrc), false, "index.html must remain free of inline styles");
   assert.equal(/\.\s*innerHTML\b/.test(appSrc), false, "app.js must never assign/read .innerHTML (XSS guard)");
   assert.equal(/\.\s*innerHTML\b/.test(drawerSrc), false, "drawer.js must never assign/read .innerHTML (XSS guard)");
+  const searchSrc = fs.readFileSync(path.join(dir, "../static/search.js"), "utf8");
+  assert.equal(/\.\s*innerHTML\b/.test(searchSrc), false, "search.js must never assign/read .innerHTML (XSS guard)");
   assert.ok(cssSrc.includes(".badge.archive") && cssSrc.includes(".search-drop-item.is-archive") && cssSrc.includes(".barn-archive-row"));
-  assert.ok(appSrc.includes("createHistorySearchController") && appSrc.includes("aggregateSearchHistoryTopics"));
+  assert.ok(appSrc.includes("createSearchPalette") && appSrc.includes("searchCollieCmdK"));
   assert.ok(drawerSrc.includes("barnHistorySearch") && drawerSrc.includes("buildArchiveTopicPen"));
 });
 
