@@ -2509,6 +2509,44 @@ class TestTopicHistoryAssetsAndBoundary(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_responsive_hud_no_overflow_and_cascade_order(self):
+        """Top HUD responsive rules prevent overflow at 1440px and <=860px/390px without clipping popovers."""
+        style_src = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
+
+        m1520 = style_src.index("@media (max-width: 1520px)")
+        m1180 = style_src.index("@media (max-width: 1180px)", m1520)
+        m860 = style_src.index("@media (max-width: 860px)", m1180)
+        m520 = style_src.index("@media (max-width: 520px)", m860)
+
+        # Cascade order guard: responsive HUD rules must come AFTER base weather/skin/game HUD & popover rules
+        for base_sel in (".weather-wrap {", ".pill-weather {", ".pill-skin {", ".skin-popover {", ".game-popover {"):
+            self.assertLess(
+                style_src.index(base_sel),
+                m1520,
+                f"{base_sel} must appear before responsive @media (max-width: 1520px) block",
+            )
+
+        block_1520 = style_src[m1520:m1180]
+        self.assertIn(".btn-search-kbd", block_1520)
+        self.assertIn("display: none;", block_1520)
+        self.assertIn("flex-wrap: wrap;", block_1520)
+        self.assertIn("overflow: visible;", block_1520)
+        self.assertIn(".hud-float .pill-search", block_1520)
+        self.assertIn(".hud-float .btn-bgm-next", block_1520)
+
+        block_860 = style_src[m860:m520]
+        self.assertIn("flex-wrap: wrap;", block_860)
+        self.assertIn("overflow: visible;", block_860)
+        self.assertIn(".hud-float .weather-wrap", block_860)
+        self.assertIn(".hud-float > .hud-capsule", block_860)
+        self.assertIn(".hud-float .zen-outside-popover", block_860)
+
+        block_520 = style_src[m520:]
+        self.assertIn(".hud-float > .hud-capsule", block_520)
+        self.assertIn(".hud-float .zen-outside-popover", block_520)
+        self.assertIn(".hud-float .skin-popover", block_520)
+        self.assertIn(".hud-float .game-popover", block_520)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,8 @@ function makeFakeElement(tag) {
     click() {
       this.dispatchEvent({ type: "click", isTrusted: true, target: this, preventDefault() {}, stopPropagation() {} });
     },
+    focus() {},
+    select() {},
     appendChild(child) {
       if (!child) return child;
       if (child._isFrag) {
@@ -1002,4 +1004,146 @@ test("Topic drawer renders all 11+ Agents with wrap/expand toggle, preserves scr
   assert.equal(replyInputA2.focusCalls.length, 2);
 
   drawer.close();
+});
+
+test("Full renderPen() re-render via resetPosBtn and commitRename cleans up inline Agent EventSource and fallback poll timer", async () => {
+  const { sandbox, openedEventSources, intervals } = createFakeEnv();
+  loadScript("static/store.js", sandbox);
+  loadScript("static/drawer.js", sandbox);
+
+  const root = makeFakeElement("div");
+  const headEl = makeFakeElement("div");
+  const titleEl = makeFakeElement("div");
+  const subEl = makeFakeElement("div");
+  const extraEl = makeFakeElement("div");
+  const agentsEl = makeFakeElement("div");
+  agentsEl.className = "popover-agents hidden";
+  agentsEl.hidden = true;
+  const bodyEl = makeFakeElement("div");
+  const footEl = makeFakeElement("div");
+  const closeBtn = makeFakeElement("button");
+  const arrowEl = makeFakeElement("div");
+  headEl.append(titleEl, subEl, extraEl, closeBtn);
+  root.append(headEl, agentsEl, bodyEl, footEl);
+
+  const penA = {
+    key: "话题A",
+    title: "话题A",
+    state: "working",
+    stateLabel: "正在执行",
+    workingCount: 1,
+    attentionAgentCount: 0,
+    scheduledAgentCount: 0,
+    attentionCards: [],
+    reviewCards: [],
+    entries: [{ id: "e1", role: "collie", text: "正在推进任务", at: "2026-12-22T12:00:00Z" }],
+    agents: [
+      {
+        name: "agent-live",
+        label: "前端改造",
+        engine: { label: "Claude" },
+        model: "sonnet",
+        status: "working",
+        state: "working",
+        stateLabel: "正在执行",
+        paneId: "w2:p1",
+        uptime: "3m",
+        createdAt: "2026-12-22T11:55:00Z",
+      },
+    ],
+    barnAgents: [],
+  };
+
+  let hasCustomPos = true;
+  const currentModel = {
+    allPens: [penA],
+    meadowTopics: [penA],
+    barnTopics: [],
+    customSheepPositions: { "话题A": { x: 0.42, y: 0.58 } },
+    liveAgents: [],
+    barnAgents: [],
+    attentionCards: [],
+    reviewCards: [],
+    machines: [],
+    peers: [],
+    counts: {},
+  };
+
+  const renameCalls = [];
+  const toasts = [];
+  const drawer = sandbox.ColliePastureDrawer.createDrawer({
+    root, headEl, titleEl, subEl, extraEl, agentsEl, bodyEl, footEl, closeBtn, arrowEl,
+    store: {
+      getModel: () => currentModel,
+      setOpenTopicKey() {},
+      getResolvedChoices: () => null,
+      getTopicHistoryState: () => ({ hasMore: false }),
+      getCustomSheepPosition: (k) => (hasCustomPos && k === penA.key ? { x: 0.42, y: 0.58 } : null),
+      clearCustomSheepPosition: (k) => {
+        if (!hasCustomPos || k !== penA.key) return false;
+        hasCustomPos = false;
+        delete currentModel.customSheepPositions[k];
+        return true;
+      },
+    },
+    actions: {
+      async fetchWorkerScreen() { return "live line\n"; },
+      async renameTopic(_ev, oldTitle, nextTitle) {
+        renameCalls.push({ oldTitle, nextTitle });
+        return { ok: true };
+      },
+    },
+    toast(msg, isErr) { toasts.push({ msg, isErr: Boolean(isErr) }); },
+  });
+
+  // 1. Open topic, expand live Agent inline viewer, trigger SSE error to start 3.5s fallback poll
+  drawer.open("topic", "话题A");
+  const livePill1 = agentsEl.querySelectorAll(".topic-agent-pill").find((p) => p.dataset.agentName === "agent-live");
+  assert.ok(livePill1, "live agent pill rendered");
+  livePill1.click();
+  await Promise.resolve();
+  assert.equal(openedEventSources.length, 1);
+  assert.equal(openedEventSources[0].closed, false);
+  openedEventSources[0].emit("error", {});
+  assert.equal(intervals.size, 1, "fallback poll timer started after SSE error");
+
+  // 2. Click "复位位置" -> triggers full render() -> renderPen()
+  const resetPosBtn = extraEl.querySelectorAll("button").find((b) => b.textContent === "复位位置");
+  assert.ok(resetPosBtn, "resetPosBtn rendered when topic has custom position");
+  resetPosBtn.click();
+  assert.equal(openedEventSources[0].closed, true, "previous EventSource must be closed on resetPosBtn full re-render");
+  assert.equal(intervals.size, 0, "previous fallback poll timer must be cleared on resetPosBtn full re-render");
+
+  // 3. Re-open inline Agent output after re-render, start SSE + fallback poll again
+  const livePill2 = agentsEl.querySelectorAll(".topic-agent-pill").find((p) => p.dataset.agentName === "agent-live");
+  assert.ok(livePill2, "live agent pill rendered after resetPosBtn");
+  livePill2.click();
+  await Promise.resolve();
+  assert.equal(openedEventSources.length, 2);
+  assert.equal(openedEventSources[1].closed, false);
+  openedEventSources[1].emit("error", {});
+  assert.equal(intervals.size, 1, "second fallback poll timer active before rename");
+
+  // 4. Rename topic via inline rename form -> commitRename -> renderPen(model, nextTitle)
+  const renameBtn = extraEl.querySelectorAll("button").find((b) => b.getAttribute("aria-label") === "重命名话题");
+  assert.ok(renameBtn, "rename button rendered");
+  renameBtn.click();
+  const renameForm = bodyEl.querySelector(".rename-bar");
+  const renameInput = renameForm && renameForm.querySelector("input");
+  assert.ok(renameForm && renameInput, "rename form mounted");
+  renameInput.value = "话题A-改名后";
+  renameForm.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  // Wait for cross-realm async commitRename promise chain to flush
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(renameCalls.length, 1);
+  assert.equal(renameCalls[0].nextTitle, "话题A-改名后");
+  assert.ok(toasts.some((t) => !t.isErr && t.msg.includes("话题A-改名后")), "rename succeeded cleanly");
+  assert.ok(titleEl.textContent.includes("话题A-改名后"), "header re-rendered with new topic title");
+  assert.equal(openedEventSources[1].closed, true, "previous EventSource must be closed on commitRename renderPen()");
+  assert.equal(intervals.size, 0, "previous fallback poll timer must be cleared on commitRename renderPen()");
+
+  drawer.close();
+  assert.ok(openedEventSources.every((es) => es.closed), "all EventSources remain closed after drawer.close()");
+  assert.equal(intervals.size, 0, "zero leaked poll timers after drawer.close()");
 });

@@ -3775,33 +3775,6 @@ button.chat-msg-re:hover {
 .toast-action:hover { background: rgba(255, 255, 255, 0.26); }
 .toast.error { background: var(--danger); border-color: var(--danger); color: #ffffff; }
 
-/* Compact desktop HUD spacing so all 4 capsules (including #btn-game & #btn-whistle) stay 100% inside 1440px */
-@media (max-width: 1520px) {
-  .hud-float { left: 8px; right: 8px; gap: 5px; }
-  .hud-capsule { padding: 3px 5px; gap: 3px; }
-  .back-link { padding: 0 6px; font-size: 11.5px; }
-  .brand { padding: 0 3px 0 2px; font-size: 12.5px; }
-  .pill { padding: 0 6px; font-size: 11.5px; gap: 4px; }
-  .seg button { padding: 0 6px; font-size: 11px; }
-  .btn-search-label { display: none; }
-  .btn-primary { padding: 0 8px; font-size: 11.5px; }
-}
-
-/* Responsive narrow / mini mode (guaranteed single-row non-overflowing HUD at 1024x720!) */
-@media (max-width: 1180px) {
-  .hud-metrics, .foot-keys { display: none; }
-  .hud-float { left: 8px; right: 8px; gap: 5px; }
-  .hud-capsule { padding: 3px 5px; gap: 4px; }
-  .pill { padding: 0 6px; font-size: 11.5px; }
-  .btn-search-label, .btn-search-kbd { display: none; }
-}
-@media (max-width: 860px) {
-  .brand-text, .weather-wrap { display: none; }
-  .hud-float { left: 6px; right: 6px; gap: 4px; }
-  .pasture-search { padding: 12px 10px 16px; }
-  .ss-card { width: 100%; max-height: calc(100vh - 28px); }
-}
-
 /* Environment & Live Weather HUD Capsule + Compact Popover */
 .weather-wrap {
   position: relative;
@@ -6759,8 +6732,202 @@ button.chat-msg-re:hover {
   gap: 8px;
 }
 
+/* Responsive Top HUD (placed after all base HUD / popover rules so cascade order never reverts compact overrides) */
+/* Compact desktop HUD spacing so all 4 capsules (including Zen outside-attn, BGM controls & #btn-whistle) stay inside 1440px */
+@media (max-width: 1520px) {
+  .hud-float {
+    left: 8px;
+    right: 8px;
+    gap: 4px;
+    row-gap: 5px;
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+  .hud-float > .hud-capsule {
+    padding: 3px 4px;
+    gap: 2px;
+    max-width: 100%;
+    overflow: visible;
+  }
+  .hud-float .back-link {
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
+  }
+  .hud-float .brand {
+    padding: 0 3px 0 2px;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .hud-float .brand-icon {
+    width: 15px;
+    height: 15px;
+  }
+  .hud-float .pill {
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
+    gap: 3px;
+  }
+  .hud-float .pill-metric {
+    font-size: 11px;
+    letter-spacing: -0.02em;
+  }
+  .hud-float .pill-metric .label {
+    margin-right: 2px;
+  }
+  .hud-float .pill-weather {
+    max-width: 116px;
+    padding: 0 5px;
+    gap: 3px;
+  }
+  .hud-float .pill-skin {
+    max-width: 76px;
+    padding: 0 5px;
+    gap: 3px;
+  }
+  .hud-float .skin-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hud-float .zen-wrap {
+    gap: 2px;
+  }
+  .hud-float .pill-zen {
+    gap: 4px;
+    padding: 0 5px;
+  }
+  .hud-float .pill-zen-outside {
+    padding: 0 5px;
+    gap: 3px;
+    font-size: 10.5px;
+  }
+  .hud-float .seg {
+    height: 24px;
+  }
+  .hud-float .seg button {
+    height: 18px;
+    padding: 0 5px;
+    font-size: 11px;
+  }
+  .btn-search-label,
+  .btn-search-kbd {
+    display: none;
+  }
+  .hud-float .pill-search {
+    width: 24px;
+    padding: 0;
+    justify-content: center;
+  }
+  .hud-float .btn-icon {
+    width: 24px;
+    height: 24px;
+    font-size: 12px;
+  }
+  .hud-float .btn-bgm-next,
+  .hud-float .btn-bgm-loop {
+    width: 19px;
+    height: 24px;
+  }
+  .hud-float .btn-primary {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+}
+
+/* Responsive narrow / tablet mode (non-overflowing HUD at 1024x720 and below) */
+@media (max-width: 1180px) {
+  .hud-metrics,
+  .foot-keys {
+    display: none;
+  }
+  .hud-float {
+    left: 8px;
+    right: 8px;
+    gap: 4px;
+    row-gap: 5px;
+  }
+  .btn-search-label,
+  .btn-search-kbd {
+    display: none;
+  }
+}
+
+@media (max-width: 860px) {
+  .hud-float {
+    top: 8px;
+    left: 6px;
+    right: 6px;
+    gap: 4px;
+    row-gap: 5px;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    overflow: visible;
+  }
+  .hud-float .brand-text,
+  .hud-float .weather-wrap {
+    display: none;
+  }
+  .hud-float > .hud-capsule {
+    flex-wrap: wrap;
+    max-width: 100%;
+    overflow: visible;
+  }
+  .hud-float .zen-outside-popover {
+    left: 0;
+    right: auto;
+  }
+  .pasture-search { padding: 12px 10px 16px; }
+  .ss-card { width: 100%; max-height: calc(100vh - 28px); }
+}
+
 /* Mobile 390px polish for Settings Modal, Search Palette & HUD */
 @media (max-width: 520px) {
+  .hud-float {
+    top: 6px;
+    left: 6px;
+    right: 6px;
+    gap: 4px;
+    row-gap: 4px;
+    justify-content: flex-start;
+  }
+  .hud-float > .hud-capsule {
+    padding: 3px 4px;
+    gap: 3px;
+    border-radius: 10px;
+  }
+  .hud-float .pill {
+    height: 24px;
+    padding: 0 5px;
+    font-size: 10.5px;
+    gap: 3px;
+  }
+  .hud-float .pill .count {
+    font-size: 10.5px;
+  }
+  .hud-float .pill-zen .count {
+    font-size: 10px;
+  }
+  .hud-float .seg button {
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+  .hud-float .zen-wrap,
+  .hud-float .game-wrap,
+  .hud-float .skin-wrap {
+    position: static;
+  }
+  .hud-float .zen-outside-popover,
+  .hud-float .game-popover,
+  .hud-float .skin-popover {
+    left: 0;
+    right: 0;
+    top: calc(100% + 6px);
+    width: auto;
+    max-width: 100%;
+  }
   .pasture-search {
     padding: max(10px, env(safe-area-inset-top, 0px)) 8px 10px;
   }

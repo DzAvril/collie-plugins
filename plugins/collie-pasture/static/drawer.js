@@ -4806,6 +4806,10 @@
 
     /* ---------------- 4. Topic-first Primary Popover (Conversation + Quick Reply + Collapsed Exec Details) ---------------- */
     function renderPen(model, penKey) {
+      if (penDomState && typeof penDomState.cleanupPendingFloat === "function") {
+        penDomState.cleanupPendingFloat();
+      }
+      penDomState = null;
       const pen = resolvePenForView(model, penKey, currentView && currentView.id === penKey ? currentView.opts : null);
       if (!pen) { close(); return; }
       const s = global.ColliePastureStore;
