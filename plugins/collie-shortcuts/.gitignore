@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log
+.pytest_cache/
+collie-send-unsigned.shortcut
+collie-share-image-unsigned.shortcut
