@@ -5,12 +5,14 @@ Strict safety invariants:
 - Opens ~/.collie/herd.db strictly via SQLite URI `mode=ro` + `PRAGMA query_only = ON`.
 - NEVER writes to ~/.gemini/* or ~/.collie/herd.db.
 - Materializes virtual swarm directories ONLY under the plugin's own cache root
-  (default `/tmp/agy-swarm-viewer-projections`, overridable via
+  (default `${COLLIE_DIR}/agy-swarm-viewer/projections`, overridable via
   `AGY_SWARM_PROJECTION_DIR` for isolated testing):
     <projection_root>/brain/v1/collie/topic/<hash16>/.system_generated/swarm/
       ├── members.json
       ├── board.jsonl
       └── plan.json
+- Enforces strict 0700 permissions and fail-closed symlink/UID ownership checks
+  before creating, writing, or cleaning projection directories.
 - Idempotent atomic file writes: skips disk writes when content is unchanged so
   the upstream native `swarm_board` mtime/size/ino cache stays warm.
 """
@@ -24,6 +26,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
@@ -57,11 +60,85 @@ MAX_REPORT_CHARS = 1200
 _REPORT_PREFIX_RE = re.compile(r"^\s*report from [^\n:]+:\s*", re.IGNORECASE)
 
 
-def default_projection_root() -> Path:
+def default_projection_root(croot: Optional[Path] = None) -> Path:
     override = os.environ.get("AGY_SWARM_PROJECTION_DIR", "").strip()
     if override:
-        return Path(override).expanduser().resolve()
-    return Path("/tmp/agy-swarm-viewer-projections")
+        return Path(override).expanduser()
+    if croot is not None:
+        return (croot / "agy-swarm-viewer" / "projections").expanduser()
+    raw = os.environ.get("COLLIE_HOME") or os.environ.get("COLLIE_DIR") or str(Path.home() / ".collie")
+    return Path(raw).expanduser() / "agy-swarm-viewer" / "projections"
+
+
+def ensure_safe_projection_root(projection_root: Path) -> Path:
+    """Create and fail-closed verify the projection root directory.
+
+    Enforces:
+    - Not a symlink (`lstat` check before and after `chmod`),
+    - Real directory owned by `os.getuid()`,
+    - Strict `0700` permissions (never swallows `chmod` failures).
+    Raises `PermissionError` or `OSError` on any violation.
+    """
+    root = Path(projection_root).expanduser()
+    if not root.is_absolute():
+        root = Path(os.path.abspath(str(root)))
+
+    try:
+        lst = os.lstat(root)
+        if stat.S_ISLNK(lst.st_mode):
+            raise PermissionError(f"projection root must not be a symlink: {root}")
+        if not stat.S_ISDIR(lst.st_mode):
+            raise PermissionError(f"projection root is not a directory: {root}")
+    except FileNotFoundError:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(root, 0o700)
+        except FileExistsError:
+            pass
+        lst = os.lstat(root)
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            raise PermissionError(f"projection root is unsafe (symlink or non-dir): {root}")
+
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    if my_uid is not None and lst.st_uid != my_uid:
+        raise PermissionError(
+            f"projection root {root} is owned by uid {lst.st_uid}, expected {my_uid}"
+        )
+
+    os.chmod(root, 0o700)
+    lst2 = os.lstat(root)
+    if stat.S_ISLNK(lst2.st_mode) or not stat.S_ISDIR(lst2.st_mode):
+        raise PermissionError(f"projection root changed to unsafe type: {root}")
+    if my_uid is not None and lst2.st_uid != my_uid:
+        raise PermissionError(f"projection root ownership mismatch: {root}")
+    if (stat.S_IMODE(lst2.st_mode) & 0o077) != 0:
+        raise PermissionError(
+            f"projection root {root} has overly permissive mode {oct(stat.S_IMODE(lst2.st_mode))}"
+        )
+    return root
+
+
+def _ensure_safe_subdir(root_real: str, path: Path, my_uid: Optional[int]) -> Path:
+    """Create/verify a subdirectory chain strictly inside `root_real` with no symlinks."""
+    rel = path.relative_to(Path(root_real))
+    cur = Path(root_real)
+    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            lst = os.lstat(cur)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                raise PermissionError(f"unsafe projection subdirectory (symlink or non-dir): {cur}")
+        except FileNotFoundError:
+            os.mkdir(cur, 0o700)
+            lst = os.lstat(cur)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                raise PermissionError(f"unsafe projection subdirectory: {cur}")
+        if my_uid is not None and lst.st_uid != my_uid:
+            raise PermissionError(f"projection subdirectory {cur} owned by uid {lst.st_uid}, expected {my_uid}")
+        if not os.path.realpath(str(cur)).startswith(prefix):
+            raise PermissionError(f"projection subdirectory escaped root: {cur}")
+    return cur
 
 
 def is_projection_id(conv_id: str) -> bool:
@@ -470,21 +547,27 @@ def _materialize_projections(
 ) -> None:
     """Write projected swarm dirs strictly under `<projection_root>/brain/v1/collie/topic/`."""
     with _projection_lock_for(projection_root):
-        projection_root.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(projection_root, 0o700)
-        except OSError:
-            pass
+        safe_root = ensure_safe_projection_root(projection_root)
+        root_real = os.path.realpath(str(safe_root))
+        my_uid = os.getuid() if hasattr(os, "getuid") else None
 
-        topic_base = projection_root / "brain" / "v1" / "collie" / "topic"
-        topic_base.mkdir(parents=True, exist_ok=True)
+        topic_base = _ensure_safe_subdir(
+            root_real,
+            Path(root_real) / "brain" / "v1" / "collie" / "topic",
+            my_uid,
+        )
+        topic_base_real = os.path.realpath(str(topic_base))
+        topic_prefix = topic_base_real if topic_base_real.endswith(os.sep) else topic_base_real + os.sep
         active_leaves = set()
 
         for bundle in bundles:
             leaf = bundle.conv_id.split("/")[-1]
             active_leaves.add(leaf)
-            swarm_dir = topic_base / leaf / ".system_generated" / "swarm"
-            swarm_dir.mkdir(parents=True, exist_ok=True)
+            swarm_dir = _ensure_safe_subdir(
+                root_real,
+                topic_base / leaf / ".system_generated" / "swarm",
+                my_uid,
+            )
 
             members_bytes = (json.dumps(bundle.members_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             board_bytes = (
@@ -498,15 +581,21 @@ def _materialize_projections(
             _write_if_changed(swarm_dir / "plan.json", plan_bytes)
 
         # Clean up stale projected topic directories no longer in the active window
-        try:
-            for entry in os.listdir(topic_base):
-                if entry in active_leaves:
-                    continue
-                cand = topic_base / entry
-                if cand.is_dir():
-                    shutil.rmtree(cand, ignore_errors=True)
-        except OSError:
-            pass
+        for entry in os.listdir(topic_base):
+            if entry in active_leaves:
+                continue
+            cand = topic_base / entry
+            try:
+                lst = os.lstat(cand)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                continue
+            if my_uid is not None and lst.st_uid != my_uid:
+                continue
+            if not os.path.realpath(str(cand)).startswith(topic_prefix):
+                continue
+            shutil.rmtree(cand, ignore_errors=True)
 
 
 def project_collie_topics(

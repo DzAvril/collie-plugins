@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -68,6 +69,29 @@ def default_herd_db_path(home: Optional[Path] = None) -> Path:
         return Path(override).expanduser()
     cdir = os.environ.get("COLLIE_HOME") or os.environ.get("COLLIE_DIR") or str((home or Path.home()) / ".collie")
     return Path(cdir).expanduser() / "herd.db"
+
+
+def is_valid_conv_id(cid: str) -> bool:
+    """Validate a native Antigravity or v1/v2 virtual swarm conversation ID."""
+    if not isinstance(cid, str) or not cid or ".." in cid or "\\" in cid or "\x00" in cid:
+        return False
+    if ID_RE.match(cid):
+        return True
+    parts = cid.split("/")
+    if parts[0] == "v1" and len(parts) == 4:
+        return bool(
+            V1_REALM_RE.match(parts[1])
+            and V1_ACTOR_RE.match(parts[2])
+            and V1_LEAF_RE.match(parts[3])
+        )
+    if parts[0] == "v2" and len(parts) == 5:
+        return bool(
+            V1_REALM_RE.match(parts[1])
+            and V1_ACTOR_RE.match(parts[2])
+            and V2_HINT_RE.match(parts[3])
+            and V1_LEAF_RE.match(parts[4])
+        )
+    return False
 
 
 def _safe_within(root_real: str, candidate: Path) -> bool:
@@ -337,13 +361,14 @@ def _compute_swarm_summary(
 
     # Fallback narrator view.json path (<brain>/<narratorConv>/swarm_view/view.json)
     if view_doc is None:
+        brain_real = os.path.realpath(str(brain_dir))
         for mname, mobj in member_entries:
             role = str(mobj.get("role") or "")
             if role == "narrator" or mname == "narrator" or mname.startswith("narrator-"):
                 nconv = str(mobj.get("conversation_id") or "").strip()
-                if nconv and (ID_RE.match(nconv) or "/" in nconv):
+                if nconv and is_valid_conv_id(nconv):
                     alt_view = brain_dir.joinpath(*nconv.split("/"), "swarm_view", "view.json")
-                    if alt_view.is_file():
+                    if _safe_within(brain_real, alt_view) and alt_view.is_file():
                         view_doc = _read_json_bounded(alt_view)
                         if view_doc is not None:
                             view_path = alt_view
@@ -538,18 +563,21 @@ def discover_swarms(
     projected_swarms: List[Dict[str, Any]] = []
     proj_root_str = ""
     if enable_collie_projection:
-        proj_res = project_collie_topics(
-            herd_db_path=db_path,
-            projection_root=projection_root or default_projection_root(),
-            max_topics=max_projected_topics,
-            include_topics=include_topics,
-            materialize=True,
-        )
-        proj_root_str = str(proj_res.get("projection_root") or "")
-        for item in proj_res.get("swarms", []):
-            if item["id"] not in seen:
-                seen.add(item["id"])
-                projected_swarms.append(item)
+        try:
+            proj_res = project_collie_topics(
+                herd_db_path=db_path,
+                projection_root=projection_root or default_projection_root(),
+                max_topics=max_projected_topics,
+                include_topics=include_topics,
+                materialize=True,
+            )
+            proj_root_str = str(proj_res.get("projection_root") or "")
+            for item in proj_res.get("swarms", []):
+                if item["id"] not in seen:
+                    seen.add(item["id"])
+                    projected_swarms.append(item)
+        except (PermissionError, OSError) as exc:
+            sys.stderr.write(f"[agy-swarm-viewer] projection skipped (fail-closed root check): {exc}\n")
 
     swarms = managed_swarms + native_swarms + projected_swarms
     swarms.sort(

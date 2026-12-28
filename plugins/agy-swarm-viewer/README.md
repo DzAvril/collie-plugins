@@ -37,7 +37,7 @@ Declares `requires` in `plugin.json` and performs explicit fail-closed preflight
 ## Security & Isolation Boundaries
 
 - **Loopback only**: binds strictly to `127.0.0.1` (default port `17814`).
-- **Explicit write authentication**: `/api/managed/*` writes require a valid instance `X-Swarm-Token`, a scoped HMAC `X-Swarm-Member-Token` bound to `(slug, member)` (preventing Agents from impersonating `collie-router` or bypassing loop limits), or a verified browser `X-Swarm-UI-Token` + same-UID Hub proxy headers. Bare spoofed proxy headers are rejected (`401`).
+- **Explicit write authentication**: `/api/managed/*` writes require a valid instance `X-Swarm-Token`, a scoped HMAC `X-Swarm-Member-Token` bound to live `(slug, member, member_uid)` (revoked on kill/recreate; preventing Agents from impersonating `collie-router` or bypassing loop limits), or a verified browser `X-Swarm-UI-Token` + same-UID Hub proxy headers. Bare spoofed proxy headers are rejected (`401`).
 - **Strict target-bound CLI credentials**: `swarm_ctl.py` only attaches auto-discovered tokens or triggers `/api/node/local-session` refreshes when the request URL strictly matches the bound local runtime or `~/.collie/node.json` Hub origin and proxy prefix.
 - **Verified remote bootstrap**: remote nodes download `swarm_ctl.py` over the authenticated Hub reverse proxy and verify its pinned SHA-256 digest before atomic installation.
 - **Sidecar isolation**: `/_sidecar/*` is always blocked (`403`/`405`), upstream `swarm_board` runs with `ANTIGRAVITY_AGENTAPI_EXE=/bin/false`, and unauthenticated `/health` probes redact internal sidecar ports and local filesystem paths.

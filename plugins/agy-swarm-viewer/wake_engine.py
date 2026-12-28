@@ -125,10 +125,10 @@ class WakeEngine:
         self._threads: List[threading.Thread] = []
         self._closing = False
 
-    def _ensure_local_member_token_file(self, slug: str, member: str) -> str:
-        if not self.api_token:
+    def _ensure_local_member_token_file(self, slug: str, member: str, member_uid: str) -> str:
+        if not self.api_token or not member_uid:
             return ""
-        tok = derive_member_token(self.api_token, slug, member)
+        tok = derive_member_token(self.api_token, slug, member, member_uid)
         if not tok:
             return ""
         tdir = self.store.root.parent / "tokens" / slug
@@ -138,7 +138,7 @@ class WakeEngine:
             os.chmod(tdir, 0o700)
         except OSError:
             pass
-        tfile = tdir / f"{member}.token"
+        tfile = tdir / f"{member}.{member_uid}.token"
         tmp = tfile.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
         tmp.write_text(tok + "\n", encoding="utf-8")
         try:
@@ -146,6 +146,13 @@ class WakeEngine:
         except OSError:
             pass
         os.replace(tmp, tfile)
+        # Clean up legacy/stale token files for replaced instances of the same member name
+        for stale in tdir.glob(f"{member}*.token"):
+            if stale.name in (f"{member}.token",) or (stale.name.startswith(f"{member}.") and stale.name != tfile.name):
+                try:
+                    stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return str(tfile)
 
     def list_in_flight_members(self, slug: str) -> List[str]:
@@ -260,18 +267,31 @@ class WakeEngine:
             except Exception:
                 pass
 
-    def _allow_auto_wake(self, key: Tuple[str, str], *, sender: str, manual: bool, trusted_external: bool = False) -> bool:
+    def _allow_auto_wake(
+        self,
+        key: Tuple[str, str],
+        *,
+        sender: str,
+        manual: bool,
+        trusted_external: bool = False,
+        reason: str = "",
+    ) -> bool:
         if manual or (trusted_external and is_external_sender(sender)):
             return True
         now = time.monotonic()
+        extra_keys: List[Tuple[str, str]] = [key]
+        if reason == "member_add" and sender:
+            extra_keys.append((key[0], f"__add_by__:{sender.strip().lower()}"))
         with self._lock:
-            dq = self._auto_wake_history.setdefault(key, deque())
             cutoff = now - self.auto_wake_window_sec
-            while dq and dq[0] < cutoff:
-                dq.popleft()
-            if len(dq) >= self.max_auto_wakes_per_window:
-                return False
-            dq.append(now)
+            for k in extra_keys:
+                dq = self._auto_wake_history.setdefault(k, deque())
+                while dq and dq[0] < cutoff:
+                    dq.popleft()
+                if len(dq) >= self.max_auto_wakes_per_window:
+                    return False
+            for k in extra_keys:
+                self._auto_wake_history[k].append(now)
             return True
 
     def dispatch_for_post(
@@ -332,7 +352,13 @@ class WakeEngine:
             return {"scheduled": False, "reason": str(snap["meta"].get("status"))}
         key = (slug, member.lower())
         is_trusted_ext = manual if trusted_external is None else bool(trusted_external)
-        if not self._allow_auto_wake(key, sender=sender, manual=manual, trusted_external=is_trusted_ext):
+        if not self._allow_auto_wake(
+            key,
+            sender=sender,
+            manual=manual,
+            trusted_external=is_trusted_ext,
+            reason=reason,
+        ):
             self.store.update_member(
                 slug,
                 member,
@@ -441,16 +467,21 @@ class WakeEngine:
         swarm_url = self._swarm_url_provider()
         worker_name = str(mobj.get("collie_worker") or f"sw-{slug[-8:]}-{member}")
         spawned = bool(mobj.get("spawned"))
+        member_uid = str(mobj.get("member_uid") or "").strip()
         member_machine = str(mobj.get("machine") or "").strip()
         is_remote = is_remote_machine(member_machine)
         if is_remote:
             member_cwd = str(mobj.get("cwd") or "").strip()
-            member_token = derive_member_token(self.api_token, slug, member) if self.api_token else ""
+            member_token = derive_member_token(self.api_token, slug, member, member_uid) if (self.api_token and member_uid) else ""
             member_token_file = ""
         else:
             member_cwd = str(mobj.get("cwd") or meta.get("cwd") or "").strip()
             member_token = ""
-            member_token_file = self._ensure_local_member_token_file(slug, member) if self.api_token else ""
+            member_token_file = (
+                self._ensure_local_member_token_file(slug, member, member_uid)
+                if (self.api_token and member_uid)
+                else ""
+            )
 
         init_prompt = build_agent_initial_prompt(
             meta=meta,

@@ -65,33 +65,39 @@ def derive_ui_token(api_token: str) -> str:
     return f"swu.{mac}"
 
 
-def derive_member_token(api_token: str, slug: str, member: str) -> str:
-    """Derive a scoped credential bound strictly to `(slug, member)`."""
+MEMBER_UID_RE = re.compile(r"^[0-9a-f]{8,64}$", re.IGNORECASE)
+
+
+def derive_member_token(api_token: str, slug: str, member: str, member_uid: str) -> str:
+    """Derive a scoped credential bound strictly to `(slug, member, member_uid)`."""
     key = str(api_token or "").encode("utf-8")
     clean_slug = validate_slug(slug)
     clean_member = validate_member_name(member, allow_coordinator=True)
+    clean_uid = str(member_uid or "").strip().lower()
+    if not clean_uid or not MEMBER_UID_RE.match(clean_uid):
+        raise ValueError("valid member_uid is required to derive a member token")
     if not key:
         return ""
-    msg = f"agy-swarm-viewer:member:v1:{clean_slug}:{clean_member}".encode("utf-8")
+    msg = f"agy-swarm-viewer:member:v2:{clean_slug}:{clean_member}:{clean_uid}".encode("utf-8")
     mac = hmac.new(key, msg, hashlib.sha256).hexdigest()[:32]
-    return f"swm.{clean_slug}.{clean_member}.{mac}"
+    return f"swm.{clean_slug}.{clean_member}.{clean_uid}.{mac}"
 
 
-def verify_member_token(api_token: str, token: str) -> Optional[Tuple[str, str]]:
-    """Verify a scoped member token and return `(slug, member)` if valid, else None."""
+def verify_member_token(api_token: str, token: str) -> Optional[Tuple[str, str, str]]:
+    """Verify a scoped member token and return `(slug, member, member_uid)` if valid, else None."""
     raw = str(token or "").strip()
     if not api_token or not raw.startswith("swm."):
         return None
     parts = raw.split(".")
-    if len(parts) != 4:
+    if len(parts) != 5:
         return None
-    _, slug, member, _sig = parts
+    _, slug, member, member_uid, _sig = parts
     try:
-        expected = derive_member_token(api_token, slug, member)
+        expected = derive_member_token(api_token, slug, member, member_uid)
     except ValueError:
         return None
     if expected and hmac.compare_digest(raw, expected):
-        return (slug, member)
+        return (slug, member, member_uid.lower())
     return None
 
 
@@ -590,6 +596,9 @@ class ManagedSwarmStore:
         for mname, mobj in members.items():
             if not isinstance(mobj, dict):
                 continue
+            if not str(mobj.get("member_uid") or "").strip():
+                mobj["member_uid"] = secrets.token_hex(8)
+                members_dirty = True
             cur_role = str(mobj.get("role") or ("coordinator" if mname == "coordinator" else "worker")).strip().lower()
             expected_board_role = "coordinator" if mname == "coordinator" else "worker"
             if not mobj.get("swarm_role"):
@@ -721,7 +730,36 @@ class ManagedSwarmStore:
                 remaining = 0
             return (batch, head_seq, remaining)
 
-    def append_message(self, slug: str, *, agent: str, text: str) -> Dict[str, Any]:
+    def verify_live_member(self, slug: str, member: str, member_uid: str) -> bool:
+        """Return True iff `(slug, member)` exists, is not `killed`, and matches `member_uid`."""
+        try:
+            clean = validate_slug(slug)
+            mname = validate_member_name(member, allow_coordinator=True)
+        except ValueError:
+            return False
+        want_uid = str(member_uid or "").strip().lower()
+        if not want_uid or not MEMBER_UID_RE.match(want_uid):
+            return False
+        with self._lock_for(clean):
+            sdir = self._swarm_dir(clean)
+            roster = _read_json(sdir / "members.json")
+            if not roster:
+                return False
+            members = roster.get("members") if isinstance(roster.get("members"), dict) else {}
+            mobj = members.get(mname)
+            if not isinstance(mobj, dict) or mobj.get("killed"):
+                return False
+            cur_uid = str(mobj.get("member_uid") or "").strip().lower()
+            return bool(cur_uid and hmac.compare_digest(cur_uid, want_uid))
+
+    def append_message(
+        self,
+        slug: str,
+        *,
+        agent: str,
+        text: str,
+        expected_member_uid: str = "",
+    ) -> Dict[str, Any]:
         clean = validate_slug(slug)
         raw_sender = str(agent or "").strip().lower()
         if not raw_sender:
@@ -739,8 +777,16 @@ class ManagedSwarmStore:
             if meta.get("status") in ("closing", "archived"):
                 raise RuntimeError(f"swarm is {meta.get('status')}; posting is disabled")
             members = roster.get("members") if isinstance(roster.get("members"), dict) else {}
-            if sender != EXTERNAL_SENDER and sender not in members:
-                raise ValueError(f"unknown agent {sender!r} in swarm {clean!r}")
+            if sender != EXTERNAL_SENDER:
+                mobj = members.get(sender)
+                if not isinstance(mobj, dict):
+                    raise ValueError(f"unknown agent {sender!r} in swarm {clean!r}")
+                if mobj.get("killed"):
+                    raise PermissionError(f"agent {sender!r} is killed; posting is disabled")
+                if expected_member_uid:
+                    cur_uid = str(mobj.get("member_uid") or "").strip().lower()
+                    if not cur_uid or not hmac.compare_digest(cur_uid, str(expected_member_uid).strip().lower()):
+                        raise PermissionError(f"member credential for {sender!r} has been revoked or replaced")
             now = round(time.time(), 3)
             msg = self._append_board_locked(sdir, sender, clean_text, ts=now)
             if sender in members and isinstance(members[sender], dict):

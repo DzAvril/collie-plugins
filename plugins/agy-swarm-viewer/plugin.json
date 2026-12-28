@@ -5,6 +5,8 @@
   "subtitle": "Team Agent 蜂群协作平台（兼容 Antigravity 原生蜂群 & Collie 话题只读投影）",
   "description": "一体化 Team Agent / Swarm 插件（仅绑定 127.0.0.1，默认 17814）：支持创建托管蜂群、共享留言板、@mention 自动唤醒（兼容 Collie v0.5.1 与 v0.5.2+ 休眠唤醒）、成员 Agent 生命周期管理与归档，同时完整保留对 Antigravity 原生蜂群与 Collie 话题投影的只读观察能力。复用本机 Antigravity 内置 swarm_board 渲染 Overview/Board/Members/Graph/Raw，绝不修改原版文件或写入 ~/.gemini/。",
   "version": "0.3.0",
+  "author": "DzAvril",
+  "license": "MIT",
   "min_collie_version": "0.5.1",
   "kind": "service",
   "icon": "activity",
@@ -22,7 +24,8 @@
   },
   "permissions": {
     "access": "read_write",
-    "write_confirmation": "owner_only"
+    "write_confirmation": "owner_only",
+    "network": ["127.0.0.1"]
   },
   "start_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "start"],
   "stop_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "stop"],

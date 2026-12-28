@@ -20,17 +20,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from discovery import (
-    ID_RE,
-    V1_ACTOR_RE,
-    V1_LEAF_RE,
-    V1_REALM_RE,
-    V2_HINT_RE,
     _is_role_worker,
     _read_board_stats,
     _read_json_bounded,
     _safe_within,
     default_app_data_dirs,
     default_herd_db_path,
+    is_valid_conv_id,
 )
 from projection import (
     _fmt_board_time,
@@ -62,28 +58,6 @@ _BOARD_TOOLS = {
     "read_board": "读取共享板",
     "post_message": "发送共享板消息",
 }
-
-
-def is_valid_conv_id(cid: str) -> bool:
-    if not isinstance(cid, str) or not cid or ".." in cid or "\\" in cid or "\x00" in cid:
-        return False
-    if ID_RE.match(cid):
-        return True
-    parts = cid.split("/")
-    if parts[0] == "v1" and len(parts) == 4:
-        return bool(
-            V1_REALM_RE.match(parts[1])
-            and V1_ACTOR_RE.match(parts[2])
-            and V1_LEAF_RE.match(parts[3])
-        )
-    if parts[0] == "v2" and len(parts) == 5:
-        return bool(
-            V1_REALM_RE.match(parts[1])
-            and V1_ACTOR_RE.match(parts[2])
-            and V2_HINT_RE.match(parts[3])
-            and V1_LEAF_RE.match(parts[4])
-        )
-    return False
 
 
 def redact_and_bound(text: str, limit: int) -> str:

@@ -1526,7 +1526,12 @@ class TestTeamSwarmEndToEnd(unittest.TestCase):
         self.assertEqual(st_c, 201, created)
         slug = created["slug"]
         coord_worker = created["members"]["coordinator"]["collie_worker"]
-        remote_member_tok = derive_member_token(self.api_token, slug, "remote-a")
+        remote_member_tok = derive_member_token(
+            self.api_token,
+            slug,
+            "remote-a",
+            created["members"]["remote-a"]["member_uid"],
+        )
 
         # 1. Verify GET /api/managed/swarm-ctl serves valid Python and pinned X-Swarm-Ctl-SHA256 header
         conn = http.client.HTTPConnection("127.0.0.1", self.bridge_port, timeout=5.0)
@@ -1971,7 +1976,12 @@ class TestTeamSwarmEndToEnd(unittest.TestCase):
         )
         self.assertEqual(st_c, 201, created)
         slug = created["slug"]
-        builder_tok = derive_member_token(self.api_token, slug, "builder")
+        builder_tok = derive_member_token(
+            self.api_token,
+            slug,
+            "builder",
+            created["members"]["builder"]["member_uid"],
+        )
 
         # Builder can post as builder
         st_ok, posted = self._req(
@@ -3397,6 +3407,366 @@ console.log('theme_parse_ok');
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_21_pr17_review_all_nine_blockers_and_minor_fixes(self) -> None:
+        from unittest import mock
+        from discovery import discover_swarms, is_valid_conv_id  # noqa: E402
+        from projection import default_projection_root, ensure_safe_projection_root, project_collie_topics  # noqa: E402
+
+        # ------------------------------------------------------------------
+        # 1. Multi-user projection dir isolation & fail-closed verification
+        # ------------------------------------------------------------------
+        with mock.patch.dict(os.environ, {"COLLIE_DIR": "/tmp/custom-collie-home"}, clear=False):
+            os.environ.pop("AGY_SWARM_PROJECTION_DIR", None)
+            os.environ.pop("COLLIE_HOME", None)
+            self.assertEqual(
+                default_projection_root(),
+                Path("/tmp/custom-collie-home/agy-swarm-viewer/projections"),
+            )
+
+        with tempfile.TemporaryDirectory(prefix="proj-sec-") as ptmp:
+            pt = Path(ptmp)
+            safe_dir = pt / "safe-proj"
+            out_dir = ensure_safe_projection_root(safe_dir)
+            self.assertEqual(out_dir, safe_dir)
+            self.assertEqual(os.lstat(safe_dir).st_mode & 0o777, 0o700)
+
+            # Symlinked projection root -> fail-closed PermissionError
+            target_dir = pt / "attacker-target"
+            target_dir.mkdir(mode=0o777)
+            sym_root = pt / "sym-proj"
+            sym_root.symlink_to(target_dir)
+            with self.assertRaises(PermissionError):
+                ensure_safe_projection_root(sym_root)
+
+            # Different UID owner -> fail-closed PermissionError
+            other_dir = pt / "other-uid-proj"
+            other_dir.mkdir(mode=0o700)
+            real_lstat = os.lstat(other_dir)
+            fake_lstat = os.stat_result(
+                (real_lstat.st_mode, real_lstat.st_ino, real_lstat.st_dev, real_lstat.st_nlink,
+                 real_lstat.st_uid + 1, real_lstat.st_gid, real_lstat.st_size,
+                 real_lstat.st_atime, real_lstat.st_mtime, real_lstat.st_ctime)
+            )
+            with mock.patch("projection.os.lstat", return_value=fake_lstat):
+                with self.assertRaises(PermissionError):
+                    ensure_safe_projection_root(other_dir)
+
+            # chmod failure must NOT be swallowed
+            with mock.patch("projection.os.chmod", side_effect=PermissionError("chmod denied")):
+                with self.assertRaises(PermissionError):
+                    ensure_safe_projection_root(other_dir)
+
+            # discover_swarms fails closed on symlinked projection_root (0 projected topics, no writes)
+            disc_sym = discover_swarms(
+                app_data_dirs=[],
+                herd_db_path=self.collie_dir / "herd.db",
+                projection_root=sym_root,
+                enable_collie_projection=True,
+                managed_store=None,
+            )
+            self.assertEqual(disc_sym["projection_count"], 0)
+            self.assertFalse((target_dir / "brain").exists())
+
+        # ------------------------------------------------------------------
+        # 2. Coordinator cannot spoof collie-router on /wake or bypass loop breaker on add
+        # ------------------------------------------------------------------
+        st_c, created = self._req(
+            "POST",
+            "/api/managed/swarms",
+            body={"title": "Coord Auth Limits", "template": "coord-dev-verify", "auto_start": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_c, 201, created)
+        slug = created["slug"]
+        coord_uid = created["members"]["coordinator"]["member_uid"]
+        coord_tok = derive_member_token(self.api_token, slug, "coordinator", coord_uid)
+
+        # Coordinator calling /wake directly MUST be rejected (403)
+        st_cw, cw_data = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug}/members/builder/wake",
+            body={"text": "spoof attempt", "sync": True},
+            headers={"X-Swarm-Member-Token": coord_tok},
+        )
+        self.assertEqual(st_cw, 403, cw_data)
+
+        # Coordinator adding members with auto_start=True goes through auto-wake rate limiter!
+        prev_max = self.bridge.wake_engine.max_auto_wakes_per_window
+        self.bridge.wake_engine.max_auto_wakes_per_window = 2
+        try:
+            res_add_reasons: List[str] = []
+            for idx in range(3):
+                st_a, added = self._req(
+                    "POST",
+                    f"/api/managed/swarms/{slug}/members",
+                    body={"name": f"sub-{idx}", "role": "worker", "auto_start": True, "sync": True},
+                    headers={"X-Swarm-Member-Token": coord_tok},
+                )
+                self.assertEqual(st_a, 201, added)
+                res_add_reasons.append(str((added.get("startup") or {}).get("reason") or "ok"))
+            self.assertEqual(res_add_reasons[2], "loop_guard", f"expected coordinator add rate limit: {res_add_reasons}")
+        finally:
+            self.bridge.wake_engine.max_auto_wakes_per_window = prev_max
+
+        # ------------------------------------------------------------------
+        # 3. Member token bound to member_uid, revoked on kill/recreate, killed is terminal
+        # ------------------------------------------------------------------
+        builder_uid_1 = created["members"]["builder"]["member_uid"]
+        builder_tok_1 = derive_member_token(self.api_token, slug, "builder", builder_uid_1)
+        # Legacy 4-part token (missing member_uid) MUST be rejected
+        legacy_4part = f"swm.{slug}.builder.deadbeefdeadbeefdeadbeefdeadbeef"
+        st_leg, _ = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug}/board",
+            body={"agent": "builder", "text": "legacy", "trigger_wake": False},
+            headers={"X-Swarm-Member-Token": legacy_4part},
+        )
+        self.assertEqual(st_leg, 401)
+
+        # Valid live builder token works before kill
+        st_ok, _ = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug}/board",
+            body={"agent": "builder", "text": "alive post", "trigger_wake": False},
+            headers={"X-Swarm-Member-Token": builder_tok_1},
+        )
+        self.assertEqual(st_ok, 201)
+
+        # Kill builder -> old token immediately rejected on write (401) AND read (403 when procfs unavailable)!
+        st_kill, _ = self._req(
+            "DELETE",
+            f"/api/managed/swarms/{slug}/members/builder",
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_kill, 200)
+        st_dead_post, _ = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug}/board",
+            body={"agent": "builder", "text": "ghost post", "trigger_wake": False},
+            headers={"X-Swarm-Member-Token": builder_tok_1},
+        )
+        self.assertEqual(st_dead_post, 401)
+
+        # Direct store.append_message also blocks killed sender under lock!
+        with self.assertRaises(PermissionError):
+            self.store.append_message(slug, agent="builder", text="direct killed post")
+
+        # Normal stop (kill=False) on already-killed member MUST preserve killed=True (terminal state)!
+        st_st_killed, st_killed_data = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug}/members/builder/stop",
+            body={"kill": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_st_killed, 200, st_killed_data)
+        self.assertTrue(st_killed_data["killed"])
+        self.assertEqual(st_killed_data["state"], "killed")
+        self.assertTrue(self.store.get_swarm(slug)["members"]["builder"]["killed"])
+
+        # Recreate builder -> brand new member_uid; old token STILL rejected, new token works!
+        st_re, re_data = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug}/members",
+            body={"name": "builder", "role": "worker", "auto_start": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_re, 201, re_data)
+        builder_uid_2 = re_data["member"]["member_uid"]
+        self.assertNotEqual(builder_uid_1, builder_uid_2)
+        builder_tok_2 = derive_member_token(self.api_token, slug, "builder", builder_uid_2)
+        st_old_after_re, _ = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug}/board",
+            body={"agent": "builder", "text": "replayed old token", "trigger_wake": False},
+            headers={"X-Swarm-Member-Token": builder_tok_1},
+        )
+        self.assertEqual(st_old_after_re, 401)
+        st_new_ok, _ = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug}/board",
+            body={"agent": "builder", "text": "fresh instance post", "trigger_wake": False},
+            headers={"X-Swarm-Member-Token": builder_tok_2},
+        )
+        self.assertEqual(st_new_ok, 201)
+
+        # UID-scoped local token file written by wake_engine
+        tfile = self.bridge.wake_engine._ensure_local_member_token_file(slug, "builder", builder_uid_2)
+        self.assertTrue(tfile.endswith(f"builder.{builder_uid_2}.token"), tfile)
+
+        # ------------------------------------------------------------------
+        # 4. Narrator fallback view.json containment (`is_valid_conv_id` + realpath)
+        # ------------------------------------------------------------------
+        self.assertFalse(is_valid_conv_id("../../escape"))
+        with tempfile.TemporaryDirectory(prefix="narrator-esc-") as ntmp:
+            np = Path(ntmp)
+            outside = np / "outside"
+            (outside / "swarm_view").mkdir(parents=True)
+            (outside / "swarm_view" / "view.json").write_text(
+                json.dumps({"goal": {"title": "LEAKED OUTSIDE VIEW"}}),
+                encoding="utf-8",
+            )
+            app_dir = np / "antigravity-cli"
+            brain = app_dir / "brain"
+            sw_dir = brain / "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" / ".system_generated" / "swarm"
+            sw_dir.mkdir(parents=True)
+            (sw_dir / "members.json").write_text(
+                json.dumps({
+                    "title": "Traversal Test",
+                    "members": {
+                        "coordinator": {"conversation_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "role": "coordinator"},
+                        "narrator": {"conversation_id": "../../outside", "role": "narrator"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            # Also test symlinked valid-looking conv dir pointing outside brain
+            sw2_dir = brain / "bbbbbbbb-cccc-dddd-eeee-ffffffffffff" / ".system_generated" / "swarm"
+            sw2_dir.mkdir(parents=True)
+            (brain / "cccccccc-dddd-eeee-ffff-111111111111").symlink_to(outside)
+            (sw2_dir / "members.json").write_text(
+                json.dumps({
+                    "title": "Symlink Narrator Test",
+                    "members": {
+                        "coordinator": {"conversation_id": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff", "role": "coordinator"},
+                        "narrator": {"conversation_id": "cccccccc-dddd-eeee-ffff-111111111111", "role": "narrator"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            disc_n = discover_swarms(
+                app_data_dirs=[app_dir],
+                herd_db_path=np / "missing.db",
+                enable_collie_projection=False,
+                managed_store=None,
+            )
+            for item in disc_n["swarms"]:
+                self.assertFalse(item["has_view"], f"narrator escape leaked view.json: {item}")
+                self.assertNotEqual(item["title"], "LEAKED OUTSIDE VIEW")
+
+        # ------------------------------------------------------------------
+        # 5a. Remote bootstrap 401 auto-refresh retry once via /api/node/local-session
+        # ------------------------------------------------------------------
+        ex_before = self.hub_state.local_session_exchanges
+        with tempfile.TemporaryDirectory(prefix="boot-401-refresh-") as bdir:
+            bc = Path(bdir)
+            (bc / "node.json").write_text(
+                json.dumps({
+                    "hub": f"http://127.0.0.1:{self.hub_port}",
+                    "token": "mock-node-linux-token",
+                    "ui_token": "stale-expired-ui-token",
+                }),
+                encoding="utf-8",
+            )
+            r_boot = subprocess.run(
+                ["bash", "-c", build_remote_bootstrap_cmd()],
+                env={"PATH": os.environ.get("PATH", ""), "HOME": bdir, "COLLIE_DIR": bdir},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_boot.returncode, 0, r_boot.stdout + r_boot.stderr)
+            self.assertTrue((bc / "agy-swarm-viewer" / "swarm_ctl.py").is_file())
+            self.assertEqual(self.hub_state.local_session_exchanges, ex_before + 1)
+
+        # ------------------------------------------------------------------
+        # 5b. macOS keep-alive connection-level `lsof` cache (and fail-closed uncached + PID invalidation)
+        # ------------------------------------------------------------------
+        lsof_calls = {"count": 0, "fail_first": True}
+        my_uid = os.getuid()
+        prev_trusted = self.bridge.trusted_proxy_pids
+
+        def _fake_lsof(cmd: List[str], **_kwargs: Any) -> Any:
+            lsof_calls["count"] += 1
+            if lsof_calls["fail_first"]:
+                lsof_calls["fail_first"] = False
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient lsof error")
+            cport = cmd[2].split(":")[-1]
+            out = f"p{os.getpid()}\nu{my_uid}\nn127.0.0.1:{cport}->127.0.0.1:{self.bridge_port}\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        self.bridge.trusted_proxy_pids = {os.getpid()}
+        try:
+            with mock.patch.object(sys, "platform", "darwin"), mock.patch("server.subprocess.run", side_effect=_fake_lsof):
+                ka = http.client.HTTPConnection("127.0.0.1", self.bridge_port, timeout=5.0)
+                try:
+                    # Req 1: lsof fails -> 403 fail-closed AND NOT cached!
+                    ka.request("GET", "/api/health")
+                    r1 = ka.getresponse()
+                    r1.read()
+                    self.assertEqual(r1.status, 403)
+                    self.assertEqual(lsof_calls["count"], 1)
+
+                    # Req 2, 3, 4 on SAME keep-alive socket: lsof succeeds on Req 2 and is cached for Req 3 & 4!
+                    for _ in range(3):
+                        ka.request("GET", "/api/health")
+                        rk = ka.getresponse()
+                        rk.read()
+                        self.assertEqual(rk.status, 200)
+                    self.assertEqual(lsof_calls["count"], 2, "keep-alive requests must reuse cached lsof identity!")
+
+                    # Hub PID changes -> invalidates cache and re-runs lsof!
+                    self.bridge.trusted_proxy_pids = {os.getpid() + 1}
+                    ka.request("GET", "/api/health")
+                    r5 = ka.getresponse()
+                    r5.read()
+                    self.assertEqual(r5.status, 200)
+                    self.assertEqual(lsof_calls["count"], 3, "Hub PID change must invalidate peer cache!")
+                finally:
+                    ka.close()
+        finally:
+            self.bridge.trusted_proxy_pids = prev_trusted
+
+        # ------------------------------------------------------------------
+        # 5c. Sidecar Popen strips AGY_SWARM_API_TOKEN from child env
+        # ------------------------------------------------------------------
+        captured_env: Dict[str, str] = {}
+
+        class _FakeProc:
+            pid = 999999
+            def poll(self) -> None:
+                return None
+            def terminate(self) -> None:
+                pass
+            def wait(self, timeout: float = 1.0) -> int:
+                return 0
+
+        def _fake_popen(_cmd: Any, **kwargs: Any) -> _FakeProc:
+            captured_env.update(kwargs.get("env") or {})
+            return _FakeProc()
+
+        up_test = UpstreamSwarmBoard(
+            swarm_board_dir=find_swarm_board_dir(),
+            sidecar_loader=find_sidecar_sdk_loader(),
+            node_bin=find_node_bin(),
+        )
+        with mock.patch.dict(os.environ, {"AGY_SWARM_API_TOKEN": "super-secret-admin-env-token"}, clear=False), \
+             mock.patch("server.subprocess.Popen", side_effect=_fake_popen), \
+             mock.patch.object(UpstreamSwarmBoard, "_probe_ready", return_value=True):
+            up_test.start(wait_timeout=1.0)
+        self.assertNotIn("AGY_SWARM_API_TOKEN", captured_env)
+        self.assertIn("AGY_SWARM_SIDECAR_TOKEN", captured_env)
+        self.assertNotEqual(captured_env["AGY_SWARM_SIDECAR_TOKEN"], "super-secret-admin-env-token")
+
+        # ------------------------------------------------------------------
+        # 6 (Minor). plugin.json carries author, license, permissions.network
+        # ------------------------------------------------------------------
+        mf = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(mf.get("author"), "DzAvril")
+        self.assertEqual(mf.get("license"), "MIT")
+        self.assertEqual((mf.get("permissions") or {}).get("network"), ["127.0.0.1"])
+
+        # ------------------------------------------------------------------
+        # 7 (Minor). SSE endpoint returns Connection: close
+        # ------------------------------------------------------------------
+        sse_conn = http.client.HTTPConnection("127.0.0.1", self.bridge_port, timeout=5.0)
+        try:
+            sse_conn.request("GET", "/api/events")
+            sse_resp = sse_conn.getresponse()
+            self.assertEqual(sse_resp.status, 200)
+            self.assertEqual((sse_resp.getheader("Connection") or "").lower(), "close")
+        finally:
+            sse_conn.close()
 
 
 if __name__ == "__main__":

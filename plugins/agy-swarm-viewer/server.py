@@ -61,6 +61,7 @@ from member_detail import build_member_detail
 from projection import (
     DEFAULT_MAX_PROJECTED_TOPICS,
     default_projection_root,
+    ensure_safe_projection_root,
     is_projection_id,
 )
 from prompts import list_templates
@@ -233,6 +234,10 @@ class UpstreamSwarmBoard:
             env.pop("ANTIGRAVITY_EXECUTABLE_DATA_DIR", None)
             env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
             env.pop("ANTIGRAVITY_PROJECT_ID", None)
+            env.pop("AGY_SWARM_API_TOKEN", None)
+            env.pop("AGY_SWARM_HUB_TOKEN", None)
+            env.pop("COLLIE_SWARM_TOKEN", None)
+            env.pop("COLLIE_SWARM_MEMBER_TOKEN", None)
             env["ANTIGRAVITY_SIDECAR_UI_TOKEN"] = sidecar_token
             env["AGY_SWARM_SIDECAR_TOKEN"] = sidecar_token
             if self.app_data_dir_override:
@@ -506,9 +511,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: BridgeServer
 
-    def handle_one_request(self) -> None:
-        self._loopback_peer_cache = None
-        super().handle_one_request()
+    def setup(self) -> None:
+        super().setup()
+        # Connection-scoped loopback peer identity cache (TCP peer cannot change on a socket;
+        # avoids per-request `lsof` subprocesses on macOS keep-alive connections).
+        self._loopback_peer_cache: Optional[Tuple[bool, bool, bool]] = None
+        self._loopback_peer_hub_pids: Optional[frozenset[int]] = None
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write(f"[agy-swarm-viewer] {self.address_string()} - {fmt % args}\n")
@@ -648,12 +656,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
         - On macOS (`darwin`), uses `lsof` to verify peer UID and Hub PID; any failure fails closed.
         - On all other platforms, fails closed `(False, False, False)` so callers must use explicit tokens.
         """
+        hub_pids = frozenset(self.server.trusted_hub_pids())
         cached = getattr(self, "_loopback_peer_cache", None)
-        if cached is not None:
+        cached_hub_pids = getattr(self, "_loopback_peer_hub_pids", None)
+        if cached is not None and cached_hub_pids == hub_pids:
             return cached
 
         def _ret(res: Tuple[bool, bool, bool]) -> Tuple[bool, bool, bool]:
-            self._loopback_peer_cache = res
+            # Cache only confirmed peer identities (same-UID or confirmed different-UID).
+            # Inspection failures `(False, False, False)` stay uncached so transient failures
+            # fail closed for this request while allowing subsequent requests to re-verify.
+            if res[0] or res[2]:
+                self._loopback_peer_cache = res
+                self._loopback_peer_hub_pids = hub_pids
             return res
 
         try:
@@ -667,7 +682,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
             my_uid = os.getuid()
         except AttributeError:
             return _ret((False, False, False))
-        hub_pids = self.server.trusted_hub_pids()
 
         if sys.platform.startswith("linux"):
             is_v6 = ":" in client_ip and client_ip != "::ffff:127.0.0.1"
@@ -758,16 +772,31 @@ class BridgeHandler(BaseHTTPRequestHandler):
         ui_provided = (self.headers.get("X-Swarm-UI-Token") or "").strip()
         return bool(ui_provided and ui_expected and hmac.compare_digest(ui_provided, ui_expected))
 
+    def _verify_live_member_token(self, raw_member_tok: str) -> Optional[Tuple[str, str, str]]:
+        """Verify HMAC signature AND live member existence (`not killed` + matching `member_uid`)."""
+        if not raw_member_tok:
+            return None
+        verified = verify_member_token(self.server.api_token, raw_member_tok)
+        if verified is None:
+            return None
+        store = self.server.managed_store
+        if store is None:
+            return None
+        slug, member, member_uid = verified
+        if not store.verify_live_member(slug, member, member_uid):
+            return None
+        return verified
+
     def _has_valid_member_token(self) -> bool:
         raw_member_tok = (self.headers.get("X-Swarm-Member-Token") or "").strip()
-        return bool(raw_member_tok and verify_member_token(self.server.api_token, raw_member_tok) is not None)
+        return self._verify_live_member_token(raw_member_tok) is not None
 
     def _authorize_loopback_read(self) -> bool:
         """Fail-closed loopback read gate:
         - Confirmed different OS user -> ALWAYS rejected (403).
         - Verified same-UID loopback peer -> allowed.
         - Peer inspection unavailable (unreadable procfs, missing lsof, or unsupported OS) ->
-          fail-closed unless caller presents explicit cryptographic token (admin or member).
+          fail-closed unless caller presents explicit cryptographic token (admin or live member).
         """
         same_uid, _is_hub, known_different_uid = self._inspect_loopback_peer()
         if known_different_uid:
@@ -776,13 +805,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return True
         return self._has_admin_token() or self._has_valid_member_token()
 
-    def _authorize_managed_write(self) -> Optional[Tuple[str, Optional[str], Optional[str]]]:
+    def _authorize_managed_write(self) -> Optional[Tuple[str, Optional[str], Optional[str], Optional[str]]]:
         """Enforce authenticated, identity-bound write access for `/api/managed/*`.
 
-        Returns `(auth_role, bound_slug, bound_member)` or `None` (having already sent 401/403):
+        Returns `(auth_role, bound_slug, bound_member, bound_member_uid)` or `None` (having sent 401/403):
         1. Confirmed cross-user loopback peer -> always rejected `403`.
         2. `admin`: valid explicit instance `X-Swarm-Token` / `Authorization: Bearer <api_token>`.
-        3. `member`: valid explicit HMAC-scoped `X-Swarm-Member-Token` bound to `(slug, member)`.
+        3. `member`: valid explicit HMAC-scoped `X-Swarm-Member-Token` bound to a live
+           (non-killed) `(slug, member, member_uid)`.
         4. `ui`: valid `X-Swarm-UI-Token` + unforgeable Collie Hub proxy peer verification
            (same-UID + Hub PID socket ownership + `X-Forwarded-Prefix`).
 
@@ -800,24 +830,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return None
 
         if self._has_admin_token():
-            return ("admin", None, None)
+            return ("admin", None, None, None)
 
         raw_member_tok = (self.headers.get("X-Swarm-Member-Token") or "").strip()
         if raw_member_tok:
-            verified = verify_member_token(self.server.api_token, raw_member_tok)
+            verified = self._verify_live_member_token(raw_member_tok)
             if verified is not None:
-                return ("member", verified[0], verified[1])
+                return ("member", verified[0], verified[1], verified[2])
             self.close_connection = True
             self._send_bytes(
                 401,
                 "application/json; charset=utf-8",
-                json.dumps({"ok": False, "error": "invalid X-Swarm-Member-Token"}, ensure_ascii=False).encode("utf-8"),
+                json.dumps({"ok": False, "error": "invalid or revoked X-Swarm-Member-Token"}, ensure_ascii=False).encode("utf-8"),
                 extra_headers={"Cache-Control": "no-store", "Connection": "close"},
             )
             return None
 
         if self._has_ui_token() and self._has_valid_hub_proxy_headers():
-            return ("ui", None, None)
+            return ("ui", None, None, None)
 
         self.close_connection = True
         self._send_bytes(
@@ -1277,12 +1307,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
         auth_ctx = self._authorize_managed_write()
         if auth_ctx is None:
             return
-        auth_role, bound_slug, bound_member = auth_ctx
+        auth_role, bound_slug, bound_member, bound_uid = auth_ctx
         store = self.server.managed_store
         wake = self.server.wake_engine
         if store is None or wake is None:
             self._send_json(503, {"ok": False, "error": "managed swarm control plane unavailable"})
             return
+
+        def _ensure_member_still_live(target_slug: str) -> bool:
+            if auth_role != "member":
+                return True
+            if not bound_member or not bound_uid or not store.verify_live_member(target_slug, bound_member, bound_uid):
+                self._send_json(
+                    403,
+                    {"ok": False, "error": "member credential has been revoked or member was killed"},
+                )
+                return False
+            return True
 
         body: Dict[str, Any] = {}
         if method == "POST":
@@ -1415,9 +1456,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
             trigger_wake = bool(body.get("trigger_wake", True))
             sync_mode = bool(body.get("sync", False))
             try:
-                res = store.append_message(slug, agent=sender, text=text)
+                res = store.append_message(
+                    slug,
+                    agent=sender,
+                    text=text,
+                    expected_member_uid=(bound_uid or "") if auth_role == "member" else "",
+                )
             except KeyError as exc:
                 self._send_json(404, {"ok": False, "error": str(exc)})
+                return
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "error": str(exc)})
                 return
             except RuntimeError as exc:
                 self._send_json(409, {"ok": False, "error": str(exc)})
@@ -1440,18 +1489,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(201, {"ok": True, "slug": slug, "message": res["message"], "wake": wake_res})
             return
 
-        # Non-board management actions: member credentials are restricted to coordinator of this swarm only
-        if auth_role == "member" and bound_member != "coordinator":
-            self._send_json(
-                403,
-                {"ok": False, "error": f"agent @{bound_member} is not authorized for swarm lifecycle actions"},
-            )
-            return
+        # Non-board management actions: member credentials are restricted to live coordinator of this swarm only
+        if auth_role == "member":
+            if bound_member != "coordinator":
+                self._send_json(
+                    403,
+                    {"ok": False, "error": f"agent @{bound_member} is not authorized for swarm lifecycle actions"},
+                )
+                return
+            if not _ensure_member_still_live(slug):
+                return
 
         # POST /api/managed/swarms/<slug>/members
         if method == "POST" and len(parts) == 2 and parts[1] == "members":
             auto_start = bool(body.get("auto_start", True))
             sync_mode = bool(body.get("sync", False))
+            if not _ensure_member_still_live(slug):
+                return
             try:
                 added = store.add_member(
                     slug,
@@ -1478,13 +1532,38 @@ class BridgeHandler(BaseHTTPRequestHandler):
             mname = added["name"]
             startup: Optional[Dict[str, Any]] = None
             if auto_start:
-                startup = wake.schedule_wake(slug, mname, sender=EXTERNAL_SENDER, reason="manual", manual=True, sync=sync_mode)
+                if auth_role == "member":
+                    startup = wake.schedule_wake(
+                        slug,
+                        mname,
+                        sender=str(bound_member),
+                        reason="member_add",
+                        manual=False,
+                        trusted_external=False,
+                        sync=sync_mode,
+                    )
+                else:
+                    startup = wake.schedule_wake(
+                        slug,
+                        mname,
+                        sender=EXTERNAL_SENDER,
+                        reason="manual",
+                        manual=True,
+                        trusted_external=True,
+                        sync=sync_mode,
+                    )
             self.server.invalidate_discovery()
             self._send_json(201, {"ok": True, "slug": slug, "name": mname, "member": added["member"], "startup": startup})
             return
 
         # POST /api/managed/swarms/<slug>/members/<name>/wake
         if method == "POST" and len(parts) == 4 and parts[1] == "members" and parts[3] == "wake":
+            if auth_role == "member":
+                self._send_json(
+                    403,
+                    {"ok": False, "error": "member credentials cannot call /wake directly; post an @mention on /board instead"},
+                )
+                return
             try:
                 mname = validate_member_name(parts[2], allow_coordinator=True)
             except ValueError as exc:
@@ -1595,6 +1674,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     )
                     return
 
+                if not _ensure_member_still_live(slug):
+                    return
                 hub_res: Optional[Dict[str, Any]] = None
                 hub_err = ""
                 if (mobj.get("spawned") or mobj.get("spawn_attempted")) and mobj.get("collie_worker"):
@@ -1622,10 +1703,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                # Keep `killed` as a terminal state: a normal `stop` (`kill=False`) must never resurrect a killed member.
+                effective_killed = bool(mobj.get("killed")) or bool(kill_flag)
                 updates: Dict[str, Any] = {
                     "wake_mode": "mentions",
-                    "state": "killed" if kill_flag else "stopped",
-                    "killed": bool(kill_flag),
+                    "state": "killed" if effective_killed else "stopped",
+                    "killed": effective_killed,
                     "spawn_attempted": False,
                     "last_error": "",
                 }
@@ -1637,7 +1720,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "slug": slug,
                         "member": mname,
-                        "killed": kill_flag,
+                        "killed": effective_killed,
                         "state": updates["state"],
                         "member_info": updated,
                         "hub": hub_res,
@@ -1732,6 +1815,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             req_web_base = validate_web_base_url(str(body.get("web_base_url") or ""))
             if req_web_base:
                 self.server.last_browser_web_origin = req_web_base
+            if not _ensure_member_still_live(slug):
+                return
             close_by = str(bound_member) if auth_role == "member" else str(body.get("by") or EXTERNAL_SENDER).strip().lower()
             closed = store.close_swarm(
                 slug,
@@ -1835,11 +1920,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._send_json(200 if all_ok else 503, payload, head_only=head_only)
 
     def _serve_sse(self) -> None:
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-transform")
         self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         def write_chunk(text: str) -> bool:
@@ -2067,13 +2153,21 @@ def run_server(
         managed_port = managed_upstream.start(wait_timeout=8.0)
 
         projection_port = 0
-        if enable_collie_projection:
-            # Ensure <projection_root>/brain exists before launching the projection swarm_board
-            (proj_root / "brain").mkdir(parents=True, exist_ok=True)
+        effective_projection = bool(enable_collie_projection)
+        if effective_projection:
+            # Fail-closed verify/create projection root (non-symlink, current UID, 0700) BEFORE launching sidecar.
             try:
-                os.chmod(proj_root, 0o700)
-            except OSError:
-                pass
+                safe_proj_root = ensure_safe_projection_root(proj_root)
+                brain_dir = safe_proj_root / "brain"
+                if brain_dir.is_symlink():
+                    raise PermissionError(f"projection brain dir must not be a symlink: {brain_dir}")
+                brain_dir.mkdir(mode=0o700, exist_ok=True)
+                os.chmod(brain_dir, 0o700)
+                proj_root = safe_proj_root
+            except (PermissionError, OSError) as exc:
+                sys.stderr.write(f"[agy-swarm-viewer] projection disabled (fail-closed root check failed): {exc}\n")
+                effective_projection = False
+        if effective_projection:
             projection_upstream = UpstreamSwarmBoard(
                 swarm_board_dir=swarm_board_dir,
                 sidecar_loader=sidecar_loader,
@@ -2098,7 +2192,7 @@ def run_server(
             default_agent_kind=default_agent_kind,
             default_agent_model=default_agent_model,
             public_url=public_url,
-            enable_collie_projection=enable_collie_projection,
+            enable_collie_projection=effective_projection,
             max_projected_topics=max_projected_topics,
             instance_id=instance_id,
             app_data_dirs=default_app_data_dirs(),
@@ -2107,7 +2201,7 @@ def run_server(
                 "overview": enable_overview,
                 "graph_tab": enable_graph_tab,
                 "raw_tab": enable_raw_tab,
-                "collie_projection": enable_collie_projection,
+                "collie_projection": effective_projection,
                 "managed_swarms": True,
             },
         )
