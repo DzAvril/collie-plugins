@@ -5,14 +5,18 @@ Zero third-party dependencies. Designed for iOS Shortcuts `Find Health Samples` 
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date as date_cls, datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
-from typing import Any
+import threading
+from typing import Any, Iterator
 
 import service
 
@@ -814,10 +818,29 @@ def health_data_dir(collie_dir: Path, *, create: bool = False) -> Path:
     return d
 
 
+_HEALTH_WRITE_LOCK = threading.Lock()
+
+
+@contextmanager
+def _health_store_lock(health_dir: Path) -> Iterator[None]:
+    health_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = health_dir / ".health.lock"
+    with _HEALTH_WRITE_LOCK:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(f".{path.name}.tmp.{secrets.token_hex(8)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -825,11 +848,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             os.fsync(fh.fileno())
         os.replace(tmp, path)
     finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
+        tmp.unlink(missing_ok=True)
 
 
 def load_daily_record(collie_dir: Path, record_date: str) -> dict[str, Any] | None:
@@ -853,48 +872,49 @@ def save_daily_record(collie_dir: Path, parsed: dict[str, Any], *, source: str =
     d = health_data_dir(collie_dir, create=True)
     record_date = parsed["date"]
     day_path = d / f"{record_date}.json"
-    existing = load_daily_record(collie_dir, record_date)
-    now = _now_local_iso()
+    with _health_store_lock(d):
+        existing = load_daily_record(collie_dir, record_date)
+        now = _now_local_iso()
 
-    record: dict[str, Any] = {
-        "date": record_date,
-        "source": source,
-        "first_synced_at": (existing.get("first_synced_at") if existing else None) or now,
-        "updated_at": now,
-        "sync_count": int(existing.get("sync_count", 0)) + 1 if existing else 1,
-        "metrics": parsed["metrics"],
-        "details": parsed["details"],
-    }
+        record: dict[str, Any] = {
+            "date": record_date,
+            "source": source,
+            "first_synced_at": (existing.get("first_synced_at") if existing else None) or now,
+            "updated_at": now,
+            "sync_count": int(existing.get("sync_count", 0)) + 1 if existing else 1,
+            "metrics": parsed["metrics"],
+            "details": parsed["details"],
+        }
 
-    _atomic_write_text(day_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+        _atomic_write_text(day_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
 
-    # Idempotently rewrite history.jsonl keyed by date (overwrite same-day line)
-    history_path = d / "history.jsonl"
-    records_by_date: dict[str, dict[str, Any]] = {}
-    if history_path.is_file():
-        try:
-            for line in history_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                if isinstance(obj, dict) and isinstance(obj.get("date"), str):
-                    records_by_date[obj["date"]] = obj
-        except (OSError, ValueError):
-            pass
+        # Idempotently rewrite history.jsonl keyed by date (overwrite same-day line)
+        history_path = d / "history.jsonl"
+        records_by_date: dict[str, dict[str, Any]] = {}
+        if history_path.is_file():
+            try:
+                for line in history_path.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    if isinstance(obj, dict) and isinstance(obj.get("date"), str):
+                        records_by_date[obj["date"]] = obj
+            except (OSError, ValueError):
+                pass
 
-    records_by_date[record_date] = {
-        "date": record_date,
-        "updated_at": now,
-        "metrics": record["metrics"],
-        "details": record["details"],
-    }
-    sorted_lines = [
-        json.dumps(records_by_date[k], ensure_ascii=False)
-        for k in sorted(records_by_date.keys())
-    ]
-    _atomic_write_text(history_path, ("\n".join(sorted_lines) + "\n") if sorted_lines else "")
-    return record
+        records_by_date[record_date] = {
+            "date": record_date,
+            "updated_at": now,
+            "metrics": record["metrics"],
+            "details": record["details"],
+        }
+        sorted_lines = [
+            json.dumps(records_by_date[k], ensure_ascii=False)
+            for k in sorted(records_by_date.keys())
+        ]
+        _atomic_write_text(history_path, ("\n".join(sorted_lines) + "\n") if sorted_lines else "")
+        return record
 
 
 def compute_trends(collie_dir: Path, record_date: str, current_metrics: dict[str, int | float]) -> dict[str, dict[str, Any]]:

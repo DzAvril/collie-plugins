@@ -17,7 +17,7 @@
   - 内置 `dry_run=true` 干跑测试模式，校验鉴权与参数但不打扰 Collie 主程序。
 - **严格 Fail-Closed 鉴权**：
   - 独立快捷指令 Token 保存在 `~/.collie/collie-shortcuts/config.json`（`0600` 权限），采用 `hmac.compare_digest` 恒定时间比对；Token 未配置或错误一律拒绝（401）。
-  - 侧边栏管理页面与 Token 轮换接口通过 `proxy_guard` 验证本机 Collie Hub 反代身份 + 同源校验 + CSRF 请求头，禁止跨站操作。
+  - 侧边栏管理页面与 Token 轮换接口通过 `proxy_guard` 验证本机 Collie Hub 反代身份 + 同源校验 + CSRF 请求头，禁止跨站操作；`/api/ui/state` 绝不读取或返回 `~/.collie/token` 主凭据，由用户在侧边栏本地输入框显式粘贴可撤销设备 Token / Hub Token 后在浏览器内存组装配置。
 
 ## 安装与启动
 

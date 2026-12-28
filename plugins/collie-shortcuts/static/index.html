@@ -55,6 +55,25 @@
         </div>
       </div>
 
+      <!-- 手动填入可撤销的 Collie 鉴权 Token（仅驻留浏览器内存，不从服务端自动下发 ~/.collie/token） -->
+      <div class="hero-url-box">
+        <div class="kv-row-head">
+          <label class="kv-label" for="hub-token-input">Collie 鉴权 Token（用于生成快捷指令配置）</label>
+          <span class="meta">仅在浏览器内存组装，不上传服务端</span>
+        </div>
+        <input
+          type="password"
+          id="hub-token-input"
+          class="text-input hero-url-input"
+          placeholder="粘贴可撤销的 Collie 设备 Token 或 Hub Token（可省略 Bearer 前缀）"
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <div class="hero-url-meta">
+          <span class="meta" id="hub-token-hint">为防止已配对浏览器提权，插件不自动读取或下发 ~/.collie/token 主凭据</span>
+        </div>
+      </div>
+
       <!-- 主按钮：单一全能一键安装入口 -->
       <div class="hero-actions">
         <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install">
@@ -192,7 +211,7 @@
                 <div class="header-col">
                   <span class="mini-label">值（含 Bearer 前缀）</span>
                   <div class="copy-line">
-                    <code class="mono-val" id="wizard-hub-bearer">Bearer ••••••••</code>
+                    <code class="mono-val" id="wizard-hub-bearer">Bearer &lt;请先在上方填入 Token&gt;</code>
                     <button type="button" class="btn btn-sm btn-primary copy-btn" id="btn-copy-hub-bearer">复制</button>
                   </div>
                 </div>

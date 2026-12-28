@@ -528,8 +528,8 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn(hub_tok.encode(), raw)
         self.assertNotIn(self.token.encode(), raw)
 
-        # Proxy + same-origin + X-Requested-With -> 200 with masked & copyable Hub Bearer + Plugin Token
-        st, data, _ = self._req(
+        # Proxy + same-origin + X-Requested-With -> 200, MUST NEVER expose ~/.collie/token
+        st, data, raw = self._req(
             "GET",
             "/api/ui/state",
             headers={
@@ -540,12 +540,14 @@ class ServerTests(unittest.TestCase):
             },
         )
         self.assertEqual(st, 200)
-        self.assertTrue(data["hub_token_ready"])
-        self.assertEqual(data["hub_bearer_value"], f"Bearer {hub_tok}")
-        self.assertTrue(data["hub_bearer_masked"].startswith("Bearer "))
-        self.assertNotIn(hub_tok, data["hub_bearer_masked"])
+        self.assertNotIn(hub_tok.encode(), raw)
+        self.assertNotIn(hub_tok[:6].encode(), raw)
+        self.assertNotIn("hub_token_ready", data)
+        self.assertNotIn("hub_bearer_value", data)
+        self.assertNotIn("hub_bearer_masked", data)
+        self.assertEqual(data["shortcut_config"]["authorization"], "")
+        self.assertNotIn(hub_tok, data["import_params"]["hub_auth_header"])
         self.assertEqual(data["token_value"], self.token)
-        self.assertEqual(data["import_params"]["hub_auth_header"], f"Bearer {hub_tok}")
 
     def test_signed_shortcut_asset_integrity_and_download_endpoint(self) -> None:
         expected_size = 29229
@@ -659,7 +661,8 @@ class ServerTests(unittest.TestCase):
         cfg_json = json.dumps(cfg, ensure_ascii=False)
         self.assertIn(expected_marker, cfg_json)
         self.assertTrue(expected_keys.issubset(cfg.keys()))
-        self.assertEqual(cfg["authorization"], f"Bearer {hub_tok}")
+        self.assertEqual(cfg["authorization"], "")
+        self.assertNotIn(hub_tok, cfg_json)
         self.assertEqual(cfg["shortcuts_token"], self.token)
         self.assertIn("/plugins/collie-shortcuts/api/send", cfg["url"])
 
@@ -1053,6 +1056,8 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("轻点背面", index_html)
         self.assertIn("collie-screenshot.shortcut", app_js)
         self.assertIn("screenshot_shortcut_available", app_js)
+        self.assertIn("hub-token-input", index_html)
+        self.assertNotIn("handleOneClickDownload(ev, SCREENSHOT_SHORTCUT_DOWNLOAD_URL", app_js)
 
 
 if __name__ == "__main__":

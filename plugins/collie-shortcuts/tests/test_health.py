@@ -600,6 +600,58 @@ class HealthServerEndpointTests(unittest.TestCase):
         self.assertAlmostEqual(rep["body"]["weight_change_kg"], -0.3, places=1)
         self.assertIn("近 7 日健康周报", rep["markdown"])
 
+        # Authenticated POST /api/health/weekly (regression for UnboundLocalError on query)
+        st_post_weekly, rep_post = self._req(
+            "POST",
+            "/api/health/weekly?days=7&end_date=2026-12-28",
+            body=b"{}",
+            headers={"Content-Type": "application/json", "X-Shortcuts-Token": self.token},
+        )
+        self.assertEqual(st_post_weekly, 200)
+        self.assertTrue(rep_post["ok"])
+        self.assertEqual(rep_post["synced_days"], 2)
+        self.assertEqual(rep_post["activity"]["avg_steps"], 8800)
+
+    def test_concurrent_save_daily_record_is_atomic_and_lossless(self) -> None:
+        errors: list[Exception] = []
+        dates = [f"2026-12-{day:02d}" for day in range(10, 22)]
+
+        def worker(idx: int) -> None:
+            try:
+                for round_no in range(4):
+                    d_str = dates[(idx + round_no) % len(dates)]
+                    parsed = health_mod.parse_health_payload(
+                        {"date": d_str, "steps": str(5000 + idx * 100 + round_no)},
+                    )
+                    health_mod.save_daily_record(self.collie_dir, parsed)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        hdir = health_mod.health_data_dir(self.collie_dir, create=False)
+        leftover_tmps = [p.name for p in hdir.iterdir() if ".tmp." in p.name]
+        self.assertEqual(leftover_tmps, [])
+
+        history_lines = [
+            json.loads(line)
+            for line in (hdir / "history.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        saved_dates = {obj["date"] for obj in history_lines}
+        self.assertEqual(len(history_lines), len(saved_dates))
+        expected_dates = {dates[(i + r) % len(dates)] for i in range(8) for r in range(4)}
+        self.assertEqual(saved_dates, expected_dates)
+        for d_str in expected_dates:
+            rec = health_mod.load_daily_record(self.collie_dir, d_str)
+            self.assertIsNotNone(rec)
+            self.assertGreaterEqual(rec["sync_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

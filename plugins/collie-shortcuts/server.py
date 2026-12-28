@@ -29,7 +29,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
-from hub_client import CollieHubClient, HubClientError, _entry_num, discover_hub_urls, read_hub_token
+from hub_client import CollieHubClient, HubClientError, _entry_num, discover_hub_urls
 import health as health_mod
 from multipart import MultipartError, UploadedFile, parse_multipart, sanitize_filename
 import proxy_guard
@@ -499,7 +499,7 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "未找到对应接口"})
 
     def do_POST(self) -> None:
-        path, _ = self._normalized_path()
+        path, query = self._normalized_path()
 
         if path == "/api/send":
             self._handle_send()
@@ -514,7 +514,6 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/wait":
-            _, query = self._normalized_path()
             self._handle_wait(query=query)
             return
 
@@ -1176,9 +1175,6 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
                 lan_base = u
 
         token = str(config.get("shortcuts_token") or "")
-        hub_token = read_hub_token(self.server.collie_dir) or ""
-        hub_bearer_value = f"Bearer {hub_token}" if hub_token else ""
-        hub_bearer_masked = f"Bearer {service.mask_token(hub_token)}" if hub_token else "(未读取到 Hub Token)"
         bound_port = self.server.server_address[1]
         proxy_path = f"{PREFIX}/api/send"
         public_endpoint = f"{public_base.rstrip('/')}{proxy_path}" if public_base else proxy_path
@@ -1231,7 +1227,7 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
             "schema": SHORTCUT_CONFIG_SCHEMA,
             "url": public_endpoint,
             "base_url": public_base.rstrip("/") if public_base else (lan_base.rstrip("/") if lan_base else ""),
-            "authorization": hub_bearer_value,
+            "authorization": "",
             "shortcuts_token": token,
         }
         import_params = {
@@ -1239,7 +1235,7 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
             "lan_endpoint_url": lan_endpoint,
             "shortcuts_token": token,
             "shortcuts_token_header": "X-Shortcuts-Token",
-            "hub_auth_header": hub_bearer_value or "Bearer <你的 Collie Hub Token>",
+            "hub_auth_header": "Bearer <你的 Collie 设备 Token / Hub Token>",
             "default_timeout": config.get("default_timeout", DEFAULT_SYNC_TIMEOUT),
             "default_topic": config.get("default_topic", ""),
         }
@@ -1277,9 +1273,6 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
                 "shortcut_config": shortcut_config,
                 "token_masked": service.mask_token(token),
                 "token_value": token,
-                "hub_token_ready": bool(hub_token),
-                "hub_bearer_masked": hub_bearer_masked,
-                "hub_bearer_value": hub_bearer_value,
                 "default_timeout": config.get("default_timeout", 30),
                 "max_upload_mb": config.get("max_upload_mb", 20),
                 "default_topic": config.get("default_topic", ""),

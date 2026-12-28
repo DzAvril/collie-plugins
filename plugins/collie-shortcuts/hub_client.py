@@ -225,8 +225,11 @@ class CollieHubClient:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         res = self._request("POST", "/api/super/say", body=body, content_type="application/json; charset=utf-8")
         entry_id = ""
-        if isinstance(res.get("entry"), dict) and isinstance(res["entry"].get("id"), str):
-            entry_id = res["entry"]["id"]
+        raw_entry = res.get("entry")
+        if isinstance(raw_entry, str):
+            entry_id = raw_entry
+        elif isinstance(raw_entry, dict) and isinstance(raw_entry.get("id"), str):
+            entry_id = raw_entry["id"]
         elif isinstance(res.get("id"), str):
             entry_id = res["id"]
         return {
@@ -255,8 +258,11 @@ class CollieHubClient:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         res = self._request("POST", "/api/super/reply", body=body, content_type="application/json; charset=utf-8")
         entry_id = ""
-        if isinstance(res.get("entry"), dict) and isinstance(res["entry"].get("id"), str):
-            entry_id = res["entry"]["id"]
+        raw_entry = res.get("entry")
+        if isinstance(raw_entry, str):
+            entry_id = raw_entry
+        elif isinstance(raw_entry, dict) and isinstance(raw_entry.get("id"), str):
+            entry_id = raw_entry["id"]
         elif isinstance(res.get("id"), str):
             entry_id = res["id"]
         return {
