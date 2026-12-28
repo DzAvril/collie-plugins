@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swarm 协作台 · Collie</title>
+  <link rel="stylesheet" href="/shell.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar no-swarms" role="banner">
+      <div class="topbar-left">
+        <button id="btn-home" type="button" class="home-btn hidden" title="返回 Collie 主页" aria-label="返回 Collie 主页">
+          <svg class="ic" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M9.5 3.5 5 8l4.5 4.5"/>
+          </svg>
+          <span class="home-label">Collie</span>
+        </button>
+        <div class="brand">
+          <svg class="ic brand-ic" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="12 3.2 15.6 5.3 15.6 9.5 12 11.6 8.4 9.5 8.4 5.3"/>
+            <polygon points="8.4 9.5 12 11.6 12 15.8 8.4 17.9 4.8 15.8 4.8 11.6"/>
+            <polygon points="15.6 9.5 19.2 11.6 19.2 15.8 15.6 17.9 12 15.8 12 11.6"/>
+          </svg>
+          <span id="brand-title" class="brand-title">Swarm 协作台</span>
+        </div>
+      </div>
+
+      <div id="switcher-wrap" class="switcher-wrap hidden">
+        <div class="switcher-subbar">
+          <div id="mode-filter" class="mode-filter" role="group" aria-label="按来源筛选">
+            <button type="button" class="mode-btn active" data-mode="all"><span class="mode-label">全部</span> <span id="cnt-all" class="mode-cnt">0</span></button>
+            <button type="button" class="mode-btn" data-mode="managed"><span class="mode-label">托管蜂群</span> <span id="cnt-managed" class="mode-cnt">0</span></button>
+            <button type="button" class="mode-btn" data-mode="native"><span class="mode-label">原生</span> <span id="cnt-native" class="mode-cnt">0</span></button>
+            <button type="button" class="mode-btn" data-mode="collie_projection"><span class="mode-label">话题投影</span> <span id="cnt-proj" class="mode-cnt">0</span></button>
+          </div>
+          <span id="compact-summary" class="compact-summary" aria-live="polite"></span>
+        </div>
+        <div class="switcher-selector">
+          <span id="active-dot" class="st-dot" aria-hidden="true"></span>
+          <span id="active-source-badge" class="source-badge hidden"></span>
+          <label class="select-wrap" aria-label="切换托管蜂群、原生蜂群或 Collie 话题投影">
+            <select id="swarm-select" class="swarm-select"></select>
+            <svg class="ic chevron" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="m4.5 6.5 3.5 3.5 3.5-3.5"/>
+            </svg>
+          </label>
+        </div>
+        <div id="swarm-pills" class="swarm-pills" role="tablist" aria-label="快速切换蜂群或话题"></div>
+        <div id="active-meta" class="active-meta"></div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-create-swarm" type="button" class="action-btn primary" title="新建托管 Team Swarm" data-testid="btn-create-swarm">
+          <svg class="ic" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 3.2v9.6M3.2 8h9.6"/>
+          </svg>
+          <span id="btn-create-label" class="action-label">新建蜂群</span>
+        </button>
+        <button id="btn-manage-members" type="button" class="action-btn hidden" title="管理当前托管蜂群成员 Agent" data-testid="btn-manage-members">
+          <svg class="ic" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="6" cy="5.5" r="2.2"/>
+            <path d="M2.2 12.8c.5-2 2-3 3.8-3s3.3 1 3.8 3"/>
+            <path d="M11.5 6.2v4.4M9.3 8.4h4.4"/>
+          </svg>
+          <span id="btn-members-label" class="action-label">成员管理</span>
+        </button>
+        <button id="btn-close-swarm" type="button" class="action-btn danger hidden" title="结束并归档当前托管蜂群" data-testid="btn-close-swarm">
+          <span id="btn-close-label" class="action-label">结束归档</span>
+        </button>
+        <span id="sse-pill" class="meta-pill sse-pill" title="实时监听蜂群状态变化">
+          <span class="sse-dot" aria-hidden="true"></span>
+          <span id="sse-text">实时</span>
+        </span>
+        <button id="btn-lang" type="button" class="lang-btn" title="切换中/英文显示" aria-label="切换中/英文显示" data-testid="lang-toggle">
+          <span class="lang-opt" data-lang-opt="zh">中</span><span class="lang-sep">/</span><span class="lang-opt" data-lang-opt="en">EN</span>
+        </button>
+        <button id="btn-refresh" type="button" class="icon-btn" title="立即刷新蜂群列表" aria-label="刷新">
+          <svg class="ic" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M13 8a5 5 0 1 1-1.35-3.42M13 2.5v2.75h-2.75"/>
+          </svg>
+        </button>
+        <span id="readonly-pill" class="meta-pill readonly-pill" title="严格只读模式，不写入磁盘或唤醒 Agent">只读</span>
+      </div>
+    </header>
+
+    <main class="stage" role="main">
+      <div id="loading-view" class="center-state">
+        <div class="state-card">
+          <div id="loading-title" class="state-title">正在扫描托管蜂群、原生 Swarm 与 Collie 话题投影…</div>
+          <div id="loading-sub" class="state-sub">检查托管蜂群目录、~/.gemini/*/brain 与 ~/.collie/herd.db</div>
+        </div>
+      </div>
+
+      <div id="empty-view" class="center-state hidden" data-testid="collie-swarm-empty">
+        <div class="state-card">
+          <svg class="empty-svg" width="44" height="44" viewBox="0 0 48 48" aria-hidden="true">
+            <g stroke="currentColor" stroke-width="1.6" opacity="0.28">
+              <line x1="24" y1="12" x2="12" y2="34"/>
+              <line x1="24" y1="12" x2="36" y2="34"/>
+              <line x1="12" y1="34" x2="36" y2="34"/>
+            </g>
+            <circle cx="24" cy="12" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="12" cy="34" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="36" cy="34" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/>
+          </svg>
+          <h1 id="empty-title" class="state-title">暂无蜂群或 Collie 话题投影</h1>
+          <p id="empty-desc" class="state-desc">
+            点击下方按钮一键新建托管 Team Swarm，或在独立 Antigravity Agent 中使用 <code>/swarm</code>、在 Collie 中派出话题 Agent。
+          </p>
+          <div class="empty-cta-row">
+            <button id="btn-empty-create" type="button" class="action-btn primary lg" data-testid="btn-empty-create">
+              <svg class="ic" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 3.2v9.6M3.2 8h9.6"/>
+              </svg>
+              <span id="btn-empty-create-label">新建托管蜂群</span>
+            </button>
+          </div>
+          <div id="empty-roots" class="state-roots"></div>
+        </div>
+      </div>
+
+      <iframe
+        id="swarm-frame"
+        class="swarm-frame hidden"
+        title="Team Swarm Board UI"
+        data-testid="native-swarm-frame"
+      ></iframe>
+
+      <!-- Managed Swarm Collie Router Message Composer (strictly hidden on read-only native / projection views) -->
+      <section id="board-composer" class="composer-dock hidden" aria-label="以 Collie Router 身份发帖与 @mention 唤醒" data-testid="managed-composer">
+        <div class="composer-top">
+          <div id="composer-mentions" class="composer-mentions" aria-label="快捷 @mention Agent"></div>
+          <span id="composer-hint" class="composer-hint">以 Collie Router 身份发帖 · Ctrl/⌘ + Enter 发送并唤醒被 @ 的 Agent</span>
+        </div>
+        <div class="composer-row">
+          <textarea
+            id="composer-input"
+            class="composer-input"
+            rows="2"
+            placeholder="以 Collie Router 身份在共享板发帖（例如 @coordinator 或 @builder 请推进…）"
+            data-testid="composer-input"
+          ></textarea>
+          <button id="composer-send" type="button" class="action-btn primary send-btn" data-testid="composer-send">
+            <span id="composer-send-label">发送</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Read-only / Universal Member Detail Drawer -->
+      <div id="member-drawer-backdrop" class="md-backdrop hidden" aria-hidden="true"></div>
+      <aside
+        id="member-drawer"
+        class="md-drawer hidden"
+        role="dialog"
+        aria-modal="false"
+        aria-labelledby="md-name"
+        data-testid="member-detail-drawer"
+      >
+        <header class="md-head">
+          <div class="md-title-row">
+            <span id="md-dot" class="st-dot" aria-hidden="true"></span>
+            <h2 id="md-name" class="md-name">@member</h2>
+            <span id="md-role" class="md-badge"></span>
+            <span id="md-status" class="md-badge"></span>
+          </div>
+          <div class="md-actions">
+            <button id="md-refresh" type="button" class="icon-btn" title="刷新成员详情" aria-label="刷新成员详情">
+              <svg class="ic" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M13 8a5 5 0 1 1-1.35-3.42M13 2.5v2.75h-2.75"/>
+              </svg>
+            </button>
+            <button id="md-close" type="button" class="icon-btn" title="关闭 (Esc)" aria-label="关闭成员详情">
+              <svg class="ic" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8"/>
+              </svg>
+            </button>
+          </div>
+        </header>
+        <div id="md-meta" class="md-meta"></div>
+        <div id="md-body" class="md-body"></div>
+      </aside>
+
+      <!-- Managed Swarm Members Management Drawer (strictly for managed swarms) -->
+      <div id="managed-members-backdrop" class="md-backdrop hidden" aria-hidden="true"></div>
+      <aside
+        id="managed-members-drawer"
+        class="md-drawer hidden"
+        role="dialog"
+        aria-modal="false"
+        aria-labelledby="mm-title"
+        data-testid="managed-members-drawer"
+      >
+        <header class="md-head">
+          <div class="md-title-row">
+            <h2 id="mm-title" class="md-name">成员 Agent 管理</h2>
+            <span id="mm-count" class="md-badge">0</span>
+          </div>
+          <div class="md-actions">
+            <button id="mm-sync" type="button" class="md-copy-btn" title="从 Collie Hub 同步 Agent 实时状态">同步状态</button>
+            <button id="mm-close" type="button" class="icon-btn" title="关闭 (Esc)" aria-label="关闭成员管理">
+              <svg class="ic" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8"/>
+              </svg>
+            </button>
+          </div>
+        </header>
+        <div id="mm-body" class="md-body">
+          <div id="mm-list" class="mm-list"></div>
+          <form id="mm-add-form" class="mm-add-form" data-testid="mm-add-form">
+            <h3 id="mm-add-heading" class="md-sec-title">+ 新增成员 Agent</h3>
+            <div class="form-row-2">
+              <label class="form-field">
+                <span id="mm-lbl-name" class="field-lbl">Agent 名称</span>
+                <input id="mm-add-name" type="text" class="field-input" required pattern="[a-z0-9][a-z0-9_-]{0,23}" placeholder="例如 reviewer / qa-1">
+              </label>
+              <label class="form-field">
+                <span id="mm-lbl-role" class="field-lbl">角色</span>
+                <select id="mm-add-role" class="field-input">
+                  <option value="worker">worker (研发/执行)</option>
+                  <option value="verifier">verifier (验收)</option>
+                  <option value="researcher">researcher (调研)</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-row-2">
+              <label class="form-field">
+                <span id="mm-lbl-kind" class="field-lbl">引擎</span>
+                <select id="mm-add-kind" class="field-input">
+                  <option value="">跟随蜂群默认</option>
+                  <option value="claude">claude</option>
+                  <option value="codex">codex</option>
+                  <option value="antigravity">antigravity</option>
+                </select>
+              </label>
+              <label class="form-field">
+                <span id="mm-lbl-model" class="field-lbl">模型（可选）</span>
+                <input id="mm-add-model" type="text" class="field-input" placeholder="留空继承默认">
+              </label>
+            </div>
+            <div class="form-row-2">
+              <label class="form-field">
+                <span id="mm-lbl-machine" class="field-lbl">执行节点</span>
+                <select id="mm-add-machine" class="field-input">
+                  <option value="">跟随蜂群默认</option>
+                  <option value="hub">hub (本机)</option>
+                </select>
+              </label>
+              <label class="form-field">
+                <span id="mm-lbl-cwd" class="field-lbl">工作目录（可选）</span>
+                <input id="mm-add-cwd" type="text" class="field-input mono" placeholder="远端节点留空走默认目录">
+              </label>
+            </div>
+            <label class="form-field">
+              <span id="mm-lbl-brief" class="field-lbl">职责说明</span>
+              <textarea id="mm-add-brief" class="field-input" rows="2" placeholder="简述该 Agent 负责的模块或任务"></textarea>
+            </label>
+            <div class="form-foot">
+              <label class="check-lbl">
+                <input id="mm-add-autostart" type="checkbox" checked>
+                <span id="mm-lbl-autostart">添加后立即拉起该 Agent</span>
+              </label>
+              <button id="mm-add-submit" type="submit" class="action-btn primary">添加 Agent</button>
+            </div>
+          </form>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Create Managed Swarm Modal -->
+  <div id="create-modal-backdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
+  <div id="create-swarm-modal" class="modal-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="cs-heading" data-testid="create-swarm-modal">
+    <header class="modal-head">
+      <h2 id="cs-heading" class="modal-title">新建托管蜂群</h2>
+      <button id="cs-close" type="button" class="icon-btn" title="关闭 (Esc)" aria-label="关闭弹窗">
+        <svg class="ic" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M4 4l8 8M12 4l-8 8"/>
+        </svg>
+      </button>
+    </header>
+    <form id="create-swarm-form" class="modal-body" data-testid="create-swarm-form">
+      <label class="form-field">
+        <span id="cs-lbl-title" class="field-lbl">蜂群名称 *</span>
+        <input id="cs-title" type="text" class="field-input" required maxlength="80" placeholder="例如：支付模块重构 / 发布前验收">
+      </label>
+      <label class="form-field">
+        <span id="cs-lbl-goal" class="field-lbl">协作目标与背景</span>
+        <textarea id="cs-goal" class="field-input" rows="3" placeholder="描述任务目标、验收标准与约束边界…"></textarea>
+      </label>
+      <label class="form-field">
+        <span id="cs-lbl-tpl" class="field-lbl">团队角色模板</span>
+        <select id="cs-template" class="field-input"></select>
+        <span id="cs-tpl-desc" class="field-help"></span>
+      </label>
+      <div class="form-row-2">
+        <label class="form-field">
+          <span id="cs-lbl-kind" class="field-lbl">默认 Agent 引擎</span>
+          <select id="cs-kind" class="field-input">
+            <option value="claude">claude</option>
+            <option value="codex">codex</option>
+            <option value="antigravity">antigravity</option>
+          </select>
+        </label>
+        <label class="form-field">
+          <span id="cs-lbl-model" class="field-lbl">默认模型（可选）</span>
+          <input id="cs-model" type="text" class="field-input" placeholder="留空使用 Collie 默认">
+        </label>
+      </div>
+      <div class="form-row-2">
+        <label class="form-field">
+          <span id="cs-lbl-machine" class="field-lbl">默认执行节点</span>
+          <select id="cs-machine" class="field-input">
+            <option value="">hub (本机)</option>
+          </select>
+        </label>
+        <label class="form-field">
+          <span id="cs-lbl-cwd" class="field-lbl">工作目录（Workspace）</span>
+          <input id="cs-cwd" type="text" class="field-input mono" placeholder="/path/to/repo">
+        </label>
+      </div>
+      <div class="form-foot modal-foot">
+        <label class="check-lbl">
+          <input id="cs-autostart" type="checkbox" checked>
+          <span id="cs-lbl-autostart">创建后立即拉起 Coordinator Agent</span>
+        </label>
+        <div class="modal-btns">
+          <button id="cs-cancel" type="button" class="action-btn">取消</button>
+          <button id="cs-submit" type="submit" class="action-btn primary">创建并启动</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <div id="shell-toast" class="shell-toast hidden" role="status" aria-live="polite"></div>
+  <script src="/shell.js"></script>
+</body>
+</html>
