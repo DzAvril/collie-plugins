@@ -8,6 +8,7 @@
     "plugins/task-radar/plugin.json",
     "plugins/collie-pasture/plugin.json",
     "plugins/collie-wrapped/plugin.json",
+    "plugins/agy-swarm-viewer/plugin.json",
     "plugins/collie-shortcuts/plugin.json"
   ]
 }

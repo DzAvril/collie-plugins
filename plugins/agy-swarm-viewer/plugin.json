@@ -1,0 +1,129 @@
+{
+  "schema_version": 2,
+  "id": "agy-swarm-viewer",
+  "name": "Swarm 协作台",
+  "subtitle": "Team Agent 蜂群协作平台（兼容 Antigravity 原生蜂群 & Collie 话题只读投影）",
+  "description": "一体化 Team Agent / Swarm 插件（仅绑定 127.0.0.1，默认 17814）：支持创建托管蜂群、共享留言板、@mention 自动唤醒（兼容 Collie v0.5.1 与 v0.5.2+ 休眠唤醒）、成员 Agent 生命周期管理与归档，同时完整保留对 Antigravity 原生蜂群与 Collie 话题投影的只读观察能力。复用本机 Antigravity 内置 swarm_board 渲染 Overview/Board/Members/Graph/Raw，绝不修改原版文件或写入 ~/.gemini/。",
+  "version": "0.3.0",
+  "author": "DzAvril",
+  "license": "MIT",
+  "min_collie_version": "0.5.1",
+  "kind": "service",
+  "icon": "activity",
+  "sidebar": {
+    "enabled": true,
+    "title": "Swarm 协作台",
+    "icon": "activity"
+  },
+  "requires": {
+    "os": ["linux", "darwin"],
+    "bins": ["python3", "node", "agy"],
+    "min_versions": {
+      "python3": "3.10"
+    }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "owner_only",
+    "network": ["127.0.0.1"]
+  },
+  "start_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "start"],
+  "stop_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "stop"],
+  "restart_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "restart"],
+  "status_cmd": ["python3", "-EB", "${PLUGIN_DIR}/status.py"],
+  "doctor_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "doctor"],
+  "status_timeout_sec": 6,
+  "logs": {
+    "type": "file",
+    "path": "${COLLIE_DIR}/agy-swarm-viewer/server.log",
+    "tail_lines": 120
+  },
+  "config_file": "${COLLIE_DIR}/agy-swarm-viewer/config.json",
+  "config_schema": [
+    {
+      "key": "port",
+      "label": "本机监听端口",
+      "type": "number",
+      "default": 17814,
+      "min": 1024,
+      "max": 65535,
+      "help": "仅绑定 127.0.0.1（默认 17814，避开 7788/7796/17798/17799/17800/17810/17812）；修改后重启服务生效。"
+    },
+    {
+      "key": "default_agent_kind",
+      "label": "托管蜂群默认 Agent 引擎",
+      "type": "string",
+      "default": "claude",
+      "help": "新建托管蜂群时默认选中的 Agent 引擎（内置 claude / codex / antigravity，或已装 Collie bridge 插件 ID 如 custom-claude-bridge / custom-codex-bridge）。"
+    },
+    {
+      "key": "default_agent_model",
+      "label": "托管蜂群默认模型（可选）",
+      "type": "string",
+      "default": "",
+      "help": "留空则继承 Collie Hub 默认模型配置。"
+    },
+    {
+      "key": "hub_url",
+      "label": "Collie Hub 地址覆盖（可选）",
+      "type": "string",
+      "default": "",
+      "help": "留空自动读取 ~/.collie/addr，仅在自定义本机 Hub 端口时填写。"
+    },
+    {
+      "key": "public_url",
+      "label": "锚点跳转基址覆盖（可选）",
+      "type": "string",
+      "default": "",
+      "help": "如 https://your-hub.example.com 或 http://10.x.x.x:7788；留空自动识别浏览器当前来源或 Hub 可达地址，用于生成主聊天可点击跳转链接。"
+    },
+    {
+      "key": "enable_overview",
+      "label": "启用内置 Overview 总览（SWARM_OVERVIEW）",
+      "type": "boolean",
+      "default": true,
+      "help": "开启后无 narrator 时也可由 plan.json 与截图自动渲染原版 Overview。"
+    },
+    {
+      "key": "enable_graph_tab",
+      "label": "启用 Graph 蜂巢/协作图标签页（SWARM_GRAPH_TAB）",
+      "type": "boolean",
+      "default": true,
+      "help": "开启原版 Hive 蜂巢图、@mention 协作图、回放与 GIF 导出。"
+    },
+    {
+      "key": "enable_raw_tab",
+      "label": "启用 Raw 原始文件标签页（SWARM_RAW_TAB）",
+      "type": "boolean",
+      "default": true,
+      "help": "开启只读查看 members.json / board.jsonl / view.json 原文。"
+    },
+    {
+      "key": "enable_collie_projection",
+      "label": "启用 Collie 话题投影（只读）",
+      "type": "boolean",
+      "default": true,
+      "help": "只读投影 ~/.collie/herd.db 中近期活跃话题与全引擎 Agent（claude/codex/antigravity/远端机）到原版 Swarm UI。"
+    },
+    {
+      "key": "max_projected_topics",
+      "label": "最大投影 Collie 话题数",
+      "type": "number",
+      "default": 20,
+      "min": 1,
+      "max": 100,
+      "help": "按活跃度与最近更新时间排序保留的 Collie 话题投影上限（默认 20）。"
+    }
+  ],
+  "message_actions": [
+    {
+      "id": "swarm_status",
+      "title": "Swarm Status",
+      "title_zh": "蜂群状态",
+      "icon": "activity",
+      "scope": "topic",
+      "path": "/topic-swarm",
+      "summary": true
+    }
+  ]
+}
