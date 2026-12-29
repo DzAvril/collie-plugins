@@ -35,6 +35,7 @@ CONFIG_MARKER = "collie_shortcuts_v1"
 
 ALERT_CONFIG_SAVED = "Collie 配置已保存 ✓，已自动清空剪贴板，再次运行即可发消息"
 ALERT_CONFIG_MISSING = "请先在 Collie 插件页点『一键复制配置』后再运行本快捷指令"
+ALERT_REQUEST_FAILED = "请求失败：可能 Token 无效或已过期，请在 Collie 侧边栏重新复制配置"
 PROMPT_MESSAGE = "发给 Collie"
 PROMPT_IMAGE_CAPTION = "附言（可选，直接点完成发纯图）"
 
@@ -263,6 +264,9 @@ def build_shortcut_plist() -> dict[str, Any]:
     uuid_get_resp = _stable_uuid("v080:action:get_resp")
     uuid_resp_dict = _stable_uuid("v080:action:resp_dict")
     uuid_val_reply = _stable_uuid("v080:action:val_display_reply")
+    uuid_alert_reply_empty = _stable_uuid("v096:action:alert_reply_empty")
+    uuid_exit_reply_empty = _stable_uuid("v096:action:exit_reply_empty")
+    uuid_endif_reply_empty = _stable_uuid("v096:action:endif_reply_empty")
     uuid_val_menu_items = _stable_uuid("v080:action:val_menu_items")
     uuid_val_reply_id = _stable_uuid("v080:action:val_reply_entry_id")
     uuid_val_web_url = _stable_uuid("v080:action:val_web_url")
@@ -305,6 +309,7 @@ def build_shortcut_plist() -> dict[str, Any]:
     group_init_input_if = _stable_uuid("v080:group:init_input_if")
     group_init_empty_if = _stable_uuid("v080:group:init_empty_if")
     group_chat_repeat = _stable_uuid("v080:group:chat_repeat")
+    group_reply_empty_if = _stable_uuid("v096:group:reply_empty_if")
     group_choice_empty_if = _stable_uuid("v080:group:choice_empty_if")
     group_choice_close_if = _stable_uuid("v080:group:choice_close_if")
     group_choice_web_if = _stable_uuid("v080:group:choice_web_if")
@@ -676,6 +681,39 @@ def build_shortcut_plist() -> dict[str, Any]:
                 "WFDictionaryKey": "display_reply",
                 "WFGetDictionaryValueType": "Value",
                 "WFInput": _action_output_attachment(uuid_resp_dict, "Dictionary"),
+            },
+        ),
+        # 37b. If display_reply does not have any value (e.g. HTTP 401 / non-JSON) -> alert & exit
+        _make_action(
+            "is.workflow.actions.conditional",
+            {
+                "GroupingIdentifier": group_reply_empty_if,
+                "WFCondition": WF_CONDITION_DOES_NOT_HAVE_ANY_VALUE,
+                "WFControlFlowMode": WF_CONTROL_FLOW_START,
+                "WFInput": _conditional_input(uuid_val_reply, "Dictionary Value"),
+            },
+        ),
+        _make_action(
+            "is.workflow.actions.alert",
+            {
+                "UUID": uuid_alert_reply_empty,
+                "WFAlertActionCancelButtonShown": False,
+                "WFAlertActionMessage": ALERT_REQUEST_FAILED,
+                "WFAlertActionTitle": SHORTCUT_NAME,
+            },
+        ),
+        _make_action(
+            "is.workflow.actions.exit",
+            {
+                "UUID": uuid_exit_reply_empty,
+            },
+        ),
+        _make_action(
+            "is.workflow.actions.conditional",
+            {
+                "GroupingIdentifier": group_reply_empty_if,
+                "UUID": uuid_endif_reply_empty,
+                "WFControlFlowMode": WF_CONTROL_FLOW_END,
             },
         ),
         # 38. Get Dictionary Value: menu_items (dynamic Collie options + 4 fixed actions)

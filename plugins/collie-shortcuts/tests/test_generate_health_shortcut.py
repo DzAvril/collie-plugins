@@ -129,6 +129,10 @@ class GenerateHealthShortcutTests(unittest.TestCase):
         parsed = plistlib.loads(hgen.generate_health_shortcut_bytes())
         actions = parsed["WFWorkflowActions"]
 
+        # No adjustdate/format.date actions (iOS HealthKit Operator 1003 fails on ActionOutput attachments)
+        self.assertEqual([a for a in actions if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.adjustdate"], [])
+        self.assertEqual([a for a in actions if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.format.date"], [])
+
         health_actions = [a for a in actions if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.filter.health.quantity"]
         self.assertEqual(len(health_actions), 20)
 
@@ -141,28 +145,40 @@ class GenerateHealthShortcutTests(unittest.TestCase):
             "Oxygen Saturation",
             "Respiratory Rate",
         }
+        oldest_first_vitals = {
+            "Heart Rate",
+            "Heart Rate Variability",
+            "Oxygen Saturation",
+            "Respiratory Rate",
+        }
+        body_types = {"Weight", "Body Fat Percentage", "Body Mass Index"}
         for act in health_actions:
             p = act["WFWorkflowActionParameters"]
-            self.assertEqual(p["WFContentItemSortOrder"], "Latest First")
             templates = p["WFContentItemFilter"]["Value"]["WFActionParameterFilterTemplates"]
             self.assertEqual(len(templates), 2)
             self.assertEqual(templates[0]["Property"], "Type")
             stype = templates[0]["Values"]["Enumeration"]["Value"]
             sample_types.add(stype)
             self.assertEqual(templates[1]["Property"], "Start Date")
-            # Cumulative Group-by-Day metrics MUST use `Start Date is today` (Operator 1002)
-            # so yesterday + today are never summed together!
+
+            # ALL 20 metrics use verified Operator 1001 (`last N day(s)`, Unit=16)
+            self.assertEqual(templates[1]["Operator"], 1001)
+            expected_days = "7" if stype in body_types else "1"
+            self.assertEqual(templates[1]["Values"], {"Number": expected_days, "Unit": 16})
+
+            if stype in oldest_first_vitals:
+                self.assertEqual(p["WFContentItemSortOrder"], "Oldest First")
+            else:
+                self.assertEqual(p["WFContentItemSortOrder"], "Latest First")
+
             if p.get("WFHKSampleFilteringGroupBy"):
-                self.assertEqual(templates[1]["Operator"], 1002)
-                self.assertEqual(templates[1]["Values"], {})
                 self.assertNotIn("WFContentItemLimitEnabled", p)
                 self.assertNotIn("WFContentItemLimitNumber", p)
             else:
-                self.assertIn(templates[1]["Operator"], (1001, 1002))
-                if templates[1]["Operator"] == 1001:
-                    self.assertEqual(templates[1]["Values"]["Unit"], 16)
                 self.assertTrue(p["WFContentItemLimitEnabled"])
                 self.assertGreaterEqual(p["WFContentItemLimitNumber"], 1)
+                if stype == "Heart Rate":
+                    self.assertGreaterEqual(p["WFContentItemLimitNumber"], 400)
 
             # Discrete vitals MUST NOT use GroupBy (prevents iOS Shortcuts summing Heart Rate into 558 bpm!)
             if stype in discrete_vitals:
@@ -233,7 +249,12 @@ class GenerateHealthShortcutTests(unittest.TestCase):
         json_items = dl_params["WFJSONValues"]["Value"]["WFDictionaryFieldValueItems"]
         keys = {item["WFKey"]["Value"]["string"]: item for item in json_items}
         self.assertEqual(keys["action"]["WFValue"]["Value"]["string"], "health")
+        self.assertEqual(keys["window"]["WFValue"]["Value"]["string"], "yesterday")
         self.assertEqual(keys["send_briefing"]["WFValue"]["Value"]["string"], "true")
+        self.assertIn("steps_dates", keys)
+        self.assertIn("heart_rate_bpm_dates", keys)
+        self.assertIn("weight_kg_dates", keys)
+        self.assertIn("mindful_durations_dates", keys)
         self.assertIn("sleep_durations", keys)
         self.assertIn("sleep_stages", keys)
         self.assertIn("sleep_starts", keys)
@@ -245,6 +266,15 @@ class GenerateHealthShortcutTests(unittest.TestCase):
         # Verify mindful_durations attachment extracts Duration (not Quantity Value)
         mindful_att = keys["mindful_durations"]["WFValue"]["Value"]["attachmentsByRange"]["{0, 1}"]
         self.assertEqual(mindful_att["Aggrandizements"][0]["PropertyName"], "Duration")
+
+        # Verify error notification fallback exists when display_reply is missing (e.g. HTTP 401)
+        notifs = [
+            a["WFWorkflowActionParameters"]
+            for a in actions
+            if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.notification"
+        ]
+        self.assertEqual(len(notifs), 2)
+        self.assertTrue(any(n.get("WFNotificationActionBody") == hgen.ALERT_REQUEST_FAILED and n.get("WFNotificationActionSound") is True for n in notifs))
 
         # Verify zero hardcoded tokens or URLs
         all_strings = _walk_strings(parsed)

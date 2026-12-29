@@ -106,6 +106,32 @@ h3 {
   color: var(--muted);
 }
 
+.token-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.token-input-row .hero-url-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.token-status {
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.token-status.is-ok {
+  color: var(--ok);
+}
+
+.token-status.is-err {
+  color: var(--danger);
+}
+
 .muted {
   color: var(--muted);
   margin: 0 0 10px;

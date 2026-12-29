@@ -75,6 +75,9 @@ def build_screenshot_shortcut_plist() -> dict[str, Any]:
     uuid_get_resp = _stable_uuid("action:get_resp")
     uuid_resp_dict = _stable_uuid("action:resp_dict")
     uuid_val_reply = _stable_uuid("action:val_display_reply")
+    uuid_alert_reply_empty = _stable_uuid("v096:action:alert_reply_empty")
+    uuid_exit_reply_empty = _stable_uuid("v096:action:exit_reply_empty")
+    uuid_endif_reply_empty = _stable_uuid("v096:action:endif_reply_empty")
     uuid_val_menu_items = _stable_uuid("action:val_menu_items")
     uuid_val_reply_id = _stable_uuid("action:val_reply_entry_id")
     uuid_val_web_url = _stable_uuid("action:val_web_url")
@@ -113,6 +116,7 @@ def build_screenshot_shortcut_plist() -> dict[str, Any]:
     # Control-flow GroupingIdentifier UUIDs
     group_config_if = _stable_uuid("group:config_if")
     group_chat_repeat = _stable_uuid("group:chat_repeat")
+    group_reply_empty_if = _stable_uuid("v096:group:reply_empty_if")
     group_choice_empty_if = _stable_uuid("group:choice_empty_if")
     group_choice_close_if = _stable_uuid("group:choice_close_if")
     group_choice_web_if = _stable_uuid("group:choice_web_if")
@@ -303,6 +307,39 @@ def build_screenshot_shortcut_plist() -> dict[str, Any]:
                 "WFDictionaryKey": "display_reply",
                 "WFGetDictionaryValueType": "Value",
                 "WFInput": base._action_output_attachment(uuid_resp_dict, "Dictionary"),
+            },
+        ),
+        # 18b. If display_reply does not have any value (e.g. HTTP 401 / non-JSON) -> alert & exit
+        base._make_action(
+            "is.workflow.actions.conditional",
+            {
+                "GroupingIdentifier": group_reply_empty_if,
+                "WFCondition": base.WF_CONDITION_DOES_NOT_HAVE_ANY_VALUE,
+                "WFControlFlowMode": base.WF_CONTROL_FLOW_START,
+                "WFInput": base._conditional_input(uuid_val_reply, "Dictionary Value"),
+            },
+        ),
+        base._make_action(
+            "is.workflow.actions.alert",
+            {
+                "UUID": uuid_alert_reply_empty,
+                "WFAlertActionCancelButtonShown": False,
+                "WFAlertActionMessage": base.ALERT_REQUEST_FAILED,
+                "WFAlertActionTitle": SHORTCUT_NAME,
+            },
+        ),
+        base._make_action(
+            "is.workflow.actions.exit",
+            {
+                "UUID": uuid_exit_reply_empty,
+            },
+        ),
+        base._make_action(
+            "is.workflow.actions.conditional",
+            {
+                "GroupingIdentifier": group_reply_empty_if,
+                "UUID": uuid_endif_reply_empty,
+                "WFControlFlowMode": base.WF_CONTROL_FLOW_END,
             },
         ),
         # 19. Get Dictionary Value: menu_items

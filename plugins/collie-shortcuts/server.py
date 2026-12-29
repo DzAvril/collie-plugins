@@ -45,6 +45,8 @@ HEALTH_SHORTCUT_FILENAME = "collie-health.shortcut"
 HEALTH_SHORTCUT_ASSET_PATH = STATIC_DIR / HEALTH_SHORTCUT_FILENAME
 SCREENSHOT_SHORTCUT_FILENAME = "collie-screenshot.shortcut"
 SCREENSHOT_SHORTCUT_ASSET_PATH = STATIC_DIR / SCREENSHOT_SHORTCUT_FILENAME
+SIRI_SHORTCUT_FILENAME = "collie-siri.shortcut"
+SIRI_SHORTCUT_ASSET_PATH = STATIC_DIR / SIRI_SHORTCUT_FILENAME
 SHORTCUT_CONFIG_SCHEMA = "collie_shortcuts_v1"
 SHORTCUT_DOWNLOAD_MAP: dict[str, tuple[str, Path]] = {
     f"/shortcut/{SHORTCUT_FILENAME}": (SHORTCUT_FILENAME, SHORTCUT_ASSET_PATH),
@@ -55,6 +57,8 @@ SHORTCUT_DOWNLOAD_MAP: dict[str, tuple[str, Path]] = {
     "/api/shortcut/download-health": (HEALTH_SHORTCUT_FILENAME, HEALTH_SHORTCUT_ASSET_PATH),
     f"/shortcut/{SCREENSHOT_SHORTCUT_FILENAME}": (SCREENSHOT_SHORTCUT_FILENAME, SCREENSHOT_SHORTCUT_ASSET_PATH),
     "/api/shortcut/download-screenshot": (SCREENSHOT_SHORTCUT_FILENAME, SCREENSHOT_SHORTCUT_ASSET_PATH),
+    f"/shortcut/{SIRI_SHORTCUT_FILENAME}": (SIRI_SHORTCUT_FILENAME, SIRI_SHORTCUT_ASSET_PATH),
+    "/api/shortcut/download-siri": (SIRI_SHORTCUT_FILENAME, SIRI_SHORTCUT_ASSET_PATH),
 }
 SHORTCUT_DOWNLOAD_PATHS = frozenset(SHORTCUT_DOWNLOAD_MAP.keys())
 MAX_TEXT_LENGTH = 32 * 1024
@@ -1017,6 +1021,8 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
                 "metrics": metrics,
                 "details": parsed["details"],
             }
+            if parsed.get("window"):
+                preview_record["window"] = parsed["window"]
             alerts = health_mod.detect_health_alerts(self.server.collie_dir, preview_record, trends)
             briefing_md, plain_summary = health_mod.format_daily_briefing(preview_record, trends, alerts=alerts)
             self.server.record_delivery(
@@ -1223,6 +1229,17 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
             screenshot_shortcut_sha256 = hashlib.sha256(screenshot_shortcut_raw).hexdigest()
         except OSError:
             pass
+
+        siri_shortcut_available = False
+        siri_shortcut_size = 0
+        siri_shortcut_sha256 = ""
+        try:
+            siri_shortcut_raw = SIRI_SHORTCUT_ASSET_PATH.read_bytes()
+            siri_shortcut_available = True
+            siri_shortcut_size = len(siri_shortcut_raw)
+            siri_shortcut_sha256 = hashlib.sha256(siri_shortcut_raw).hexdigest()
+        except OSError:
+            pass
         shortcut_config = {
             "schema": SHORTCUT_CONFIG_SCHEMA,
             "url": public_endpoint,
@@ -1270,6 +1287,10 @@ class ShortcutsHandler(BaseHTTPRequestHandler):
                 "screenshot_shortcut_available": screenshot_shortcut_available,
                 "screenshot_shortcut_size": screenshot_shortcut_size,
                 "screenshot_shortcut_sha256": screenshot_shortcut_sha256,
+                "siri_shortcut_download_path": f"{PREFIX}/shortcut/{SIRI_SHORTCUT_FILENAME}",
+                "siri_shortcut_available": siri_shortcut_available,
+                "siri_shortcut_size": siri_shortcut_size,
+                "siri_shortcut_sha256": siri_shortcut_sha256,
                 "shortcut_config": shortcut_config,
                 "token_masked": service.mask_token(token),
                 "token_value": token,

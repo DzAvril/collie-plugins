@@ -197,9 +197,9 @@ class GenerateShortcutTests(unittest.TestCase):
                 self.fail(f"Invalid WFControlFlowMode {mode} at action #{idx}")
 
         self.assertEqual(stack, [], "Unclosed WFControlFlowMode block(s)")
-        # Expected 14 nested control-flow blocks in the unified all-in-one shortcut
-        self.assertEqual(len(completed_groups), 14)
-        self.assertEqual(len({g for g, _ in completed_groups}), 14)
+        # Expected 15 nested control-flow blocks in the unified all-in-one shortcut
+        self.assertEqual(len(completed_groups), 15)
+        self.assertEqual(len({g for g, _ in completed_groups}), 15)
 
     def test_workflow_logic_matches_spec(self) -> None:
         parsed = plistlib.loads(gen.generate_shortcut_bytes())
@@ -475,7 +475,13 @@ class GenerateShortcutTests(unittest.TestCase):
             self.assertIn("collie-send-unsigned.shortcut", proc.stdout)
             self.assertTrue(out_file.is_file())
             parsed = plistlib.loads(out_file.read_bytes())
-            self.assertEqual(len(parsed["WFWorkflowActions"]), 87)
+            self.assertEqual(len(parsed["WFWorkflowActions"]), 91)
+            alerts = [
+                a["WFWorkflowActionParameters"].get("WFAlertActionMessage", "")
+                for a in parsed["WFWorkflowActions"]
+                if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.alert"
+            ]
+            self.assertIn(gen.ALERT_REQUEST_FAILED, alerts)
 
     def test_share_image_shortcut_plist_structure_and_logic(self) -> None:
         raw1 = gen.generate_share_image_shortcut_bytes()

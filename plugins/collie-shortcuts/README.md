@@ -5,11 +5,12 @@
 ## 特性
 
 - **零依赖 & 严格规范**：完全遵循 Collie v0.4.14 `schema_version: 2` 服务插件规范，仅绑定 `127.0.0.1` 回环地址，支持 `port=0` 自动分配或固定端口。
-- **真·一键安装到 iPhone（v0.9.5 三款官方签名快捷指令）**：
+- **真·一键安装到 iPhone（v0.9.5 四款官方签名快捷指令）**：
   - **「发给 Collie」**（[`static/collie-send.shortcut`](static/collie-send.shortcut)）：经苹果官方 `shortcuts sign --mode anyone` 签名的全能无密钥快捷指令，集 **多轮文字聊 + 相册/截屏分享传图 + 动态渲染 Collie `--opt` / `--suggest` 选项按钮 + 续等后续回复** 于一体；0 搭积木、0 手填，首次运行自动保存配置到 `iCloud Drive/Shortcuts/collie-shortcuts-config.json` 并清空剪贴板；`/shortcut/collie-share-image.shortcut` 向后兼容指向同一文件。
+  - **「问 Collie」**（[`static/collie-siri.shortcut`](static/collie-siri.shortcut)）：独立免提语音问答快捷指令，共享同一份 iCloud 配置（免重配），启动后立即通过 `Dictate Text`（中文听写、停顿自动结束）收音，同步 POST 至 `/api/send`（`wait=true`, `source=siri`）并用 `Speak Text` 朗读去 Markdown 的 `display_reply`（失败或 401 时语音播报错误提示）。
   - **「截屏发给 Collie」**（[`static/collie-screenshot.shortcut`](static/collie-screenshot.shortcut)）：独立一键截屏快捷指令，共享「发给 Collie」iCloud 配置（免重配），触发后第 1 步立即无遮挡截屏，再可选输入附带文字说明并上传给 Collie，支持同步查看回复与多轮追问（适合绑定 iPhone 轻点背面三下触发）。
-  - **「同步健康给 Collie」**（[`static/collie-health.shortcut`](static/collie-health.shortcut)）：独立 Apple 健康每日同步快捷指令，与「发给 Collie」共享同一份 iCloud 配置（免重配），读取 20 项 Apple 健康指标（步数、距离、楼层、活动/静息能量、锻炼/站立时长、睡眠分期、心率/静息心率/步行心率/HRV、血氧、呼吸频率、体重/体脂/BMI、正念、饮水、膳食能量），自动清洗汇总、按日幂等落盘（`data/health/YYYY-MM-DD.json` + `history.jsonl`）并计算较昨日/近 7 日均值变化，通过 Collie Hub `/api/super/reply` 直接推送中文每日健康简报到主聊天（不触发多余 AI 回合），配合 iOS 个人自动化（「立即运行」）可实现每日静默同步。
-- **极简首屏与进阶 Siri 指南**：主区域仅保留一个一键安装入口，底部折叠区保留「进阶：Siri 免提朗读问答（读取去 Markdown 的 `display_reply`）」、Token 轮换、自定义 iCloud 分享链接与脱敏投递记录。
+  - **「同步健康给 Collie」**（[`static/collie-health.shortcut`](static/collie-health.shortcut)）：独立 Apple 健康每日同步快捷指令，与「发给 Collie」共享同一份 iCloud 配置（免重配），默认同步昨日完整全天 20 项 Apple 健康指标 + 昨夜睡眠（含每条样本 `Start Date` 时间戳用于后端按日精确归属），自动清洗汇总、按日幂等落盘（`data/health/YYYY-MM-DD.json` + `history.jsonl`）并计算较前日/近 7 日均值变化，通过 Collie Hub `/api/super/reply` 直接推送中文每日健康简报到主聊天（不触发多余 AI 回合），配合 iOS 个人自动化（「立即运行」）可实现每日静默同步。
+- **极简侧边栏与浏览器端 Token 预校验**：侧边栏输入 Hub Token 后先经由浏览器 `credentials: 'omit'` 实测 `/api/health` 校验通过才允许复制配置（防止无效 Token 覆盖 iCloud 配置），仅更新快捷指令时可留空直接下载任意四款 `.shortcut`；底部保留 Token 轮换、自定义 iCloud 分享链接与脱敏投递记录。
 - **免额外开端口，直接走 Collie Hub 反代**：通过 Collie Hub 已有的 `/plugins/collie-shortcuts/` 反向代理路径安全接入（例如 `https://collie.example.com/plugins/collie-shortcuts/api/send`）。
 - **面向 iOS 快捷指令容错设计**：
   - 同时支持 `application/json`、`application/x-www-form-urlencoded`、`multipart/form-data`（图片/文件附件上传，单文件默认上限 20 MB，带文件名清洗与扩展名白名单）。
@@ -104,6 +105,10 @@ Collie Hub 对所有 `/plugins/<id>/*` 反代路径强制要求 Hub 鉴权，因
 返回内置的苹果官方签名通用快捷指令二进制文件（`static/collie-send.shortcut`），仅允许经由已鉴权的 Collie Hub 反代同源访问，兼容 iOS Safari 直接点击下载并唤起「添加快捷指令」。
 
 - 响应头：`Content-Type: application/octet-stream`、`Content-Disposition: attachment; filename="collie-send.shortcut"`、`X-Shortcut-SHA256: <sha256>`。
+
+### `GET /shortcut/collie-siri.shortcut`（别名：`GET /api/shortcut/download-siri`）
+
+返回内置的苹果官方签名 Siri 免提语音问答快捷指令二进制文件（`static/collie-siri.shortcut`），仅允许经由已鉴权的 Collie Hub 反代同源访问。
 
 ### `GET /shortcut/collie-screenshot.shortcut`（别名：`GET /api/shortcut/download-screenshot`）
 

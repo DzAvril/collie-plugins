@@ -34,6 +34,7 @@ CONFIG_MARKER = "collie_shortcuts_v1"
 
 ALERT_CONFIG_SAVED = "Collie 配置已保存 ✓，已自动清空剪贴板，再次运行即可同步健康数据"
 ALERT_CONFIG_MISSING = "请先在 Collie 插件页点『一键复制配置』后再运行本快捷指令"
+ALERT_REQUEST_FAILED = "请求失败：可能 Token 无效或已过期，请在 Collie 侧边栏重新复制配置"
 
 _UUID_NAMESPACE = uuid.UUID("3a91c4e8-7b22-4f10-9c35-8d6e1f2a4b90")
 
@@ -59,8 +60,9 @@ class HealthQuerySpec:
     sample_type: str
     unit: str | None = None
     group_by: str | None = None
-    lookback_days: int | None = None  # None => `Start Date is today` (Operator 1002)
+    lookback_days: int = 1  # `Start Date is in the last N day(s)` (Operator 1001)
     limit: int | None = None
+    sort_order: str = "Latest First"
     property_name: str = "Value"
     extra_fields: tuple[tuple[str, str], ...] = ()
 
@@ -69,24 +71,28 @@ class HealthQuerySpec:
 # using exact official Apple ActionKit `WFHealthKitReadableSampleTypeToSampleTypeIdentifierDictionary` names.
 #
 # Critical WorkflowKit invariants (verified on real iOS HealthKit data):
-# 1. `Start Date is in the last 1 day` (Operator 1001) spans from yesterday 00:00 through now
-#    (up to 2 full calendar days / 2 nights!). Therefore daily cumulative metrics MUST use
-#    `Start Date is today` (Operator 1002, `lookback_days=None`) so yesterday + today are never summed.
+# 1. iOS `WFHKSampleContentItem` (`Find Health Samples`) does NOT reliably bind dynamic ActionOutput
+#    attachments inside `Operator 1003` (`is between`). Instead, ALL 20 queries use battle-tested
+#    `Start Date is in the last N day(s)` (Operator 1001) and export `Start Date` alongside each
+#    metric (`<field_key>_dates`, like `sleep_starts`) so the backend strictly filters to yesterday's
+#    calendar date (`window="yesterday"`) without ever double-counting today.
 # 2. `WFContentItemLimitNumber` limits RAW samples BEFORE `WFHKSampleFilteringGroupBy`!
 #    Therefore cumulative `Group by = Day` metrics MUST NOT set `limit`.
 # 3. `WFHKSampleFilteringGroupBy` SUMS samples even for discrete metrics like Heart Rate.
 #    Therefore ALL discrete vitals/body metrics MUST omit `group_by` and use raw samples with `limit`.
-# 4. Category sample `Sleep` keeps `lookback_days=1` (sleep starts last night) and exports
-#    Duration + Value + Start Date + End Date so the backend clusters & selects the latest primary night.
+# 4. High-frequency vitals (Heart Rate, HRV, SpO2, Respiratory Rate) sort `Oldest First` with
+#    generous limits so today's samples never crowd out yesterday's samples in the `last 1 day` window.
+# 5. Category sample `Sleep` uses `lookback_days=1` and exports Duration + Value + Start Date + End Date
+#    so the backend clusters & selects the latest primary night.
 HEALTH_QUERY_SPECS: tuple[HealthQuerySpec, ...] = (
-    # Activity & Exercise (cumulative: Start Date is today, Group by Day, NO raw sample limit)
-    HealthQuerySpec("steps", "Steps", unit="count", group_by="Day", lookback_days=None, limit=None),
-    HealthQuerySpec("distance_km", "Walking + Running Distance", unit="km", group_by="Day", lookback_days=None, limit=None),
-    HealthQuerySpec("flights_climbed", "Flights Climbed", unit="count", group_by="Day", lookback_days=None, limit=None),
-    HealthQuerySpec("active_energy_kcal", "Active Calories", unit="kcal", group_by="Day", lookback_days=None, limit=None),
-    HealthQuerySpec("resting_energy_kcal", "Resting Calories", unit="kcal", group_by="Day", lookback_days=None, limit=None),
-    HealthQuerySpec("exercise_minutes", "Exercise Time", unit="min", group_by="Day", lookback_days=None, limit=None),
-    HealthQuerySpec("stand_minutes", "Stand Time", unit="min", group_by="Day", lookback_days=None, limit=None),
+    # Activity & Exercise (cumulative: last 1 day, Group by Day, NO raw sample limit; export Start Date)
+    HealthQuerySpec("steps", "Steps", unit="count", group_by="Day", lookback_days=1, limit=None, extra_fields=(("steps_dates", "Start Date"),)),
+    HealthQuerySpec("distance_km", "Walking + Running Distance", unit="km", group_by="Day", lookback_days=1, limit=None, extra_fields=(("distance_km_dates", "Start Date"),)),
+    HealthQuerySpec("flights_climbed", "Flights Climbed", unit="count", group_by="Day", lookback_days=1, limit=None, extra_fields=(("flights_climbed_dates", "Start Date"),)),
+    HealthQuerySpec("active_energy_kcal", "Active Calories", unit="kcal", group_by="Day", lookback_days=1, limit=None, extra_fields=(("active_energy_kcal_dates", "Start Date"),)),
+    HealthQuerySpec("resting_energy_kcal", "Resting Calories", unit="kcal", group_by="Day", lookback_days=1, limit=None, extra_fields=(("resting_energy_kcal_dates", "Start Date"),)),
+    HealthQuerySpec("exercise_minutes", "Exercise Time", unit="min", group_by="Day", lookback_days=1, limit=None, extra_fields=(("exercise_minutes_dates", "Start Date"),)),
+    HealthQuerySpec("stand_minutes", "Stand Time", unit="min", group_by="Day", lookback_days=1, limit=None, extra_fields=(("stand_minutes_dates", "Start Date"),)),
     # Sleep (Category sample: starts last night -> lookback_days=1; backend clusters latest primary sleep session)
     HealthQuerySpec(
         "sleep_durations",
@@ -102,29 +108,30 @@ HEALTH_QUERY_SPECS: tuple[HealthQuerySpec, ...] = (
             ("sleep_ends", "End Date"),
         ),
     ),
-    # Cardio & Respiratory (discrete vitals: NO Group by so iOS Shortcuts never sums readings!)
-    HealthQuerySpec("heart_rate_bpm", "Heart Rate", unit="count/min", group_by=None, lookback_days=None, limit=100),
-    HealthQuerySpec("resting_heart_rate_bpm", "Resting Heart Rate", unit="count/min", group_by=None, lookback_days=1, limit=1),
-    HealthQuerySpec("walking_heart_rate_bpm", "Walking Heart Rate Average", unit="count/min", group_by=None, lookback_days=1, limit=1),
-    HealthQuerySpec("hrv_ms", "Heart Rate Variability", unit="ms", group_by=None, lookback_days=None, limit=30),
-    HealthQuerySpec("blood_oxygen_pct", "Oxygen Saturation", unit="%", group_by=None, lookback_days=None, limit=30),
-    HealthQuerySpec("respiratory_rate", "Respiratory Rate", unit="count/min", group_by=None, lookback_days=None, limit=30),
-    # Body Measurements (latest reading within 7 days so non-daily weigh-ins still sync)
-    HealthQuerySpec("weight_kg", "Weight", unit="kg", group_by=None, lookback_days=7, limit=1),
-    HealthQuerySpec("body_fat_pct", "Body Fat Percentage", unit="%", group_by=None, lookback_days=7, limit=1),
-    HealthQuerySpec("bmi", "Body Mass Index", unit="count", group_by=None, lookback_days=7, limit=1),
-    # Other (Mindful Session is a Category sample: today only; extract Duration)
+    # Cardio & Respiratory (discrete vitals: NO Group by; high-freq vitals sort Oldest First so today never crowds out yesterday)
+    HealthQuerySpec("heart_rate_bpm", "Heart Rate", unit="count/min", group_by=None, lookback_days=1, limit=400, sort_order="Oldest First", extra_fields=(("heart_rate_bpm_dates", "Start Date"),)),
+    HealthQuerySpec("resting_heart_rate_bpm", "Resting Heart Rate", unit="count/min", group_by=None, lookback_days=1, limit=5, extra_fields=(("resting_heart_rate_bpm_dates", "Start Date"),)),
+    HealthQuerySpec("walking_heart_rate_bpm", "Walking Heart Rate Average", unit="count/min", group_by=None, lookback_days=1, limit=5, extra_fields=(("walking_heart_rate_bpm_dates", "Start Date"),)),
+    HealthQuerySpec("hrv_ms", "Heart Rate Variability", unit="ms", group_by=None, lookback_days=1, limit=60, sort_order="Oldest First", extra_fields=(("hrv_ms_dates", "Start Date"),)),
+    HealthQuerySpec("blood_oxygen_pct", "Oxygen Saturation", unit="%", group_by=None, lookback_days=1, limit=60, sort_order="Oldest First", extra_fields=(("blood_oxygen_pct_dates", "Start Date"),)),
+    HealthQuerySpec("respiratory_rate", "Respiratory Rate", unit="count/min", group_by=None, lookback_days=1, limit=60, sort_order="Oldest First", extra_fields=(("respiratory_rate_dates", "Start Date"),)),
+    # Body Measurements (last 7 days; backend picks latest reading <= yesterday)
+    HealthQuerySpec("weight_kg", "Weight", unit="kg", group_by=None, lookback_days=7, limit=10, extra_fields=(("weight_kg_dates", "Start Date"),)),
+    HealthQuerySpec("body_fat_pct", "Body Fat Percentage", unit="%", group_by=None, lookback_days=7, limit=10, extra_fields=(("body_fat_pct_dates", "Start Date"),)),
+    HealthQuerySpec("bmi", "Body Mass Index", unit="count", group_by=None, lookback_days=7, limit=10, extra_fields=(("bmi_dates", "Start Date"),)),
+    # Other (Mindful Session is a Category sample: extract Duration + Start Date)
     HealthQuerySpec(
         "mindful_durations",
         "Mindful Session",
         unit=None,
         group_by=None,
-        lookback_days=None,
-        limit=20,
+        lookback_days=1,
+        limit=40,
         property_name="Duration",
+        extra_fields=(("mindful_durations_dates", "Start Date"),),
     ),
-    HealthQuerySpec("water_ml", "Water", unit="mL", group_by="Day", lookback_days=None, limit=None),
-    HealthQuerySpec("dietary_energy_kcal", "Dietary Calories", unit="kcal", group_by="Day", lookback_days=None, limit=None),
+    HealthQuerySpec("water_ml", "Water", unit="mL", group_by="Day", lookback_days=1, limit=None, extra_fields=(("water_ml_dates", "Start Date"),)),
+    HealthQuerySpec("dietary_energy_kcal", "Dietary Calories", unit="kcal", group_by="Day", lookback_days=1, limit=None, extra_fields=(("dietary_energy_kcal_dates", "Start Date"),)),
 )
 
 
@@ -241,25 +248,16 @@ def _make_action(identifier: str, params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _make_find_health_action(action_uuid: str, spec: HealthQuerySpec) -> dict[str, Any]:
-    if spec.lookback_days is None:
-        date_template: dict[str, Any] = {
-            "Bounded": True,
-            "Operator": WF_FILTER_OP_IS_TODAY,
-            "Property": "Start Date",
-            "Removable": True,
-            "Values": {},
-        }
-    else:
-        date_template = {
-            "Bounded": True,
-            "Operator": WF_FILTER_OP_IN_LAST,
-            "Property": "Start Date",
-            "Removable": True,
-            "Values": {
-                "Number": str(spec.lookback_days),
-                "Unit": NS_CALENDAR_UNIT_DAY,
-            },
-        }
+    date_template: dict[str, Any] = {
+        "Bounded": True,
+        "Operator": WF_FILTER_OP_IN_LAST,
+        "Property": "Start Date",
+        "Removable": True,
+        "Values": {
+            "Number": str(spec.lookback_days),
+            "Unit": NS_CALENDAR_UNIT_DAY,
+        },
+    }
 
     params: dict[str, Any] = {
         "UUID": action_uuid,
@@ -284,7 +282,7 @@ def _make_find_health_action(action_uuid: str, spec: HealthQuerySpec) -> dict[st
             },
             "WFSerializationType": "WFContentPredicateTableTemplate",
         },
-        "WFContentItemSortOrder": "Latest First",
+        "WFContentItemSortOrder": spec.sort_order,
         "WFContentItemSortProperty": "Start Date",
     }
     if spec.limit is not None:
@@ -318,12 +316,15 @@ def build_health_shortcut_plist() -> dict[str, Any]:
     uuid_post_health = _stable_uuid("action:post_health")
     uuid_resp_dict = _stable_uuid("action:resp_dict")
     uuid_val_reply = _stable_uuid("action:val_display_reply")
+    uuid_notify_error = _stable_uuid("action:notify_error")
     uuid_notify = _stable_uuid("action:notify")
+    uuid_endif_reply_empty = _stable_uuid("action:endif_reply_empty")
     uuid_endif_config = _stable_uuid("action:endif_config")
     uuid_endif_clipboard = _stable_uuid("action:endif_clipboard")
 
     group_clipboard_if = _stable_uuid("group:clipboard_if")
     group_config_if = _stable_uuid("group:config_if")
+    group_reply_empty_if = _stable_uuid("group:reply_empty_if")
 
     actions: list[dict[str, Any]] = [
         # 1. Get Clipboard (supports zero-manual-entry config bootstrap)
@@ -491,6 +492,7 @@ def build_health_shortcut_plist() -> dict[str, Any]:
     json_items: list[dict[str, Any]] = [
         _dict_literal_text_item("action", "health"),
         _dict_literal_text_item("source", "ios_shortcuts"),
+        _dict_literal_text_item("window", "yesterday"),
         _dict_literal_text_item("send_briefing", "true"),
     ]
 
@@ -551,6 +553,32 @@ def build_health_shortcut_plist() -> dict[str, Any]:
                     "WFInput": _action_output_attachment(uuid_resp_dict, "Dictionary"),
                 },
             ),
+            # Explicit error notification when display_reply is missing (e.g. HTTP 401/non-JSON)
+            _make_action(
+                "is.workflow.actions.conditional",
+                {
+                    "GroupingIdentifier": group_reply_empty_if,
+                    "WFCondition": WF_CONDITION_DOES_NOT_HAVE_ANY_VALUE,
+                    "WFControlFlowMode": WF_CONTROL_FLOW_START,
+                    "WFInput": _conditional_input(uuid_val_reply, "Dictionary Value"),
+                },
+            ),
+            _make_action(
+                "is.workflow.actions.notification",
+                {
+                    "UUID": uuid_notify_error,
+                    "WFNotificationActionBody": ALERT_REQUEST_FAILED,
+                    "WFNotificationActionSound": True,
+                    "WFNotificationActionTitle": SHORTCUT_NAME,
+                },
+            ),
+            _make_action(
+                "is.workflow.actions.conditional",
+                {
+                    "GroupingIdentifier": group_reply_empty_if,
+                    "WFControlFlowMode": WF_CONTROL_FLOW_OTHERWISE,
+                },
+            ),
             # Non-blocking notification so background Personal Automations complete cleanly
             _make_action(
                 "is.workflow.actions.notification",
@@ -559,6 +587,14 @@ def build_health_shortcut_plist() -> dict[str, Any]:
                     "WFNotificationActionBody": _action_token_string(uuid_val_reply, "Dictionary Value"),
                     "WFNotificationActionSound": False,
                     "WFNotificationActionTitle": SHORTCUT_NAME,
+                },
+            ),
+            _make_action(
+                "is.workflow.actions.conditional",
+                {
+                    "GroupingIdentifier": group_reply_empty_if,
+                    "UUID": uuid_endif_reply_empty,
+                    "WFControlFlowMode": WF_CONTROL_FLOW_END,
                 },
             ),
             _make_action(

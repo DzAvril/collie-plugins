@@ -407,6 +407,7 @@ class HealthModuleTests(unittest.TestCase):
         # Briefing formatting: non-empty groups included, empty 'other' group omitted
         md, plain = health_mod.format_daily_briefing(rec2, trends)
         self.assertIn("每日健康简报（2026-12-28）", md)
+        self.assertNotIn("统计口径：昨日全天活动/体征 + 昨夜睡眠", md)
         self.assertIn("活动与运动", md)
         self.assertIn("8,500 步", md)
         self.assertIn("较昨日 +1,500 步", md)
@@ -415,6 +416,105 @@ class HealthModuleTests(unittest.TestCase):
         self.assertIn("身体指标", md)
         self.assertNotIn("🌿 其他", md)
         self.assertIn("8,500 步", plain)
+
+    def test_yesterday_window_date_attribution_briefing_and_alerts(self) -> None:
+        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+        expected_yesterday = (_dt.now(_tz.utc).astimezone().date() - _td(days=1)).isoformat()
+
+        # 1. window="yesterday" without explicit date resolves to local yesterday
+        parsed_auto = health_mod.parse_health_payload({"window": "yesterday", "steps": "2100", "sleep_hours": "7.2"})
+        self.assertEqual(parsed_auto["date"], expected_yesterday)
+        self.assertEqual(parsed_auto["window"], "yesterday")
+
+        # 2. Explicit date + window="yesterday" backfills that exact date and compares against day-1
+        day_prev = health_mod.parse_health_payload(
+            {"date": "2026-12-27", "steps": "7500", "sleep_hours": "6.8", "resting_heart_rate_bpm": "60"}
+        )
+        health_mod.save_daily_record(self.collie_dir, day_prev)
+
+        # Simulate earlier partial 14:29 snapshot on 2026-12-28
+        partial = health_mod.parse_health_payload({"date": "2026-12-28", "steps": "3157", "sleep_hours": "6.57"})
+        rec_partial = health_mod.save_daily_record(self.collie_dir, partial)
+        self.assertEqual(rec_partial["sync_count"], 1)
+
+        # Morning backfill on 2026-12-29 with window="yesterday" & date="2026-12-28"
+        backfill = health_mod.parse_health_payload(
+            {
+                "date": "2026-12-28",
+                "window": "yesterday",
+                "steps": "9800",
+                "sleep_hours": "7.1",
+                "resting_heart_rate_bpm": "59",
+            }
+        )
+        rec_full = health_mod.save_daily_record(self.collie_dir, backfill)
+        self.assertEqual(rec_full["date"], "2026-12-28")
+        self.assertEqual(rec_full["window"], "yesterday")
+        self.assertEqual(rec_full["sync_count"], 2)
+        self.assertEqual(rec_full["metrics"]["steps"], 9800)
+
+        trends = health_mod.compute_trends(self.collie_dir, "2026-12-28", rec_full["metrics"])
+        self.assertEqual(trends["steps"]["delta_yesterday"], 2300)  # vs 2026-12-27 (7500)
+
+        md, _ = health_mod.format_daily_briefing(rec_full, trends)
+        self.assertIn("每日健康简报（2026-12-28）", md)
+        self.assertIn("统计口径：昨日全天活动/体征 + 昨夜睡眠", md)
+        self.assertIn("较昨日 +2,300 步", md)
+
+        # 3. Yesterday full-day low-activity alert fires even at 08:00 AM
+        low_yday = {
+            "date": "2026-12-28",
+            "window": "yesterday",
+            "metrics": {"steps": 2200, "sleep_hours": 7.5},
+            "details": {},
+        }
+        alerts_am = health_mod.detect_health_alerts(self.collie_dir, low_yday, {}, now_hour=8)
+        self.assertTrue(any("昨日活动偏少" in a for a in alerts_am))
+
+    def test_yesterday_per_sample_date_filtering_excludes_today_and_picks_body_le_yesterday(self) -> None:
+        # Mixed yesterday (2026-12-28) + today (2026-12-29) samples from `Operator=1001` (last 1 day)
+        payload = {
+            "date": "2026-12-28",
+            "window": "yesterday",
+            # Group-by-Day buckets (today first, yesterday second; Chinese date-only & datetime formats)
+            "steps": "840\n9800",
+            "steps_dates": "2026年12月29日 00:00\n2026年12月28日 00:00",
+            "active_energy_kcal": "120\n450",
+            "active_energy_kcal_dates": "2026年12月29日\n2026年12月28日",
+            # Heart Rate sorted Oldest First: 3 samples on 12-28 + 2 samples on 12-29
+            "heart_rate_bpm": "60\n72\n84\n55\n95",
+            "heart_rate_bpm_dates": "\n".join(
+                [
+                    "2026年12月28日 09:00",
+                    "2026年12月28日 14:30",
+                    "2026年12月28日 22:15",
+                    "2026年12月29日 07:00",
+                    "2026年12月29日 13:10",
+                ]
+            ),
+            # Water only has today's sample -> must be omitted for yesterday
+            "water_ml": "500",
+            "water_ml_dates": "2026-12-29 08:30",
+            # Weight within 7 days: today's weigh-in (84.9) ignored; latest <= 12-28 (85.7 on 12-27) picked!
+            "weight_kg": "84.9\n85.7\n86.2",
+            "weight_kg_dates": "2026年12月29日 07:30\n2026年12月27日 08:00\n2026年12月25日 08:00",
+            # Mindful durations: 1 yesterday (600s = 10 min) + 1 today (300s) -> only 10 min counted
+            "mindful_durations": "300\n600",
+            "mindful_durations_dates": "2026-12-29 07:15\n2026-12-28 21:00",
+        }
+        parsed = health_mod.parse_health_payload(payload)
+        m = parsed["metrics"]
+        d = parsed["details"]
+
+        self.assertEqual(m["steps"], 9800)
+        self.assertEqual(m["active_energy_kcal"], 450)
+        # Heart rate: only [60, 72, 84] -> avg 72, min 60, max 84, latest 84 (22:15), samples 3
+        self.assertEqual(m["heart_rate_bpm"], 72)
+        self.assertEqual(d["heart_rate_bpm"], {"avg": 72, "min": 60, "max": 84, "latest": 84, "samples": 3})
+        self.assertNotIn("water_ml", m)
+        self.assertAlmostEqual(m["weight_kg"], 85.7, places=1)
+        self.assertEqual(m["mindful_minutes"], 10)
 
 
 class HealthServerEndpointTests(unittest.TestCase):
@@ -553,8 +653,11 @@ class HealthServerEndpointTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(data["health_shortcut_download_path"], "/plugins/collie-shortcuts/shortcut/collie-health.shortcut")
         self.assertTrue(data["health_shortcut_available"])
-        self.assertGreater(data["health_shortcut_size"], 0)
-        self.assertEqual(len(data["health_shortcut_sha256"]), 64)
+        self.assertEqual(data["health_shortcut_size"], 30008)
+        self.assertEqual(
+            data["health_shortcut_sha256"],
+            "d97503ce73efb556d1e5cfa0dd3d664fe1ae041064140934bfad9ddc4fd1e3f8",
+        )
 
         # Verify signed health shortcut download route (proxy-guarded)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

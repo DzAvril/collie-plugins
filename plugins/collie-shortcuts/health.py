@@ -257,8 +257,8 @@ def _now_local_iso() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def resolve_record_date(raw_date: object) -> str:
-    """Resolve and validate YYYY-MM-DD date string, defaulting to local today."""
+def resolve_record_date(raw_date: object, *, window: object = None) -> str:
+    """Resolve and validate YYYY-MM-DD date string, defaulting to yesterday (when window='yesterday') or local today."""
     if isinstance(raw_date, str):
         cand = raw_date.strip()[:10]
         if _DATE_RE.match(cand):
@@ -267,7 +267,10 @@ def resolve_record_date(raw_date: object) -> str:
                 return cand
             except ValueError:
                 pass
-    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
+    today = datetime.now(timezone.utc).astimezone().date()
+    if isinstance(window, str) and window.strip().lower() == "yesterday":
+        return (today - timedelta(days=1)).isoformat()
+    return today.isoformat()
 
 
 def _split_raw_items(raw: object) -> list[Any]:
@@ -509,6 +512,37 @@ def _parse_shortcut_datetime(raw: object) -> float | None:
     return None
 
 
+_CN_DATE_ONLY_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+_ISO_DATE_ONLY_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
+
+
+def _extract_local_date_str(raw: object) -> tuple[str | None, float | None]:
+    """Extract (local YYYY-MM-DD, unix_ts) from an iOS Shortcuts Start Date string (datetime or date-only)."""
+    ts = _parse_shortcut_datetime(raw)
+    if ts is not None:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d"), ts
+    if not isinstance(raw, str):
+        return None, None
+    s = raw.strip()
+    if not s or s.lower() in _EMPTY_MARKERS:
+        return None, None
+    for pat in (_CN_DATE_ONLY_RE, _ISO_DATE_ONLY_RE):
+        m = pat.search(s)
+        if m:
+            try:
+                dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                return dt.strftime("%Y-%m-%d"), dt.timestamp()
+            except ValueError:
+                return None, None
+    for fmt in ("%b %d, %Y", "%B %d, %Y"):
+        try:
+            dt = datetime.strptime(s, fmt)
+            return dt.strftime("%Y-%m-%d"), dt.timestamp()
+        except ValueError:
+            continue
+    return None, None
+
+
 def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
     """Merge overlapping or contiguous [start, end] intervals into sorted disjoint blocks."""
     valid = sorted((a, b) for a, b in intervals if b > a)
@@ -721,7 +755,9 @@ def parse_health_payload(payload: dict[str, Any]) -> dict[str, Any]:
         if k != "metrics":
             source[k] = v
 
-    record_date = resolve_record_date(payload.get("date"))
+    raw_window = payload.get("window")
+    window = "yesterday" if isinstance(raw_window, str) and raw_window.strip().lower() == "yesterday" else ""
+    record_date = resolve_record_date(payload.get("date"), window=window)
     metrics: dict[str, int | float] = {}
     details: dict[str, Any] = {}
     raw_present_keys: list[str] = []
@@ -740,41 +776,70 @@ def parse_health_payload(payload: dict[str, Any]) -> dict[str, Any]:
             continue
 
         raw_val = None
+        matched_alias = ""
         for alias in spec.aliases:
             cand = source.get(alias)
             if cand is not None and str(cand).strip() != "":
                 raw_val = cand
+                matched_alias = alias
                 break
         if raw_val is None:
             continue
 
         tokens = _split_raw_items(raw_val)
-        parsed: list[float] = []
-        for tok in tokens:
+
+        # Optional per-sample Start Date filtering when `window == "yesterday"`
+        raw_dates = None
+        for d_key in (f"{matched_alias}_dates", f"{spec.key}_dates"):
+            cand_d = source.get(d_key)
+            if cand_d is not None and str(cand_d).strip() != "":
+                raw_dates = cand_d
+                break
+        date_tokens = _split_raw_items(raw_dates) if raw_dates is not None else []
+        use_date_filter = (window == "yesterday") and bool(date_tokens) and len(date_tokens) == len(tokens)
+
+        parsed_pairs: list[tuple[float, float | None]] = []
+        for idx, tok in enumerate(tokens):
+            sample_ts: float | None = None
+            if use_date_filter:
+                d_str, sample_ts = _extract_local_date_str(date_tokens[idx])
+                if d_str is None:
+                    continue
+                if spec.group == "body":
+                    if d_str > record_date:
+                        continue
+                else:
+                    if d_str != record_date:
+                        continue
+
             # Special handling for mindful_durations from Shortcuts `Duration` property (seconds)
             if spec.key == "mindful_minutes" and source.get("mindful_durations") is raw_val:
                 sec = _parse_duration_seconds(tok, bare_number_unit="seconds")
                 if sec is not None and sec > 0:
-                    parsed.append(sec / 60.0)
+                    parsed_pairs.append((sec / 60.0, sample_ts))
                 continue
             num = _parse_numeric_sample(tok, spec)
             if num is not None:
-                parsed.append(num)
+                parsed_pairs.append((num, sample_ts))
 
-        if not parsed:
+        if not parsed_pairs:
             continue
 
         # Physiological sanity bounds for discrete vitals (guards against summed/corrupt readings)
         if spec.key == "heart_rate_bpm":
-            parsed = [v for v in parsed if 25.0 <= v <= 240.0]
+            parsed_pairs = [(v, ts) for v, ts in parsed_pairs if 25.0 <= v <= 240.0]
         elif spec.key in ("resting_heart_rate_bpm", "walking_heart_rate_bpm"):
-            parsed = [v for v in parsed if 25.0 <= v <= 220.0]
+            parsed_pairs = [(v, ts) for v, ts in parsed_pairs if 25.0 <= v <= 220.0]
         elif spec.key == "blood_oxygen_pct":
-            parsed = [v for v in parsed if 50.0 <= v <= 100.0]
+            parsed_pairs = [(v, ts) for v, ts in parsed_pairs if 50.0 <= v <= 100.0]
         elif spec.key == "respiratory_rate":
-            parsed = [v for v in parsed if 4.0 <= v <= 60.0]
-        if not parsed:
+            parsed_pairs = [(v, ts) for v, ts in parsed_pairs if 4.0 <= v <= 60.0]
+        if not parsed_pairs:
             continue
+
+        parsed = [v for v, _ in parsed_pairs]
+        has_ts = all(ts is not None for _, ts in parsed_pairs)
+        latest_val = max(parsed_pairs, key=lambda pair: pair[1] or 0.0)[0] if has_ts else parsed[0]
 
         raw_present_keys.append(spec.key)
         if spec.agg == "sum":
@@ -786,9 +851,8 @@ def parse_health_payload(payload: dict[str, Any]) -> dict[str, Any]:
             val = sum(parsed) / len(parsed)
             metrics[spec.key] = _round_val(val, spec.decimals)
         elif spec.agg == "latest":
-            # Shortcuts sorts "Latest First", so index 0 is the most recent measurement
-            val = parsed[0]
-            metrics[spec.key] = _round_val(val, spec.decimals)
+            # Use max timestamp when dates are provided; otherwise index 0 (Shortcuts Latest First)
+            metrics[spec.key] = _round_val(latest_val, spec.decimals)
         elif spec.agg == "stats":
             avg_v = sum(parsed) / len(parsed)
             metrics[spec.key] = _round_val(avg_v, spec.decimals)
@@ -796,12 +860,13 @@ def parse_health_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 "avg": _round_val(avg_v, spec.decimals),
                 "min": _round_val(min(parsed), spec.decimals),
                 "max": _round_val(max(parsed), spec.decimals),
-                "latest": _round_val(parsed[0], spec.decimals),
+                "latest": _round_val(latest_val, spec.decimals),
                 "samples": len(parsed),
             }
 
     return {
         "date": record_date,
+        "window": window,
         "metrics": metrics,
         "details": details,
         "raw_present_keys": raw_present_keys,
@@ -885,6 +950,9 @@ def save_daily_record(collie_dir: Path, parsed: dict[str, Any], *, source: str =
             "metrics": parsed["metrics"],
             "details": parsed["details"],
         }
+        window = parsed.get("window")
+        if isinstance(window, str) and window:
+            record["window"] = window
 
         _atomic_write_text(day_path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
 
@@ -992,8 +1060,10 @@ def detect_health_alerts(
 
     alerts: list[str] = []
     hour = datetime.now(timezone.utc).astimezone().hour if now_hour is None else int(now_hour)
+    is_yesterday = record.get("window") == "yesterday"
+    day_word = "昨日" if is_yesterday else "今日"
 
-    # 1. Sleep deficit: < 6.0h today, OR 2 consecutive days < 6.5h
+    # 1. Sleep deficit: < 6.0h, OR 2 consecutive days < 6.5h
     sleep_val = metrics.get("sleep_hours")
     if isinstance(sleep_val, (int, float)):
         if sleep_val < 6.0:
@@ -1009,9 +1079,11 @@ def detect_health_alerts(
                 except ValueError:
                     prev_sleep = None
             if isinstance(prev_sleep, (int, float)) and prev_sleep < 6.5:
+                prev_label = "前日" if is_yesterday else "昨日"
+                cur_label = "昨夜" if is_yesterday else "今日"
                 alerts.append(
                     f"连续睡眠偏少：近 2 日主睡眠均低于 6.5 小时"
-                    f"（昨日 {_fmt_number(prev_sleep, 1)}h，今日 {_fmt_number(sleep_val, 1)}h），注意安排补觉"
+                    f"（{prev_label} {_fmt_number(prev_sleep, 1)}h，{cur_label} {_fmt_number(sleep_val, 1)}h），注意安排补觉"
                 )
 
     # 2. Recovery / fatigue warning: RHR & HRV vs 7-day baseline (>= 3 days) or absolute fallback
@@ -1021,11 +1093,11 @@ def detect_health_alerts(
         if int(rhr_trend.get("days_7d") or 0) >= 3 and "avg_7d" in rhr_trend and "delta_7d" in rhr_trend:
             if float(rhr_trend["delta_7d"]) >= 6.0:
                 alerts.append(
-                    f"静息心率升高：今日 {_fmt_number(rhr, 0)} bpm，较近 {rhr_trend['days_7d']} 日均值"
+                    f"静息心率升高：{day_word} {_fmt_number(rhr, 0)} bpm，较近 {rhr_trend['days_7d']} 日均值"
                     f"（{_fmt_number(rhr_trend['avg_7d'], 0)} bpm）升高 +{_fmt_number(rhr_trend['delta_7d'], 0)} bpm，留意疲劳或压力"
                 )
         elif float(rhr) > 80.0:
-            alerts.append(f"静息心率偏高：今日 {_fmt_number(rhr, 0)} bpm（> 80 bpm），建议留意休息与恢复状态")
+            alerts.append(f"静息心率偏高：{day_word} {_fmt_number(rhr, 0)} bpm（> 80 bpm），建议留意休息与恢复状态")
 
     hrv = metrics.get("hrv_ms")
     if isinstance(hrv, (int, float)):
@@ -1036,21 +1108,24 @@ def detect_health_alerts(
             if drop_ratio >= 0.25:
                 drop_pct = int(round(drop_ratio * 100))
                 alerts.append(
-                    f"HRV 明显下降：今日 {_fmt_number(hrv, 0)} ms，较近 {hrv_trend['days_7d']} 日均值"
+                    f"HRV 明显下降：{day_word} {_fmt_number(hrv, 0)} ms，较近 {hrv_trend['days_7d']} 日均值"
                     f"（{_fmt_number(avg7, 0)} ms）下降 {drop_pct}%，提示恢复压力偏大"
                 )
         elif float(hrv) < 25.0:
-            alerts.append(f"HRV 偏低：今日 {_fmt_number(hrv, 0)} ms（< 25 ms），建议适当放缓节奏、保证睡眠")
+            alerts.append(f"HRV 偏低：{day_word} {_fmt_number(hrv, 0)} ms（< 25 ms），建议适当放缓节奏、保证睡眠")
 
     # 3. Low blood oxygen (< 95%)
     spo2 = metrics.get("blood_oxygen_pct")
     if isinstance(spo2, (int, float)) and float(spo2) < 95.0:
-        alerts.append(f"血氧偏低：今日血氧均值 {_fmt_number(spo2, 1)}%（低于 95%），如伴有不适请关注呼吸状态")
+        alerts.append(f"血氧偏低：{day_word}血氧均值 {_fmt_number(spo2, 1)}%（低于 95%），如伴有不适请关注呼吸状态")
 
-    # 4. Low activity after 18:00 (< 3000 steps)
+    # 4. Low activity (< 3000 steps): full-day yesterday always evaluated; today only after 18:00
     steps = metrics.get("steps")
-    if isinstance(steps, (int, float)) and hour >= 18 and float(steps) < 3000:
-        alerts.append(f"今日活动偏少：当前仅 {_fmt_number(steps, 0)} 步（低于 3,000 步），有空可以起身走动一下")
+    if isinstance(steps, (int, float)) and float(steps) < 3000:
+        if is_yesterday:
+            alerts.append(f"昨日活动偏少：全天仅 {_fmt_number(steps, 0)} 步（低于 3,000 步），今天记得多起身走动")
+        elif hour >= 18:
+            alerts.append(f"今日活动偏少：当前仅 {_fmt_number(steps, 0)} 步（低于 3,000 步），有空可以起身走动一下")
 
     return alerts
 
@@ -1070,7 +1145,10 @@ def format_daily_briefing(
         empty_msg = f"未读取到 {record_date} 的 Apple 健康数据，请在 iPhone「健康」App 中确认已授权快捷指令读取权限。"
         return empty_msg, empty_msg
 
-    md_sections: list[str] = [f"### 🩺 每日健康简报（{record_date}）"]
+    header = f"### 🩺 每日健康简报（{record_date}）"
+    if record.get("window") == "yesterday":
+        header += "\n> 统计口径：昨日全天活动/体征 + 昨夜睡眠"
+    md_sections: list[str] = [header]
     plain_highlights: list[str] = []
 
     for group_key, group_title in GROUPS:

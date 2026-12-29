@@ -21,20 +21,20 @@
 
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-    <!-- 首屏核心：真·一键安装到 iPhone -->
+    <!-- 首屏核心：发给 Collie -->
     <section class="card hero-card">
       <div class="hero-head">
         <div class="hero-title-row">
-          <h2>一键安装到 iPhone</h2>
-          <span class="pill is-ready" id="shortcut-signed-pill">Apple 已签名 · 0 手填</span>
+          <h2>发给 Collie</h2>
+          <span class="pill is-ready" id="shortcut-signed-pill">已就绪</span>
         </div>
-        <p class="subtitle">内置苹果官方签名的全能版「发给 Collie」快捷指令：支持多轮文字聊、相册/截屏分享传图、动态渲染 Collie 选项按钮，零搭积木、免手填。</p>
+        <p class="subtitle">发文字、传图片给 Collie，直接查看回复并点选按钮。</p>
       </div>
 
-      <!-- 将写入配置的接口地址（自动识别公网/局域网，支持切换与微调） -->
+      <!-- 接口地址 -->
       <div class="hero-url-box">
         <div class="kv-row-head">
-          <label class="kv-label" for="install-url-input">将写入配置的接口地址</label>
+          <label class="kv-label" for="install-url-input">接口地址</label>
           <div class="net-switch" role="group" aria-label="切换公网或局域网地址">
             <button type="button" class="net-btn is-active" data-net="public">公网</button>
             <button type="button" class="net-btn" data-net="lan">局域网</button>
@@ -50,47 +50,45 @@
           spellcheck="false"
         >
         <div class="hero-url-meta">
-          <span class="meta" id="install-url-hint">已自动识别当前访问地址，可直接微调</span>
+          <span class="meta" id="install-url-hint">已自动识别，可按需修改</span>
           <span class="meta" id="shortcut-file-meta">collie-send.shortcut</span>
         </div>
       </div>
 
-      <!-- 手动填入可撤销的 Collie 鉴权 Token（仅驻留浏览器内存，不从服务端自动下发 ~/.collie/token） -->
+      <!-- Collie Token -->
       <div class="hero-url-box">
         <div class="kv-row-head">
-          <label class="kv-label" for="hub-token-input">Collie 鉴权 Token（用于生成快捷指令配置）</label>
-          <span class="meta">仅在浏览器内存组装，不上传服务端</span>
+          <label class="kv-label" for="hub-token-input">Collie Token</label>
         </div>
-        <input
-          type="password"
-          id="hub-token-input"
-          class="text-input hero-url-input"
-          placeholder="粘贴可撤销的 Collie 设备 Token 或 Hub Token（可省略 Bearer 前缀）"
-          autocomplete="off"
-          spellcheck="false"
-        >
+        <div class="token-input-row">
+          <input
+            type="password"
+            id="hub-token-input"
+            class="text-input hero-url-input"
+            placeholder="粘贴 Token（仅更新可留空）"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <button type="button" class="btn btn-sm" id="btn-verify-hub-token">校验</button>
+        </div>
         <div class="hero-url-meta">
-          <span class="meta" id="hub-token-hint">为防止已配对浏览器提权，插件不自动读取或下发 ~/.collie/token 主凭据</span>
+          <span class="meta" id="hub-token-hint">宿主机运行 <code>cat ~/.collie/token</code> 复制（仅更新快捷指令可留空）</span>
         </div>
+        <div class="token-status" id="hub-token-status" hidden></div>
       </div>
 
-      <!-- 主按钮：单一全能一键安装入口 -->
+      <!-- 操作按钮 -->
       <div class="hero-actions">
         <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install">
-          发给 Collie（全能版：多轮聊 + 传图 + 选项按钮）
+          安装「发给 Collie」
         </button>
-
-        <ol class="hero-steps">
-          <li><strong>①</strong> 弹出「添加快捷指令」直接点 <strong>添加</strong>（图标点开可文字多轮聊，相册/截屏点分享直接传图）</li>
-          <li><strong>②</strong> 首次运行点 <strong>「允许」</strong> 读取剪贴板，自动保存配置并清空剪贴板；之后会自动同步等 Collie 回复，直接点选 Collie 选项按钮、继续输入、发图或打开网页</li>
-        </ol>
 
         <div class="hero-sub-actions">
           <button type="button" class="btn btn-block" id="btn-copy-config-only">
-            仅复制配置（更新地址/Token）
+            复制配置
           </button>
           <button type="button" class="btn btn-block" id="btn-dry-run">
-            一键测试连通
+            测试连通
           </button>
         </div>
       </div>
@@ -105,157 +103,60 @@
       <div class="hero-head">
         <div class="hero-title-row">
           <h2>截屏发给 Collie</h2>
-          <span class="pill is-ready" id="screenshot-shortcut-signed-pill">Apple 已签名 · 免重配</span>
+          <span class="pill is-ready" id="screenshot-shortcut-signed-pill">已就绪</span>
         </div>
-        <p class="subtitle">触发后立即无遮挡截屏并发送给 Collie，支持附带文字说明与同步查看回复。</p>
+        <p class="subtitle">一键截屏发给 Collie，可顺手加一句说明。</p>
       </div>
 
       <div class="hero-actions">
         <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install-screenshot">
-          安装「截屏发给 Collie」（自动截屏 + 可选附言）
+          安装「截屏发给 Collie」
         </button>
         <div class="hero-url-meta">
-          <span class="meta">共享「发给 Collie」iCloud 配置，已配置过的 iPhone 无需重复导入配置</span>
           <span class="meta" id="screenshot-shortcut-file-meta">collie-screenshot.shortcut</span>
         </div>
       </div>
     </section>
 
-    <!-- 苹果健康每日同步卡片 -->
+    <!-- 同步健康给 Collie -->
     <section class="card hero-card">
       <div class="hero-head">
         <div class="hero-title-row">
           <h2>同步健康给 Collie</h2>
-          <span class="pill is-ready" id="health-shortcut-signed-pill">Apple 已签名 · 免重配</span>
+          <span class="pill is-ready" id="health-shortcut-signed-pill">已就绪</span>
         </div>
-        <p class="subtitle">独立 Apple 健康同步快捷指令：一键读取过去 24 小时步数、距离、楼层、活动/静息能量、锻炼/站立时长、睡眠分期、心率/静息心率/HRV、血氧、呼吸频率、体重/体脂/BMI、正念、饮水与膳食能量等 20 项指标，自动汇总趋势并推送中文每日健康简报到 Collie 主聊天。</p>
+        <p class="subtitle">同步昨日全天健康数据与昨夜睡眠，推送每日健康简报。</p>
       </div>
 
       <div class="hero-actions">
         <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install-health">
-          安装「同步健康给 Collie」（20 项指标 + 每日简报）
+          安装「同步健康给 Collie」
         </button>
         <div class="hero-url-meta">
-          <span class="meta">共享「发给 Collie」iCloud 配置，已配置过的 iPhone 无需重复导入配置</span>
           <span class="meta" id="health-shortcut-file-meta">collie-health.shortcut</span>
         </div>
-
-        <ol class="hero-steps">
-          <li><strong>① 安装并首次授权</strong>：点击上方按钮添加快捷指令，手动运行一次并在弹窗中允许读取「健康」数据与网络请求（单项无数据会自动跳过，不影响同步）。</li>
-          <li><strong>② 配置 iOS 个人自动化（推荐）</strong>：打开 iPhone <strong>「快捷指令」→「自动化」→「+」</strong>，任选触发条件：<strong>「闹钟 → 起床闹钟关闭时」</strong>、<strong>「特定时间 → 每天固定时间（如 08:30 或 22:30）」</strong> 或 <strong>「充电器 → 已连接时」</strong>。</li>
-          <li><strong>③ 设为静默后台运行</strong>：触发方式务必勾选 <strong>「立即运行」</strong>（关闭「运行时通知」），下一步选择运行快捷指令 <strong>「同步健康给 Collie」</strong> 即可每天自动推送简报。</li>
-        </ol>
       </div>
     </section>
 
-    <!-- 底部折叠区 1：进阶 Siri 免提朗读问答指南 -->
-    <details class="card fold-card">
-      <summary class="fold-summary">
-        <span>进阶：Siri 免提朗读问答（3 步自定义）</span>
-        <span class="meta">进阶</span>
-      </summary>
-      <div class="fold-body">
-        <p class="muted">日常文字对话与相册/截屏传图直接使用上方一键版即可；如需喊「嘿 Siri，问 Collie」并自动朗读回复，可按下方 3 步新建语音快捷指令。</p>
-
-        <!-- 第 1 步 -->
-        <div class="step-block">
-          <div class="step-head">
-            <span class="step-num">第 1 步</span>
-            <h3 id="step1-title">新建快捷指令并添加「听写文本」</h3>
-          </div>
-          <div class="step-body" id="step1-body"></div>
+    <!-- 问 Collie（Siri 语音） -->
+    <section class="card hero-card">
+      <div class="hero-head">
+        <div class="hero-title-row">
+          <h2>问 Collie（Siri 语音）</h2>
+          <span class="pill is-ready" id="siri-shortcut-signed-pill">已就绪</span>
         </div>
+        <p class="subtitle">喊「嘿 Siri，问 Collie」免提提问，自动朗读纯文本回复。</p>
+      </div>
 
-        <!-- 第 2 步 -->
-        <div class="step-block">
-          <div class="step-head">
-            <span class="step-num">第 2 步</span>
-            <h3>添加「获取 URL 内容」并展开设置</h3>
-          </div>
-          <div class="step-body">
-            <p class="step-tip">搜索并添加动作 <strong>「获取 URL 内容」</strong>，点击动作右侧的 <strong>「&gt;」</strong> 展开，逐项照填：</p>
-
-            <!-- URL -->
-            <div class="kv-card">
-              <div class="kv-row-head">
-                <span class="kv-label">URL</span>
-                <span class="meta">与上方地址同步</span>
-              </div>
-              <div class="copy-line">
-                <code class="mono-val" id="wizard-url">—</code>
-                <button type="button" class="btn btn-sm btn-primary copy-btn" id="btn-copy-wizard-url">复制</button>
-              </div>
-            </div>
-
-            <!-- 方法 -->
-            <div class="kv-card kv-inline">
-              <span class="kv-label">方法</span>
-              <span class="kv-chip">POST</span>
-            </div>
-
-            <!-- 头部 2 行 -->
-            <div class="kv-card">
-              <div class="kv-row-head">
-                <span class="kv-label">头部（点「添加新头部」2 次）</span>
-                <span class="meta">默认打码 · 点右侧直接复制</span>
-              </div>
-
-              <div class="header-item">
-                <div class="header-col">
-                  <span class="mini-label">第 1 行 · 键</span>
-                  <div class="copy-line">
-                    <code class="mono-val">Authorization</code>
-                    <button type="button" class="btn btn-sm copy-btn" data-copy-static="Authorization">复制</button>
-                  </div>
-                </div>
-                <div class="header-col">
-                  <span class="mini-label">值（含 Bearer 前缀）</span>
-                  <div class="copy-line">
-                    <code class="mono-val" id="wizard-hub-bearer">Bearer &lt;请先在上方填入 Token&gt;</code>
-                    <button type="button" class="btn btn-sm btn-primary copy-btn" id="btn-copy-hub-bearer">复制</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="header-item">
-                <div class="header-col">
-                  <span class="mini-label">第 2 行 · 键</span>
-                  <div class="copy-line">
-                    <code class="mono-val">X-Shortcuts-Token</code>
-                    <button type="button" class="btn btn-sm copy-btn" data-copy-static="X-Shortcuts-Token">复制</button>
-                  </div>
-                </div>
-                <div class="header-col">
-                  <span class="mini-label">值（插件独立 Token）</span>
-                  <div class="copy-line">
-                    <code class="mono-val" id="wizard-plugin-token">••••••••••••</code>
-                    <button type="button" class="btn btn-sm btn-primary copy-btn" id="btn-copy-plugin-token">复制</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- 请求体（随场景切换） -->
-            <div class="kv-card">
-              <div class="kv-row-head">
-                <span class="kv-label" id="body-type-label">请求体：选择「JSON」</span>
-                <span class="meta" id="body-type-hint">点「添加新字段」逐行填写</span>
-              </div>
-              <div class="body-fields" id="wizard-body-fields"></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 第 3 步 -->
-        <div class="step-block">
-          <div class="step-head">
-            <span class="step-num">第 3 步</span>
-            <h3 id="step3-title">添加完成提示</h3>
-          </div>
-          <div class="step-body" id="step3-body"></div>
+      <div class="hero-actions">
+        <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install-siri">
+          安装「问 Collie」
+        </button>
+        <div class="hero-url-meta">
+          <span class="meta" id="siri-shortcut-file-meta">collie-siri.shortcut</span>
         </div>
       </div>
-    </details>
+    </section>
 
     <!-- 底部折叠区 2：Token 轮换管理与服务状态 -->
     <details class="card fold-card">

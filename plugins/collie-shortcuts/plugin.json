@@ -3,7 +3,7 @@
   "id": "collie-shortcuts",
   "name": "iOS 快捷指令",
   "subtitle": "从 iOS 快捷指令与 Siri 发消息、传图及同步 Apple 健康每日简报",
-  "description": "零依赖 Python 3 的 Collie schema v2 服务插件：内置苹果官方签名的「发给 Collie」（collie-send.shortcut）、「截屏发给 Collie」（collie-screenshot.shortcut）与「同步健康给 Collie」（collie-health.shortcut）三款无密钥快捷指令，手机打开侧边栏即可一键复制配置并安装到 iPhone（共享 iCloud 配置，0 搭积木、0 手填）；支持多轮文字/图片交互、一键无遮挡截屏传图、20 项 Apple 健康指标自动清洗落盘与每日中文简报推送，严格 fail-closed 独立 Token 鉴权，仅监听 127.0.0.1 并经由 Collie Hub 反代安全接入。",
+  "description": "零依赖 Python 3 的 Collie schema v2 服务插件：内置苹果官方签名的「发给 Collie」（collie-send）、「问 Collie」（collie-siri）、「截屏发给 Collie」（collie-screenshot）与「同步健康给 Collie」（collie-health）四款无密钥快捷指令，共享 iCloud 配置，支持多轮图文交互、免提语音朗读问答、一键无遮挡截屏与 20 项 Apple 健康昨日指标简报，仅监听 127.0.0.1 并经 Collie Hub 反代接入。",
   "author": "collie",
   "license": "MIT",
   "version": "0.9.5",

@@ -153,8 +153,14 @@ class GenerateScreenshotShortcutTests(unittest.TestCase):
                     self.fail(f"Invalid WFControlFlowMode {mode} at action #{idx}")
 
         self.assertEqual(stack, [])
-        self.assertEqual(len(completed_groups), 11)
-        self.assertEqual(len({g for g, _ in completed_groups}), 11)
+        self.assertEqual(len(completed_groups), 12)
+        self.assertEqual(len({g for g, _ in completed_groups}), 12)
+        alerts = [
+            a["WFWorkflowActionParameters"].get("WFAlertActionMessage", "")
+            for a in actions
+            if a["WFWorkflowActionIdentifier"] == "is.workflow.actions.alert"
+        ]
+        self.assertIn(sgen.ALERT_REQUEST_FAILED, alerts)
 
     def test_takescreenshot_is_first_before_ask_and_multipart_file_wrapping_is_exact(self) -> None:
         parsed = plistlib.loads(ssgen.generate_screenshot_shortcut_bytes())

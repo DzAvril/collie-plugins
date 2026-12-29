@@ -550,8 +550,8 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(data["token_value"], self.token)
 
     def test_signed_shortcut_asset_integrity_and_download_endpoint(self) -> None:
-        expected_size = 29229
-        expected_sha256 = "da9635b77c0e94e97c9fd7fc9911a56982b723297fb2390ce2b80d7ff32974cf"
+        expected_size = 29496
+        expected_sha256 = "aba814965cf57c2e8789f5ed5eb495edb9551f6f076f5d542cf80b6d5cc1e5aa"
 
         # Verify built-in signed file exists and matches expected size & sha256
         self.assertTrue(server.SHORTCUT_ASSET_PATH.is_file(), f"Missing {server.SHORTCUT_ASSET_PATH}")
@@ -652,10 +652,10 @@ class ServerTests(unittest.TestCase):
         st, state_data, _ = self._req("GET", "/api/ui/state", headers={"X-Requested-With": "collie-shortcuts-ui"})
         self.assertEqual(st, 200)
         self.assertTrue(state_data["shortcut_available"])
-        self.assertEqual(state_data["shortcut_size"], 29229)
+        self.assertEqual(state_data["shortcut_size"], 29496)
         self.assertEqual(
             state_data["shortcut_sha256"],
-            "da9635b77c0e94e97c9fd7fc9911a56982b723297fb2390ce2b80d7ff32974cf",
+            "aba814965cf57c2e8789f5ed5eb495edb9551f6f076f5d542cf80b6d5cc1e5aa",
         )
         cfg = state_data["shortcut_config"]
         cfg_json = json.dumps(cfg, ensure_ascii=False)
@@ -759,7 +759,8 @@ class ServerTests(unittest.TestCase):
         self.assertIn("btn-oneclick-install", index_html)
         self.assertNotIn("btn-oneclick-install-image", index_html)
         self.assertNotIn("scene-tabs", index_html)
-        self.assertIn("display_reply", app_js)
+        self.assertNotIn("renderWizard", app_js)
+        self.assertNotIn("3 步自定义", index_html)
         self.assertNotIn("data-scene", index_html)
 
     def test_dynamic_menu_items_opt_suggest_and_pick_submission(self) -> None:
@@ -1035,17 +1036,17 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(st_real, 200)
         self.assertEqual(s_real["version"], "0.9.5")
         self.assertTrue(s_real["screenshot_shortcut_available"])
-        self.assertEqual(s_real["screenshot_shortcut_size"], 27794)
+        self.assertEqual(s_real["screenshot_shortcut_size"], 28084)
         self.assertEqual(
             s_real["screenshot_shortcut_sha256"],
-            "61a2c7ca9404376dd60aaf2d95d8815d5933f7528f4e2510a36a4a9611829754",
+            "85499576303b868b518d1cfa6c9b7a225a7e23c8228267ec58ff9b75affe97b9",
         )
         st_dl, _, raw_dl = self._req("GET", "/shortcut/collie-screenshot.shortcut")
         self.assertEqual(st_dl, 200)
-        self.assertEqual(len(raw_dl), 27794)
+        self.assertEqual(len(raw_dl), 28084)
         self.assertEqual(
             hashlib.sha256(raw_dl).hexdigest(),
-            "61a2c7ca9404376dd60aaf2d95d8815d5933f7528f4e2510a36a4a9611829754",
+            "85499576303b868b518d1cfa6c9b7a225a7e23c8228267ec58ff9b75affe97b9",
         )
 
         # Verify concise UI card exists without Back Tap setup tutorial
@@ -1057,7 +1058,69 @@ class ServerTests(unittest.TestCase):
         self.assertIn("collie-screenshot.shortcut", app_js)
         self.assertIn("screenshot_shortcut_available", app_js)
         self.assertIn("hub-token-input", index_html)
+        self.assertIn("btn-verify-hub-token", index_html)
+        self.assertIn("cat ~/.collie/token", index_html)
+        self.assertNotIn("collie pair", index_html)
+        self.assertNotIn("Apple 已签名", index_html)
+        self.assertIn('credentials: "omit"', app_js)
+        self.assertIn("ensureVerifiedConfigForCopy", app_js)
         self.assertNotIn("handleOneClickDownload(ev, SCREENSHOT_SHORTCUT_DOWNLOAD_URL", app_js)
+
+    def test_siri_shortcut_route_ui_state_and_plain_reply(self) -> None:
+        expected_size = 24906
+        expected_sha256 = "b5cbc4aa89f5269d1f5908bcc89df85ddb579156a1cec3c94fb5e91a45bb9bcb"
+
+        # Non-proxy download rejected (403)
+        self.allow_proxy = False
+        st_block, _, _ = self._req("GET", "/shortcut/collie-siri.shortcut")
+        self.assertEqual(st_block, 403)
+
+        # Proxy-verified /api/ui/state & both download routes
+        self.allow_proxy = True
+        st_ui, ui_data, _ = self._req("GET", "/api/ui/state", headers={"X-Requested-With": "collie-shortcuts-ui"})
+        self.assertEqual(st_ui, 200)
+        self.assertEqual(ui_data["siri_shortcut_download_path"], "/plugins/collie-shortcuts/shortcut/collie-siri.shortcut")
+        self.assertTrue(ui_data["siri_shortcut_available"])
+        self.assertEqual(ui_data["siri_shortcut_size"], expected_size)
+        self.assertEqual(ui_data["siri_shortcut_sha256"], expected_sha256)
+
+        for route in ("/shortcut/collie-siri.shortcut", "/api/shortcut/download-siri"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("GET", route, headers={"Host": f"127.0.0.1:{self.port}"})
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(resp.status, 200, f"Failed for {route}")
+                self.assertEqual(len(body), expected_size)
+                self.assertEqual(hashlib.sha256(body).hexdigest(), expected_sha256)
+                self.assertEqual(resp.getheader("X-Shortcut-SHA256"), expected_sha256)
+            finally:
+                conn.close()
+
+        # Siri POST /api/send with wait=true returns Markdown-stripped display_reply for Speak Text
+        self.fake_hub.reply_result = ("### 今日安排\n- **09:30** 站会\n- 查看 [文档](https://example.com)", "e202", False)
+        st_send, send_data, _ = self._req(
+            "POST",
+            "/api/send",
+            body=json.dumps({"text": "今天有什么安排", "wait": "true", "source": "siri"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Shortcuts-Token": self.token},
+        )
+        self.assertEqual(st_send, 200)
+        self.assertTrue(send_data["ok"])
+        self.assertTrue(send_data["replied"])
+        self.assertIn("今日安排", send_data["display_reply"])
+        self.assertIn("09:30", send_data["display_reply"])
+        self.assertNotIn("**", send_data["display_reply"])
+        self.assertNotIn("###", send_data["display_reply"])
+
+        # UI exposes Siri card and has removed the old 3-step manual tutorial
+        index_html = (server.STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        app_js = (server.STATIC_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertIn("btn-oneclick-install-siri", index_html)
+        self.assertIn("问 Collie（Siri 语音）", index_html)
+        self.assertNotIn("wizard-url", index_html)
+        self.assertIn("collie-siri.shortcut", app_js)
+        self.assertIn("siri_shortcut_available", app_js)
 
 
 if __name__ == "__main__":
