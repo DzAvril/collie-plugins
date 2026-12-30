@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>iOS 快捷指令 · Collie</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="topbar-left">
+        <h1>iOS 快捷指令</h1>
+        <span class="badge badge-ok" id="status-badge">检测中…</span>
+      </div>
+      <div class="topbar-right">
+        <span class="meta" id="meta-version">v0.9.5</span>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-refresh">刷新</button>
+      </div>
+    </header>
+
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- 首屏核心：发给 Collie -->
+    <section class="card hero-card">
+      <div class="hero-head">
+        <div class="hero-title-row">
+          <h2>发给 Collie</h2>
+          <span class="pill is-ready" id="shortcut-signed-pill">已就绪</span>
+        </div>
+        <p class="subtitle">发文字、传图片给 Collie，直接查看回复并点选按钮。</p>
+      </div>
+
+      <!-- 接口地址 -->
+      <div class="hero-url-box">
+        <div class="kv-row-head">
+          <label class="kv-label" for="install-url-input">接口地址</label>
+          <div class="net-switch" role="group" aria-label="切换公网或局域网地址">
+            <button type="button" class="net-btn is-active" data-net="public">公网</button>
+            <button type="button" class="net-btn" data-net="lan">局域网</button>
+          </div>
+        </div>
+        <input
+          type="url"
+          inputmode="url"
+          id="install-url-input"
+          class="text-input hero-url-input"
+          placeholder="https://你的地址/plugins/collie-shortcuts/api/send"
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <div class="hero-url-meta">
+          <span class="meta" id="install-url-hint">已自动识别，可按需修改</span>
+          <span class="meta" id="shortcut-file-meta">collie-send.shortcut</span>
+        </div>
+      </div>
+
+      <!-- Collie Token -->
+      <div class="hero-url-box">
+        <div class="kv-row-head">
+          <label class="kv-label" for="hub-token-input">Collie Token</label>
+        </div>
+        <div class="token-input-row">
+          <input
+            type="password"
+            id="hub-token-input"
+            class="text-input hero-url-input"
+            placeholder="粘贴 Token（仅更新可留空）"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <button type="button" class="btn btn-sm" id="btn-verify-hub-token">校验</button>
+        </div>
+        <div class="hero-url-meta">
+          <span class="meta" id="hub-token-hint">宿主机运行 <code>cat ~/.collie/token</code> 复制（仅更新快捷指令可留空）</span>
+        </div>
+        <div class="token-status" id="hub-token-status" hidden></div>
+      </div>
+
+      <!-- 操作按钮 -->
+      <div class="hero-actions">
+        <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install">
+          安装「发给 Collie」
+        </button>
+
+        <div class="hero-sub-actions">
+          <button type="button" class="btn btn-block" id="btn-copy-config-only">
+            复制配置
+          </button>
+          <button type="button" class="btn btn-block" id="btn-dry-run">
+            测试连通
+          </button>
+        </div>
+      </div>
+
+      <div class="dry-run-panel" id="dry-run-panel" hidden>
+        <pre class="code-pre" id="dry-run-output"></pre>
+      </div>
+    </section>
+
+    <!-- 截屏发给 Collie -->
+    <section class="card hero-card">
+      <div class="hero-head">
+        <div class="hero-title-row">
+          <h2>截屏发给 Collie</h2>
+          <span class="pill is-ready" id="screenshot-shortcut-signed-pill">已就绪</span>
+        </div>
+        <p class="subtitle">一键截屏发给 Collie，可顺手加一句说明。</p>
+      </div>
+
+      <div class="hero-actions">
+        <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install-screenshot">
+          安装「截屏发给 Collie」
+        </button>
+        <div class="hero-url-meta">
+          <span class="meta" id="screenshot-shortcut-file-meta">collie-screenshot.shortcut</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 同步健康给 Collie -->
+    <section class="card hero-card">
+      <div class="hero-head">
+        <div class="hero-title-row">
+          <h2>同步健康给 Collie</h2>
+          <span class="pill is-ready" id="health-shortcut-signed-pill">已就绪</span>
+        </div>
+        <p class="subtitle">同步昨日全天健康数据与昨夜睡眠，推送每日健康简报。</p>
+      </div>
+
+      <div class="hero-actions">
+        <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install-health">
+          安装「同步健康给 Collie」
+        </button>
+        <div class="hero-url-meta">
+          <span class="meta" id="health-shortcut-file-meta">collie-health.shortcut</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 问 Collie（Siri 语音） -->
+    <section class="card hero-card">
+      <div class="hero-head">
+        <div class="hero-title-row">
+          <h2>问 Collie（Siri 语音）</h2>
+          <span class="pill is-ready" id="siri-shortcut-signed-pill">已就绪</span>
+        </div>
+        <p class="subtitle">喊「嘿 Siri，问 Collie」免提提问，自动朗读纯文本回复。</p>
+      </div>
+
+      <div class="hero-actions">
+        <button type="button" class="btn btn-primary btn-lg btn-block" id="btn-oneclick-install-siri">
+          安装「问 Collie」
+        </button>
+        <div class="hero-url-meta">
+          <span class="meta" id="siri-shortcut-file-meta">collie-siri.shortcut</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 底部折叠区 2：Token 轮换管理与服务状态 -->
+    <details class="card fold-card">
+      <summary class="fold-summary">
+        <span>高级：Token 管理与服务状态</span>
+        <span class="meta" id="fold-status-meta">0600 本地存储</span>
+      </summary>
+      <div class="fold-body">
+        <div class="stats-row">
+          <div class="stat">
+            <span class="stat-label">Hub 连通</span>
+            <strong class="stat-val" id="stat-hub">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">运行时长</span>
+            <strong class="stat-val" id="stat-uptime">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">单文件上限</span>
+            <strong class="stat-val" id="stat-limit">—</strong>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label">快捷指令独立 Token（X-Shortcuts-Token）</label>
+          <div class="copy-line">
+            <code class="mono-val" id="token-display">••••••••••••</code>
+            <button type="button" class="btn btn-sm copy-btn" id="btn-copy-token-adv">复制</button>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" id="btn-toggle-token">显示明文</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-rotate-token">一键轮换插件 Token</button>
+        </div>
+        <p class="muted small-note">轮换插件 Token 后旧 Token 立即失效，点上方「仅复制配置（更新地址/Token）」再运行一次快捷指令即可同步。</p>
+      </div>
+    </details>
+
+    <!-- 底部折叠区 3：高级自定义 iCloud 分享链接 -->
+    <details class="card fold-card">
+      <summary class="fold-summary">
+        <span>高级：自定义 iCloud 分享链接</span>
+        <span class="meta" id="fold-icloud-meta">可选</span>
+      </summary>
+      <div class="fold-body">
+        <p class="muted">如果你在 iPhone 上自建了其他快捷指令并生成了官方 iCloud 分享链接，可保存在此处方便换机或分享。</p>
+
+        <div class="quick-copy-bar">
+          <button type="button" class="btn btn-sm copy-btn" id="btn-quick-copy-url">复制接口 URL</button>
+          <button type="button" class="btn btn-sm copy-btn" id="btn-quick-copy-token">复制插件 Token</button>
+          <button type="button" class="btn btn-sm btn-primary copy-btn" id="btn-quick-copy-params">复制快捷指令配置 JSON</button>
+        </div>
+
+        <div class="install-grid" id="icloud-install-grid">
+          <div class="install-item" data-icloud-key="icloud_url_quick">
+            <div class="install-item-head">
+              <span class="install-item-title">① 文字 / 语音速记</span>
+              <span class="pill" data-role="pill">未配置</span>
+            </div>
+            <div class="install-configured" data-role="configured" hidden>
+              <button type="button" class="btn btn-primary btn-block" data-action="install">复制配置并打开 iCloud 链接</button>
+              <div class="install-sub-actions">
+                <button type="button" class="btn btn-sm btn-ghost" data-action="edit">修改链接</button>
+                <button type="button" class="btn btn-sm btn-danger" data-action="clear">清空</button>
+              </div>
+            </div>
+            <div class="install-editor" data-role="editor">
+              <input type="url" inputmode="url" class="text-input" data-role="input" placeholder="https://www.icloud.com/shortcuts/..." autocomplete="off" spellcheck="false">
+              <div class="install-sub-actions">
+                <button type="button" class="btn btn-sm btn-primary" data-action="save">保存链接</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-action="cancel" hidden>取消</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="install-item" data-icloud-key="icloud_url_siri">
+            <div class="install-item-head">
+              <span class="install-item-title">② Siri 同步问答</span>
+              <span class="pill" data-role="pill">未配置</span>
+            </div>
+            <div class="install-configured" data-role="configured" hidden>
+              <button type="button" class="btn btn-primary btn-block" data-action="install">复制配置并打开 iCloud 链接</button>
+              <div class="install-sub-actions">
+                <button type="button" class="btn btn-sm btn-ghost" data-action="edit">修改链接</button>
+                <button type="button" class="btn btn-sm btn-danger" data-action="clear">清空</button>
+              </div>
+            </div>
+            <div class="install-editor" data-role="editor">
+              <input type="url" inputmode="url" class="text-input" data-role="input" placeholder="https://www.icloud.com/shortcuts/..." autocomplete="off" spellcheck="false">
+              <div class="install-sub-actions">
+                <button type="button" class="btn btn-sm btn-primary" data-action="save">保存链接</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-action="cancel" hidden>取消</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="install-item" data-icloud-key="icloud_url_image">
+            <div class="install-item-head">
+              <span class="install-item-title">③ 分享传图</span>
+              <span class="pill" data-role="pill">未配置</span>
+            </div>
+            <div class="install-configured" data-role="configured" hidden>
+              <button type="button" class="btn btn-primary btn-block" data-action="install">复制配置并打开 iCloud 链接</button>
+              <div class="install-sub-actions">
+                <button type="button" class="btn btn-sm btn-ghost" data-action="edit">修改链接</button>
+                <button type="button" class="btn btn-sm btn-danger" data-action="clear">清空</button>
+              </div>
+            </div>
+            <div class="install-editor" data-role="editor">
+              <input type="url" inputmode="url" class="text-input" data-role="input" placeholder="https://www.icloud.com/shortcuts/..." autocomplete="off" spellcheck="false">
+              <div class="install-sub-actions">
+                <button type="button" class="btn btn-sm btn-primary" data-action="save">保存链接</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-action="cancel" hidden>取消</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- 底部折叠区 4：脱敏最近投递记录 -->
+    <details class="card fold-card">
+      <summary class="fold-summary">
+        <span>最近投递记录（已脱敏）</span>
+        <span class="meta" id="fold-recent-meta">0 条</span>
+      </summary>
+      <div class="fold-body">
+        <p class="muted small-note">仅保留时间、模式、状态与字数，绝不记录 Token 或消息正文。</p>
+        <div class="table-wrap">
+          <table class="log-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>模式</th>
+                <th>状态</th>
+                <th>字符数</th>
+                <th>附件</th>
+                <th>话题</th>
+              </tr>
+            </thead>
+            <tbody id="recent-tbody">
+              <tr><td colspan="6" class="empty-cell">暂无投递记录，可点上方「一键测试连通」验证。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+  </div>
+  <script src="./app.js" defer></script>
+</body>
+</html>

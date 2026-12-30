@@ -1,0 +1,104 @@
+{
+  "schema_version": 2,
+  "id": "collie-shortcuts",
+  "name": "iOS 快捷指令",
+  "subtitle": "从 iOS 快捷指令与 Siri 发消息、传图及同步 Apple 健康每日简报",
+  "description": "零依赖 Python 3 的 Collie schema v2 服务插件：内置苹果官方签名的「发给 Collie」（collie-send）、「问 Collie」（collie-siri）、「截屏发给 Collie」（collie-screenshot）与「同步健康给 Collie」（collie-health）四款无密钥快捷指令，共享 iCloud 配置，支持多轮图文交互、免提语音朗读问答、一键无遮挡截屏与 20 项 Apple 健康昨日指标简报，仅监听 127.0.0.1 并经 Collie Hub 反代接入。",
+  "author": "collie",
+  "license": "MIT",
+  "version": "0.9.5",
+  "min_collie_version": "0.4.14",
+  "kind": "service",
+  "icon": "chat",
+  "sidebar": {
+    "enabled": true,
+    "title": "iOS 快捷指令",
+    "icon": "chat"
+  },
+  "requires": {
+    "os": ["linux", "darwin"],
+    "bins": ["python3"],
+    "min_versions": { "python3": "3.9" }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "owner_only",
+    "network": ["127.0.0.1"]
+  },
+  "install_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "init"],
+  "start_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "start"],
+  "stop_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "stop"],
+  "restart_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "restart"],
+  "uninstall_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "uninstall"],
+  "status_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/status.py"],
+  "logs": {
+    "type": "file",
+    "path": "${COLLIE_DIR}/collie-shortcuts/service.log",
+    "tail_lines": 80
+  },
+  "config_file": "${COLLIE_DIR}/collie-shortcuts/config.json",
+  "config_schema": [
+    {
+      "key": "port",
+      "label": "本机监听端口（0 为自动分配临时端口）",
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 65535,
+      "help": "仅监听 127.0.0.1；推荐保持 0 自动分配，避免与其他本机插件冲突。"
+    },
+    {
+      "key": "public_url",
+      "label": "公网 Hub 地址（可选）",
+      "type": "string",
+      "default": "",
+      "help": "例如 https://collie.example.com ；留空时侧边栏页面将自动识别当前访问域名或 Collie Hub 地址。"
+    },
+    {
+      "key": "default_timeout",
+      "label": "同步等待默认超时（秒）",
+      "type": "number",
+      "default": 45,
+      "min": 5,
+      "max": 60,
+      "help": "当快捷指令传入 wait=true 且未指定 timeout 时的默认等待时长（上限 60 秒）。"
+    },
+    {
+      "key": "max_upload_mb",
+      "label": "单文件附件大小上限（MB）",
+      "type": "number",
+      "default": 20,
+      "min": 1,
+      "max": 50,
+      "help": "限制通过快捷指令上传的单张图片或文件体积，超出将返回 413。"
+    },
+    {
+      "key": "default_topic",
+      "label": "默认话题名称（可选）",
+      "type": "string",
+      "default": "",
+      "help": "当快捷指令未传 topic 时归入的默认话题；留空则由 Collie 主程序自动归类。"
+    },
+    {
+      "key": "icloud_url_quick",
+      "label": "iCloud 链接：语音/文字速记（可选）",
+      "type": "string",
+      "default": "",
+      "help": "仅允许 https://www.icloud.com/shortcuts/... 或 https://icloud.com/shortcuts/... 分享链接。"
+    },
+    {
+      "key": "icloud_url_siri",
+      "label": "iCloud 链接：Siri 同步问答（可选）",
+      "type": "string",
+      "default": "",
+      "help": "仅允许 https://www.icloud.com/shortcuts/... 或 https://icloud.com/shortcuts/... 分享链接。"
+    },
+    {
+      "key": "icloud_url_image",
+      "label": "iCloud 链接：分享传图（可选）",
+      "type": "string",
+      "default": "",
+      "help": "仅允许 https://www.icloud.com/shortcuts/... 或 https://icloud.com/shortcuts/... 分享链接。"
+    }
+  ]
+}
