@@ -581,6 +581,7 @@ def cmd_close(args: argparse.Namespace, base_url: str, token: str) -> int:
             "summary": args.summary,
             "by": sender,
             "stop_agents": not args.keep_running,
+            "notify_router": not args.no_notify_router,
         },
     )
     if st != 200:
@@ -630,6 +631,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_close = sub.add_parser("close", help="Close and archive the Swarm")
     sp_close.add_argument("--summary", default="", help="Optional closing summary")
     sp_close.add_argument("--keep-running", action="store_true", help="Do not stop active Agents when archiving")
+    sp_close.add_argument(
+        "--no-notify-router",
+        action="store_true",
+        help="Skip sending a terminal wake event to Collie Router on archive",
+    )
 
     return p
 

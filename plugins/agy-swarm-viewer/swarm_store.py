@@ -971,6 +971,28 @@ class ManagedSwarmStore:
                 _atomic_write_json(sdir / "meta.json", meta)
             return {"meta": dict(meta), "members": dict(members)}
 
+    @staticmethod
+    def _find_latest_done_post(board: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Find the latest non-archive `[done]` post on the board (preferring `@coordinator`)."""
+        fallback: Optional[Dict[str, Any]] = None
+        for entry in reversed(board):
+            if not isinstance(entry, dict):
+                continue
+            txt = str(entry.get("text") or "").strip()
+            if not txt or not txt.lower().startswith("[done]"):
+                continue
+            after_done = txt[6:].lstrip()
+            if after_done.lower().startswith("[archived]"):
+                continue
+            if re.match(r"^\(by\s+@[^)]+\)\s*\[archived\]", after_done, flags=re.IGNORECASE):
+                continue
+            agent = str(entry.get("agent") or "").strip().lower()
+            if agent == "coordinator":
+                return dict(entry)
+            if fallback is None:
+                fallback = dict(entry)
+        return fallback
+
     def close_swarm(self, slug: str, *, summary: str = "", by: str = EXTERNAL_SENDER) -> Dict[str, Any]:
         clean = validate_slug(slug)
         with self._lock_for(clean):
@@ -982,6 +1004,8 @@ class ManagedSwarmStore:
             members = roster.get("members") if isinstance(roster.get("members"), dict) else {}
             now = round(time.time(), 3)
             already = meta.get("status") == "archived"
+            prior_board = self._read_board_locked(sdir)
+            latest_done_post = self._find_latest_done_post(prior_board)
             msg = None
             if not already:
                 note = str(summary or "").strip() or "蜂群已结束并归档。"
@@ -1008,6 +1032,7 @@ class ManagedSwarmStore:
                 "meta": meta,
                 "members": members,
                 "message": msg,
+                "latest_done_post": latest_done_post,
                 "summary": self._summary_locked(sdir, meta, members),
             }
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
@@ -25,6 +26,7 @@ from urllib.parse import quote, urlsplit
 
 DEFAULT_RETRY_DELAYS: Tuple[float, ...] = (0.25, 0.5, 1.0, 1.5)
 RETRYABLE_STATUSES = frozenset({409, 429, 502, 503, 504})
+HOOK_SOURCE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 
 
 class HubAPIError(RuntimeError):
@@ -261,6 +263,7 @@ class CollieHubClient:
         path: str,
         body: Optional[Dict[str, Any]] = None,
         timeout: Optional[float] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         base, token = self.target()
         if not base:
@@ -271,6 +274,16 @@ class CollieHubClient:
         conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
         conn = conn_cls(host, port, timeout=timeout or self.timeout)
         headers: Dict[str, str] = {"Accept": "application/json"}
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if not hk or hv is None:
+                    continue
+                k_clean = str(hk).strip()
+                if k_clean.lower() in ("authorization", "content-type", "host", "content-length"):
+                    continue
+                v_clean = re.sub(r"[\r\n]+", " ", str(hv)).strip()
+                if v_clean:
+                    headers[k_clean] = v_clean
         if token:
             headers["Authorization"] = f"Bearer {token}"
         raw_body: Optional[bytes] = None
@@ -533,3 +546,76 @@ class CollieHubClient:
             err = str(data.get("error") or f"post_anchor_reply failed with HTTP {status}")
             raise HubAPIError(status, err, data)
         return data
+
+    def post_router_wake_hook(
+        self,
+        *,
+        text: str,
+        source: str = "agy-swarm-viewer",
+        sender: str = "agy-swarm-viewer",
+        thread: str = "chat:main",
+        topic: str = "",
+        idempotency_key: str = "",
+        meta: Optional[Dict[str, Any]] = None,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        """Trigger a real Collie Router wake turn via `POST /hooks/<source>`.
+
+        Uses Collie Hub's official webhook ingestion endpoint (`POST /hooks/{source}`),
+        authenticated with the Hub owner Bearer token (`isOwnerInteraction`). Collie Hub
+        deduplicates by `X-Idempotency-Key` / `id` and schedules a Router turn via
+        `Super.Ingest("webhook:<source>", ...)`.
+        """
+        src = str(source or "agy-swarm-viewer").strip().lower()
+        if not HOOK_SOURCE_RE.fullmatch(src):
+            raise HubAPIError(400, f"invalid hook source: {source!r}")
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            raise HubAPIError(400, "router wake hook text cannot be empty")
+        clean_thread = re.sub(r"[\r\n]+", " ", str(thread or "chat:main")).strip() or "chat:main"
+        clean_topic = re.sub(r"[\r\n]+", " ", str(topic or "")).strip()
+        clean_idem = re.sub(r"[\r\n]+", " ", str(idempotency_key or "")).strip()[:128]
+        clean_sender = re.sub(r"[\r\n]+", " ", str(sender or src)).strip() or src
+
+        payload: Dict[str, Any] = {
+            "thread": clean_thread,
+            "from": clean_sender,
+            "text": clean_text,
+        }
+        if clean_idem:
+            payload["id"] = clean_idem
+        if clean_topic:
+            payload["topic"] = clean_topic
+        if isinstance(meta, dict) and meta:
+            payload["meta"] = meta
+
+        extra_headers: Dict[str, str] = {
+            "X-Collie-Thread": clean_thread,
+        }
+        if clean_idem:
+            extra_headers["X-Idempotency-Key"] = clean_idem
+        if clean_topic:
+            try:
+                clean_topic.encode("ascii")
+                extra_headers["X-Collie-Topic"] = clean_topic
+            except UnicodeEncodeError:
+                extra_headers["X-Collie-Topic"] = quote(clean_topic, safe="-_.~")
+
+        hook_path = f"/hooks/{src}"
+        status, data = self._request_once(
+            "POST",
+            hook_path,
+            payload,
+            timeout=timeout,
+            extra_headers=extra_headers,
+        )
+        if status not in (200, 201, 202):
+            err = str(data.get("error") or f"post_router_wake_hook failed with HTTP {status}")
+            raise HubAPIError(status, err, data)
+        out = dict(data)
+        out.setdefault("ok", True)
+        out["status"] = status
+        out["hook_path"] = hook_path
+        if clean_idem:
+            out.setdefault("idempotency_key", clean_idem)
+        return out
