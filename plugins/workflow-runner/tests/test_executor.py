@@ -5398,14 +5398,132 @@ steps:
 """
             )
 
-        # Config rejects wildcard or metadata CIDRs in http_allowlist
-        for bad_entry in (["*"], ["0.0.0.0/0"], ["169.254.0.0/16"], ["fe80::/10"]):
+        # Config rejects wildcard, metadata CIDRs, and bare link-local/metadata IPs in http_allowlist
+        for bad_entry in (
+            ["*"],
+            ["0.0.0.0/0"],
+            ["169.254.0.0/16"],
+            ["fe80::/10"],
+            ["169.254.169.254"],
+            ["fe80::1"],
+            ["fd00:ec2::254"],
+            ["::ffff:169.254.169.254"],
+        ):
             self.paths.config_file.write_text(json.dumps({"http_allowlist": bad_entry}), encoding="utf-8")
-            with self.assertRaises(ConfigError):
+            with self.assertRaises(ConfigError, msg=f"expected ConfigError for {bad_entry}"):
                 load_config(self.paths)
         self.paths.config_file.write_text(json.dumps({"http_allowlist": "api.example.com, 10.20.0.0/16"}), encoding="utf-8")
         cfg_ok = load_config(self.paths)
         self.assertEqual(cfg_ok.http_allowlist, ("api.example.com", "10.20.0.0/16"))
+
+    def test_pr19_r2_ipv6_literal_and_dualstack_localhost_fallback_preserve_pinned_ip_safety(self) -> None:
+        import http.client
+        import http.server
+        import socket
+        import threading
+
+        class _OkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true, "host": "loopback"}')
+
+        # 1. Dual-stack `localhost` resolving to ["::1", "127.0.0.1"] falls back cleanly to IPv4-only server!
+        srv_v4 = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+        port_v4 = srv_v4.server_address[1]
+        t_v4 = threading.Thread(target=srv_v4.serve_forever, daemon=True)
+        t_v4.start()
+        self.addCleanup(lambda: (srv_v4.shutdown(), srv_v4.server_close(), t_v4.join(timeout=2)))
+
+        attempted_ips: List[str] = []
+        orig_connect = http.client.HTTPConnection.connect
+
+        def _spy_connect(conn_self: http.client.HTTPConnection) -> None:
+            attempted_ips.append(str(conn_self.host))
+            if conn_self.host == "::1":
+                raise ConnectionRefusedError("simulated IPv6 loopback refused on IPv4-only service")
+            orig_connect(conn_self)
+
+        def _dualstack_resolver(host: str, p: int, type: int = 0) -> List[Any]:
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", p, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p)),
+            ]
+
+        art = self.tmp / "r2-http-art"
+        with mock.patch.object(http.client.HTTPConnection, "connect", _spy_connect):
+            res_dual = execute_http_step(
+                method="GET",
+                url=f"http://localhost:{port_v4}/health",
+                artifact_dir=art / "dualstack",
+                resolver=_dualstack_resolver,
+            )
+        self.assertTrue(res_dual.ok, res_dual.error)
+        self.assertEqual(res_dual.output["ok"], True)
+        self.assertEqual(attempted_ips, ["::1", "127.0.0.1"])
+
+        # Mixed dual-stack response containing a blocked metadata IP MUST still fail before any connect!
+        def _mixed_bad_resolver(host: str, p: int, type: int = 0) -> List[Any]:
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", p, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", p)),
+            ]
+
+        res_mixed = execute_http_step(
+            method="GET",
+            url=f"http://localhost:{port_v4}/health",
+            artifact_dir=art / "mixed_bad",
+            resolver=_mixed_bad_resolver,
+        )
+        self.assertFalse(res_mixed.ok)
+        self.assertIn("安全策略拦截", res_mixed.error)
+
+        # 2. IPv6 literal URL `http://[::1]:<port>/` MUST bracket self.host inside _resolve_pinned_ips and succeed
+        class _IPv6HTTPServer(http.server.HTTPServer):
+            address_family = socket.AF_INET6
+
+        ipv6_server_started = False
+        try:
+            srv_v6 = _IPv6HTTPServer(("::1", 0), _OkHandler)
+            ipv6_server_started = True
+        except OSError:
+            srv_v6 = None
+
+        if ipv6_server_started and srv_v6 is not None:
+            port_v6 = srv_v6.server_address[1]
+            t_v6 = threading.Thread(target=srv_v6.serve_forever, daemon=True)
+            t_v6.start()
+            self.addCleanup(lambda: (srv_v6.shutdown(), srv_v6.server_close(), t_v6.join(timeout=2)))
+
+            res_v6 = execute_http_step(
+                method="GET",
+                url=f"http://[::1]:{port_v6}/health",
+                artifact_dir=art / "ipv6_live",
+            )
+            self.assertTrue(res_v6.ok, res_v6.error)
+            self.assertEqual(res_v6.output["ok"], True)
+        else:
+            # Deterministic fallback verification when host lacks IPv6 loopback interface
+            seen_v6_hosts: List[str] = []
+
+            def _mock_v6_connect(conn_self: http.client.HTTPConnection) -> None:
+                seen_v6_hosts.append(str(conn_self.host))
+                conn_self.host = "127.0.0.1"
+                conn_self.port = port_v4
+                orig_connect(conn_self)
+
+            with mock.patch.object(http.client.HTTPConnection, "connect", _mock_v6_connect):
+                res_v6_mock = execute_http_step(
+                    method="GET",
+                    url=f"http://[::1]:{port_v4}/health",
+                    artifact_dir=art / "ipv6_mock",
+                )
+            self.assertTrue(res_v6_mock.ok, res_v6_mock.error)
+            self.assertEqual(seen_v6_hosts, ["::1"])
 
 
 if __name__ == "__main__":

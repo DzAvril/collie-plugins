@@ -61,8 +61,12 @@ def _normalize_http_allowlist(raw: Any) -> Tuple[str, ...]:
             canonical = str(net)
         else:
             bare = norm.strip("[]")
+            ip_obj = None
             try:
                 ip_obj = ipaddress.ip_address(bare)
+            except ValueError:
+                ip_obj = None
+            if ip_obj is not None:
                 unwrapped = (
                     ip_obj.ipv4_mapped
                     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped
@@ -71,7 +75,7 @@ def _normalize_http_allowlist(raw: Any) -> Tuple[str, ...]:
                 if any(unwrapped in blocked for blocked in _BLOCKED_METADATA_NETS):
                     raise ConfigError(f"http_allowlist 禁止放行 link-local / cloud metadata 地址: {item!r}")
                 canonical = str(unwrapped)
-            except ValueError:
+            else:
                 if not _ALLOWLIST_HOST_RE.fullmatch(norm):
                     raise ConfigError(f"http_allowlist 包含非法主机名或模式: {item!r}")
                 canonical = norm

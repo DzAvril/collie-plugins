@@ -925,27 +925,50 @@ def execute_http_step(
     _resolver_fn = resolver
     _enforce_safety = bool(enforce_safety)
 
-    def _resolve_pinned_ip(conn_self: http.client.HTTPConnection, scheme: str) -> str:
-        probe_url = f"{scheme}://{conn_self.host}:{conn_self.port}/"
+    def _resolve_pinned_ips(conn_self: http.client.HTTPConnection, scheme: str) -> List[str]:
+        raw_host = str(conn_self.host or "").strip()
+        url_host = f"[{raw_host}]" if ":" in raw_host and not raw_host.startswith("[") else raw_host
+        probe_url = f"{scheme}://{url_host}:{conn_self.port}/"
         resolved = validate_http_target(probe_url, http_allowlist=_allowlist_copy, resolver=_resolver_fn)
         if _enforce_safety and not resolved["is_loopback"] and norm_safety != "external_send":
             raise _HttpTargetBlockedError(
                 f"安全门控拦截：非回环 HTTP 目标 ({resolved['host']}) 必须声明 safety: external_send"
             )
-        return str(resolved["resolved_ips"][0])
+        return [str(ip) for ip in resolved["resolved_ips"]]
+
+    def _connect_pinned(
+        conn_self: http.client.HTTPConnection,
+        pinned_ips: Sequence[str],
+        connect_fn: Callable[[], None],
+    ) -> None:
+        orig_host = conn_self.host
+        last_exc: Optional[OSError] = None
+        try:
+            for pinned_ip in pinned_ips:
+                conn_self.host = pinned_ip
+                try:
+                    connect_fn()
+                    return
+                except OSError as exc:
+                    last_exc = exc
+                    if getattr(conn_self, "sock", None) is not None:
+                        try:
+                            conn_self.sock.close()
+                        except OSError:
+                            pass
+                        conn_self.sock = None
+            if last_exc is not None:
+                raise last_exc
+        finally:
+            conn_self.host = orig_host
 
     class _GuardedHTTPConnection(http.client.HTTPConnection):
         def connect(self) -> None:
             self._send_boundary_crossed = False
             if _connect_cb is not None:
                 _connect_cb(self)
-            pinned_ip = _resolve_pinned_ip(self, "http")
-            orig_host = self.host
-            self.host = pinned_ip
-            try:
-                super().connect()
-            finally:
-                self.host = orig_host
+            pinned_ips = _resolve_pinned_ips(self, "http")
+            _connect_pinned(self, pinned_ips, lambda: super(_GuardedHTTPConnection, self).connect())
             if _send_cb is not None:
                 _send_cb(self, False)
 
@@ -961,13 +984,9 @@ def execute_http_step(
             self._send_boundary_crossed = False
             if _connect_cb is not None:
                 _connect_cb(self)
-            pinned_ip = _resolve_pinned_ip(self, "https")
             orig_host = self.host
-            self.host = pinned_ip
-            try:
-                http.client.HTTPConnection.connect(self)
-            finally:
-                self.host = orig_host
+            pinned_ips = _resolve_pinned_ips(self, "https")
+            _connect_pinned(self, pinned_ips, lambda: http.client.HTTPConnection.connect(self))
             server_hostname = self._tunnel_host if getattr(self, "_tunnel_host", None) else orig_host
             self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
             if _send_cb is not None:
