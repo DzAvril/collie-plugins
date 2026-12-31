@@ -588,7 +588,7 @@ test("Drawer autoCloseDrawerAfterAction: closes after reply/decision when enable
   let ta = footEl.querySelector(".reply-textarea");
   let form = footEl.querySelector(".reply-composer");
   ta.value = "先跑回归测试";
-  form.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  form.querySelector(".reply-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(calls.whistleSay.length, 1);
   assert.equal(drawer.isOpen(), true, "Drawer must remain open when autoCloseDrawerAfterAction is false");
@@ -596,7 +596,7 @@ test("Drawer autoCloseDrawerAfterAction: closes after reply/decision when enable
   // 2. Enable autoCloseDrawerAfterAction = true -> sending reply auto-closes drawer
   settings.set("autoCloseDrawerAfterAction", true);
   ta.value = "确认发送后关闭";
-  form.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  form.querySelector(".reply-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(calls.whistleSay.length, 2);
   assert.equal(drawer.isOpen(), false, "Drawer must auto-close after successful reply");
@@ -607,7 +607,7 @@ test("Drawer autoCloseDrawerAfterAction: closes after reply/decision when enable
   form = footEl.querySelector(".reply-composer");
   failNextSay = true;
   ta.value = "会失败的回复";
-  form.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  form.querySelector(".reply-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(drawer.isOpen(), true, "Drawer must stay open when reply fails");
   failNextSay = false;

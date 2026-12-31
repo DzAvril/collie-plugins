@@ -8,6 +8,22 @@
   const DAY_MS = 24 * HOUR_MS;
   const DEFAULT_AUTO_PEN_IDLE_MS = 6 * HOUR_MS;
 
+  let cachedZonesMod = null;
+  function getZonesMod() {
+    if (global && global.ColliePastureZones) return global.ColliePastureZones;
+    if (cachedZonesMod) return cachedZonesMod;
+    if (typeof require === "function") {
+      try {
+        const st = require("./store.js");
+        cachedZonesMod = (st && st.Zones) || null;
+        return cachedZonesMod;
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
   const WEATHER_MODE_OPTIONS = Object.freeze([
     { value: "auto",         label: "跟随实时环境（自动）" },
     { value: "clear",        label: "锁定 · ☀ 白天晴" },
@@ -23,7 +39,7 @@
   const WEATHER_MODE_SET = new Set(WEATHER_MODE_OPTIONS.map((o) => o.value));
 
   const ACTIVITY_SORT_OPTIONS = Object.freeze([
-    { value: "activity", label: "按活跃度（定时后排 · 默认）" },
+    { value: "activity", label: "按活跃度（近期靠前 · 默认）" },
     { value: "recent",   label: "按最近消息时间" },
     { value: "stable",   label: "稳定位置（减少自动重排）" },
   ]);
@@ -50,6 +66,84 @@
     { value: 3 * DAY_MS,  label: "3 天" },
     { value: 7 * DAY_MS,  label: "7 天" },
   ]);
+
+  const STAGE_STRIP_MAX_CARDS_OPTIONS = Object.freeze([
+    { value: "auto", label: "自动（按视口高度 4–6 张 · 默认）" },
+    { value: "3",    label: "3 张（极简）" },
+    { value: "4",    label: "4 张" },
+    { value: "5",    label: "5 张" },
+    { value: "6",    label: "6 张" },
+    { value: "8",    label: "8 张（高密）" },
+    { value: "10",   label: "10 张（最多）" },
+  ]);
+
+  const PET_COAT_OPTIONS = Object.freeze([
+    Object.freeze({ value: "border-collie", label: "边牧", color: "#3f8d63" }),
+    Object.freeze({ value: "husky",         label: "哈士奇", color: "#3a78bd" }),
+    Object.freeze({ value: "shiba",         label: "柴犬", color: "#c24f32" }),
+    Object.freeze({ value: "russian-blue",  label: "蓝猫", color: "#357e77" }),
+    Object.freeze({ value: "ragdoll",       label: "布偶", color: "#6d6399" }),
+    Object.freeze({ value: "black-cat",     label: "黑猫", color: "#d49a34" }),
+  ]);
+  const PET_COAT_SET = new Set(PET_COAT_OPTIONS.map((o) => o.value));
+
+  const DISPATCH_KIND_OPTIONS = Object.freeze([
+    { value: "",       label: "默认引擎（自动）" },
+    { value: "claude", label: "Claude" },
+    { value: "codex",  label: "Codex" },
+    { value: "agy",    label: "Antigravity" },
+    { value: "cursor", label: "Cursor" },
+  ]);
+  const DISPATCH_KIND_SET = new Set(DISPATCH_KIND_OPTIONS.map((o) => o.value));
+
+  function normalizePetCoat(raw) {
+    if (raw === null || raw === undefined) return "border-collie";
+    let val = String(raw).trim();
+    if (val.startsWith('"')) {
+      try { val = String(JSON.parse(val) || "").trim(); } catch (_) { /* keep raw */ }
+    }
+    val = val.toLowerCase();
+    return PET_COAT_SET.has(val) ? val : "border-collie";
+  }
+
+  function normalizeDispatchKind(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    return DISPATCH_KIND_SET.has(s) ? s : "";
+  }
+
+  function normalizeDispatchMachine(raw) {
+    return String(raw || "").trim().slice(0, 120);
+  }
+
+  function resolvePetControlModeFromSkin(skinCfg) {
+    if (global && global.ColliePastureDrawer && typeof global.ColliePastureDrawer.resolveWhistlePetControlMode === "function") {
+      return global.ColliePastureDrawer.resolveWhistlePetControlMode(skinCfg);
+    }
+    if (!skinCfg || typeof skinCfg !== "object") {
+      return { mode: "coat", variants: [] };
+    }
+    const variants = (skinCfg.pet && Array.isArray(skinCfg.pet.variants)) ? skinCfg.pet.variants : [];
+    if (variants.length > 0) {
+      return { mode: "variants", variants };
+    }
+    const sprites = (skinCfg.sprites && typeof skinCfg.sprites === "object") ? skinCfg.sprites : {};
+    const hasCustomPetSheet = Boolean(sprites["collie-sheet"]);
+    const hasCustomSinglePet = Boolean(skinCfg.pet && (skinCfg.pet.sprite || skinCfg.pet.sheetLayout === "single"));
+    if (hasCustomPetSheet || hasCustomSinglePet) {
+      return { mode: "hidden", variants: [] };
+    }
+    return { mode: "coat", variants: [] };
+  }
+
+  function normalizeStageStripMaxCards(raw) {
+    if (raw === null || raw === undefined || raw === "") return "auto";
+    const s = String(raw).trim().toLowerCase();
+    if (!s || s === "auto" || s === "0") return "auto";
+    const n = Number(s);
+    if (!Number.isFinite(n)) return "auto";
+    const clamped = Math.max(3, Math.min(10, Math.round(n)));
+    return String(clamped);
+  }
 
   const DEFAULT_SECTIONS = Object.freeze([
     Object.freeze({
@@ -171,12 +265,81 @@
         section: "drawer",
         type: "select",
         label: "话题排位策略",
-        description: "控制草原上活跃话题的前后排位规则（定时任务固定在风车后排）",
+        description: "控制草原上活跃话题由近及远的自然排位规则（近期活跃靠前，定时任务在后景）",
         defaultValue: "activity",
         options: ACTIVITY_SORT_OPTIONS,
         normalize: (v) => {
           const s = String(v || "").trim().toLowerCase();
           return ACTIVITY_SORT_SET.has(s) ? s : "activity";
+        },
+      },
+      {
+        key: "layoutActions",
+        section: "drawer",
+        type: "action",
+        isAction: true,
+        label: "话题位置与重排",
+        description: "按最新活跃度由近及远自然重排，或一键清除手动摆放恢复自动排布",
+      },
+      {
+        key: "defaultDispatchMachine",
+        section: "drawer",
+        type: "select",
+        label: "发起新话题默认机器",
+        description: "底部输入框发起新话题时的默认目标机器（留空由 Collie 按记忆偏好自动决定）",
+        defaultValue: "",
+        getOptions: (values, ctx) => {
+          const cur = normalizeDispatchMachine(values ? values.defaultDispatchMachine : "");
+          const list = [{ value: "", label: "跟随默认（按 Collie 偏好）" }];
+          const machines = (ctx && typeof ctx.getMachineOptions === "function") ? ctx.getMachineOptions() : [];
+          if (Array.isArray(machines)) {
+            for (const m of machines) {
+              if (!m || !m.value) continue;
+              if (!list.some((o) => o.value === String(m.value))) {
+                list.push({ value: String(m.value), label: String(m.label || m.value) });
+              }
+            }
+          }
+          if (cur && !list.some((o) => o.value === cur)) {
+            list.push({ value: cur, label: `当前自定义（${cur}）` });
+          }
+          return list;
+        },
+        normalize: (v) => normalizeDispatchMachine(v),
+      },
+      {
+        key: "defaultDispatchKind",
+        section: "drawer",
+        type: "select",
+        label: "发起新话题默认引擎",
+        description: "底部输入框发起新话题时的默认偏好 Agent 引擎",
+        defaultValue: "",
+        options: DISPATCH_KIND_OPTIONS,
+        normalize: (v) => normalizeDispatchKind(v),
+      },
+      {
+        key: "stageStripMaxCards",
+        section: "drawer",
+        type: "select",
+        label: "左侧台前调度卡片数量",
+        description: "控制左侧悬浮台前调度最多展示的话题微缩窗张数；超过视口舒适高度时会自动紧凑缩放并避让顶栏与底栏",
+        defaultValue: "auto",
+        getOptions: (values) => {
+          const cur = normalizeStageStripMaxCards(values ? values.stageStripMaxCards : "auto");
+          const list = STAGE_STRIP_MAX_CARDS_OPTIONS.map((o) => ({ value: o.value, label: o.label }));
+          if (!list.some((o) => o.value === cur)) {
+            list.push({ value: cur, label: `当前自定义（${cur} 张）` });
+          }
+          return list;
+        },
+        normalize: (v) => normalizeStageStripMaxCards(v),
+        readLegacy: (storage) => {
+          const raw = safeStorageGet(storage, "collie.pasture.stageStripMaxCards");
+          if (raw === null || raw === "") return undefined;
+          return normalizeStageStripMaxCards(raw);
+        },
+        writeLegacy: (storage, v) => {
+          safeStorageSet(storage, "collie.pasture.stageStripMaxCards", normalizeStageStripMaxCards(v));
         },
       },
       {
@@ -203,6 +366,38 @@
         },
         writeLegacy: (storage, v) => {
           safeStorageSet(storage, "collie.pasture.autoPenIdleMs", String(normalizeAutoPenMs(v)));
+        },
+      },
+      {
+        key: "zoneRules",
+        section: "drawer",
+        type: "zones",
+        label: "自动分牧区规则",
+        description: "按话题标题、最近消息摘要与关联 Agent 自动匹配牧区（零手工负担，亦可在抽屉/右键菜单单话题覆盖）",
+        get defaultValue() {
+          const zm = getZonesMod();
+          return zm ? zm.cloneDefaultZones() : [];
+        },
+        normalize: (v) => {
+          const zm = getZonesMod();
+          return zm ? zm.normalizeZoneRules(v) : (Array.isArray(v) ? v : []);
+        },
+        equals: (a, b) => {
+          const zm = getZonesMod();
+          if (zm && typeof zm.areZoneRulesEqual === "function") return zm.areZoneRulesEqual(a, b);
+          return JSON.stringify(a) === JSON.stringify(b);
+        },
+        readLegacy: (storage) => {
+          const zm = getZonesMod();
+          if (!zm) return undefined;
+          const raw = safeStorageGet(storage, zm.STORAGE_ZONE_RULES);
+          if (!raw) return undefined;
+          return zm.normalizeZoneRules(raw);
+        },
+        writeLegacy: (storage, v) => {
+          const zm = getZonesMod();
+          if (!zm) return;
+          safeStorageSet(storage, zm.STORAGE_ZONE_RULES, JSON.stringify(zm.exportZoneRulesEnvelope(v)));
         },
       },
 
@@ -236,6 +431,23 @@
         },
         writeLegacy: (storage, v) => {
           safeStorageSet(storage, "collie.pasture.skin", String(v || "pasture"));
+        },
+      },
+      {
+        key: "petCoat",
+        section: "scene",
+        type: "petAppearance",
+        label: "切换边牧毛色",
+        description: "切换统筹主角形象或边牧毛色，与顶栏皮肤菜单及 Collie 主界面实时同步",
+        defaultValue: "border-collie",
+        normalize: (v) => normalizePetCoat(v),
+        readLegacy: (storage) => {
+          const raw = safeStorageGet(storage, "collie.coat");
+          if (raw === null || raw === "") return undefined;
+          return normalizePetCoat(raw);
+        },
+        writeLegacy: (storage, v) => {
+          safeStorageSet(storage, "collie.coat", JSON.stringify(normalizePetCoat(v)));
         },
       },
       {
@@ -557,7 +769,9 @@
         defs.push(entry);
       }
       defByKey.set(key, entry);
-      values[key] = hydrateDefValue(entry, initialEnvelope);
+      if (!entry.isAction) {
+        values[key] = hydrateDefValue(entry, initialEnvelope);
+      }
       return entry;
     }
 
@@ -574,7 +788,7 @@
       if (Array.isArray(syncLegacyKeys)) {
         for (const k of syncLegacyKeys) {
           const d = defByKey.get(k);
-          if (d && typeof d.writeLegacy === "function") {
+          if (d && !d.isAction && typeof d.writeLegacy === "function") {
             try { d.writeLegacy(storage, values[k], ctx); } catch (_) { /* ignore */ }
           }
         }
@@ -594,24 +808,35 @@
 
     function getAll() {
       const out = {};
-      for (const d of defs) out[d.key] = values[d.key];
+      for (const d of defs) {
+        if (!d.isAction) out[d.key] = values[d.key];
+      }
       return out;
     }
 
     function getDefaults() {
       const out = {};
-      for (const d of defs) out[d.key] = normalizeForDef(d, d.defaultValue);
+      for (const d of defs) {
+        if (!d.isAction) out[d.key] = normalizeForDef(d, d.defaultValue);
+      }
       return out;
+    }
+
+    function areValuesEqual(def, a, b) {
+      if (def && typeof def.equals === "function") {
+        try { return Boolean(def.equals(a, b)); } catch (_) { /* fallback */ }
+      }
+      return a === b;
     }
 
     function isKeyDefault(key) {
       const d = defByKey.get(key);
-      if (!d) return true;
-      return values[key] === normalizeForDef(d, d.defaultValue);
+      if (!d || d.isAction) return true;
+      return areValuesEqual(d, values[key], normalizeForDef(d, d.defaultValue));
     }
 
     function getModifiedKeys() {
-      return defs.filter((d) => !isKeyDefault(d.key)).map((d) => d.key);
+      return defs.filter((d) => !d.isAction && !isKeyDefault(d.key)).map((d) => d.key);
     }
 
     function isDefault() {
@@ -625,9 +850,9 @@
       const changedKeys = [];
       for (const [k, rawVal] of Object.entries(updates)) {
         const d = defByKey.get(k);
-        if (!d) continue;
+        if (!d || d.isAction) continue;
         const nextVal = normalizeForDef(d, rawVal);
-        if (values[k] !== nextVal || opt.force) {
+        if (!areValuesEqual(d, values[k], nextVal) || opt.force) {
           values[k] = nextVal;
           changedKeys.push(k);
         }
@@ -661,7 +886,7 @@
     function resetSection(sectionId, resetOpts) {
       const updates = {};
       for (const d of defs) {
-        if (d.section === sectionId) {
+        if (d.section === sectionId && !d.isAction) {
           updates[d.key] = normalizeForDef(d, d.defaultValue);
         }
       }
@@ -733,6 +958,19 @@
       if (cls) n.className = cls;
       if (text !== undefined && text !== null) n.textContent = String(text);
       return n;
+    }
+
+    // Same non-credential hint contract as drawer.js markNonCredentialField:
+    // zone name/keyword fields must not trigger contact/password autofill.
+    function markNonCredentialField(node, name) {
+      if (!node || typeof node.setAttribute !== "function") return node;
+      if (name) node.setAttribute("name", name);
+      node.setAttribute("autocomplete", "off");
+      node.setAttribute("data-1p-ignore", "true");
+      node.setAttribute("data-lpignore", "true");
+      node.setAttribute("data-bwignore", "true");
+      node.setAttribute("data-form-type", "other");
+      return node;
     }
 
     let isOpenState = false;
@@ -836,9 +1074,8 @@
           const lbl = el("label", "settings-row-label", def.label);
           lbl.id = labelId;
           info.appendChild(lbl);
-          if (def.description) {
-            info.appendChild(el("div", "settings-row-desc", def.description));
-          }
+          const descEl = def.description ? el("div", "settings-row-desc", def.description) : el("div", "settings-row-desc hidden");
+          info.appendChild(descEl);
           const hintEl = el("div", "settings-row-hint hidden");
           info.appendChild(hintEl);
 
@@ -896,11 +1133,330 @@
             wrap.append(inp, valueEl);
             ctrlWrap.appendChild(wrap);
             control = inp;
+          } else if (def.type === "zones") {
+            const zm = getZonesMod();
+            const editor = el("div", "settings-zones-editor");
+            editor.dataset.settingControl = def.key;
+
+            const toolbar = el("div", "settings-zones-toolbar");
+            const addBtn = el("button", "btn sm settings-zones-add", "+ 新增牧区");
+            addBtn.type = "button";
+            const resetZonesBtn = el("button", "btn sm settings-zones-reset", "恢复默认规则");
+            resetZonesBtn.type = "button";
+            toolbar.append(addBtn, resetZonesBtn);
+
+            const rowsWrap = el("div", "settings-zones-list");
+
+            const getCurrentList = () => {
+              const cur = manager.get(def.key);
+              return zm ? zm.normalizeZoneRules(cur) : (Array.isArray(cur) ? cur.map((x) => ({ ...x })) : []);
+            };
+
+            const updateZoneToolbarState = () => {
+              const listNow = getCurrentList();
+              const maxZ = zm ? zm.MAX_ZONES : 12;
+              addBtn.disabled = listNow.length >= maxZ;
+              resetZonesBtn.disabled = manager.isKeyDefault(def.key);
+            };
+
+            const commitZones = (nextList, optsCommit) => {
+              const src = (optsCommit && optsCommit.source) || "modal";
+              manager.set(def.key, nextList, { source: src });
+              if (optsCommit && optsCommit.rebuild) renderZoneRows(true);
+              else updateZoneToolbarState();
+            };
+
+            const renderZoneRows = (force) => {
+              if (!force && doc.activeElement && rowsWrap.contains(doc.activeElement)) {
+                updateZoneToolbarState();
+                return;
+              }
+              rowsWrap.replaceChildren();
+              const zonesList = getCurrentList();
+              const palette = (zm && Array.isArray(zm.ZONE_COLOR_PALETTE)) ? zm.ZONE_COLOR_PALETTE : ["#e07b39", "#3b82f6", "#2a9d68", "#7c6ee6"];
+
+              zonesList.forEach((zone, idx) => {
+                const itemRow = el("div", "settings-zone-item");
+                itemRow.dataset.zoneId = zone.id;
+
+                const colorBtn = el("button", "settings-zone-color");
+                colorBtn.type = "button";
+                colorBtn.title = "点击切换牧区标识色";
+                colorBtn.setAttribute("aria-label", `切换「${zone.name}」牧区颜色`);
+                colorBtn.style.background = zone.color;
+                colorBtn.addEventListener("click", () => {
+                  const listNow = getCurrentList();
+                  if (!listNow[idx]) return;
+                  const curPos = palette.findIndex((c) => c.toLowerCase() === String(listNow[idx].color || "").toLowerCase());
+                  listNow[idx].color = palette[(curPos + 1) % palette.length];
+                  commitZones(listNow, { rebuild: true });
+                });
+
+                const nameInp = markNonCredentialField(el("input", "settings-zone-name"), "zone_name");
+                nameInp.type = "text";
+                nameInp.value = zone.name;
+                nameInp.maxLength = 20;
+                nameInp.placeholder = "牧区名";
+                nameInp.setAttribute("aria-label", `牧区 ${idx + 1} 名称`);
+                nameInp.addEventListener("change", () => {
+                  const listNow = getCurrentList();
+                  if (!listNow[idx]) return;
+                  const nextName = String(nameInp.value || "").trim().slice(0, 20);
+                  if (!nextName) {
+                    nameInp.value = listNow[idx].name;
+                    return;
+                  }
+                  listNow[idx].name = nextName;
+                  commitZones(listNow, { source: "modal-zone-input", rebuild: false });
+                });
+
+                const kwInp = markNonCredentialField(el("input", "settings-zone-keywords"), "zone_keywords");
+                kwInp.type = "text";
+                kwInp.value = zm ? zm.formatKeywordsInput(zone.keywords) : (Array.isArray(zone.keywords) ? zone.keywords.join(", ") : "");
+                kwInp.placeholder = zone.isFallback ? "关键词（逗号分隔，未命中其他牧区自动兜底）" : "关键词（逗号或空格分隔，如 告警, 压测, ocr）";
+                kwInp.setAttribute("aria-label", `牧区「${zone.name}」关键词`);
+                kwInp.addEventListener("change", () => {
+                  const listNow = getCurrentList();
+                  if (!listNow[idx]) return;
+                  listNow[idx].keywords = zm ? zm.parseKeywordsInput(kwInp.value) : String(kwInp.value || "").split(/[\s,，]+/).filter(Boolean);
+                  commitZones(listNow, { source: "modal-zone-input", rebuild: false });
+                });
+
+                let tailEl;
+                if (zone.isFallback) {
+                  tailEl = el("span", "settings-zone-fallback-badge", "兜底");
+                  tailEl.title = "默认兜底牧区：未命中其他牧区关键词的话题将自动落入此区";
+                } else {
+                  tailEl = el("button", "settings-zone-del", "×");
+                  tailEl.type = "button";
+                  tailEl.title = `删除牧区「${zone.name}」`;
+                  tailEl.setAttribute("aria-label", `删除牧区「${zone.name}」`);
+                  tailEl.addEventListener("click", () => {
+                    const listNow = getCurrentList();
+                    if (listNow.length <= 1) return;
+                    listNow.splice(idx, 1);
+                    commitZones(listNow, { rebuild: true });
+                  });
+                }
+
+                itemRow.append(colorBtn, nameInp, kwInp, tailEl);
+                rowsWrap.appendChild(itemRow);
+              });
+              updateZoneToolbarState();
+            };
+
+            addBtn.addEventListener("click", () => {
+              const listNow = getCurrentList();
+              const maxZ = zm ? zm.MAX_ZONES : 12;
+              if (listNow.length >= maxZ) return;
+              const palette = (zm && Array.isArray(zm.ZONE_COLOR_PALETTE)) ? zm.ZONE_COLOR_PALETTE : ["#d9468f"];
+              const newIdx = listNow.length + 1;
+              const newZone = {
+                id: `custom_${Date.now().toString(36).slice(-4)}_${newIdx}`,
+                name: `牧区 ${newIdx}`,
+                color: palette[(newIdx - 1) % palette.length],
+                isFallback: false,
+                keywords: [],
+              };
+              const fbIdx = listNow.findIndex((z) => z.isFallback);
+              if (fbIdx >= 0) listNow.splice(fbIdx, 0, newZone);
+              else listNow.push(newZone);
+              commitZones(listNow, { rebuild: true });
+            });
+
+            resetZonesBtn.addEventListener("click", () => {
+              const defaults = zm ? zm.cloneDefaultZones() : [];
+              commitZones(defaults, { rebuild: true });
+            });
+
+            editor.append(toolbar, rowsWrap);
+            editor._renderZoneRows = renderZoneRows;
+            ctrlWrap.appendChild(editor);
+            control = editor;
+            renderZoneRows(true);
+          } else if (def.type === "petAppearance") {
+            const container = el("div", "settings-pet-appearance");
+            container.dataset.settingControl = def.key;
+
+            const resolveAppearanceState = (vals) => {
+              if (ctx && typeof ctx.getPetAppearanceState === "function") {
+                const st = ctx.getPetAppearanceState(vals);
+                if (st && typeof st === "object") return st;
+              }
+              const spritesMod = global.ColliePastureSprites;
+              const appearanceMod = global.ColliePastureAppearance;
+              const activeSkinId = (appearanceMod && typeof appearanceMod.getSkin === "function")
+                ? appearanceMod.getSkin()
+                : String((vals && vals.skin) || "pasture");
+              const skinCfg = (spritesMod && typeof spritesMod.getSkinConfig === "function")
+                ? spritesMod.getSkinConfig(activeSkinId)
+                : null;
+              const petCtrl = resolvePetControlModeFromSkin(skinCfg);
+              const selectedVariantId = (petCtrl.mode === "variants" && spritesMod && typeof spritesMod.getSelectedPetVariantId === "function")
+                ? spritesMod.getSelectedPetVariantId(activeSkinId, ctx && ctx.storage)
+                : (petCtrl.variants[0] ? petCtrl.variants[0].id : null);
+              return {
+                mode: petCtrl.mode,
+                skinId: activeSkinId,
+                variants: petCtrl.variants,
+                selectedVariantId,
+                coat: normalizePetCoat(vals ? vals.petCoat : "border-collie"),
+              };
+            };
+
+            const renderPetAppearance = (vals) => {
+              const st = resolveAppearanceState(vals || manager.getAll());
+              const mode = st.mode || "coat";
+              row.dataset.petControl = mode;
+              container.dataset.petControl = mode;
+              container.replaceChildren();
+
+              if (mode === "hidden") {
+                row.classList.add("hidden");
+                return;
+              }
+              row.classList.remove("hidden");
+
+              if (mode === "variants" && Array.isArray(st.variants) && st.variants.length > 0) {
+                lbl.textContent = "切换主角";
+                descEl.textContent = "选择当前画风下的统筹主角形象，与顶栏皮肤菜单实时同步";
+                descEl.classList.remove("hidden");
+                const variantPills = el("div", "pet-variant-pills");
+                variantPills.dataset.skinId = String(st.skinId || "");
+                variantPills.setAttribute("role", "radiogroup");
+                variantPills.setAttribute("aria-label", "切换主角");
+                const activeVarId = st.selectedVariantId || (st.variants[0] && st.variants[0].id) || "";
+                for (const v of st.variants) {
+                  const isAct = activeVarId === v.id;
+                  const pill = el("button", "pet-variant-pill" + (isAct ? " active" : ""));
+                  pill.type = "button";
+                  pill.dataset.skinId = String(st.skinId || "");
+                  pill.dataset.variantId = v.id;
+                  pill.setAttribute("role", "radio");
+                  pill.setAttribute("aria-checked", String(isAct));
+                  pill.title = `切换主角：${v.name}`;
+                  if (v.icon) {
+                    if (v.iconType === "image") {
+                      const vImg = doc.createElement("img");
+                      vImg.className = "pet-variant-img";
+                      vImg.src = v.icon;
+                      vImg.alt = "";
+                      pill.appendChild(vImg);
+                    } else {
+                      pill.appendChild(el("span", "pet-variant-icon", v.icon));
+                    }
+                  }
+                  pill.appendChild(el("span", "", v.name));
+                  pill.addEventListener("click", () => {
+                    let matched = null;
+                    if (ctx && typeof ctx.onSelectPetVariant === "function") {
+                      matched = ctx.onSelectPetVariant(st.skinId, v.id);
+                    } else {
+                      const spritesMod = global.ColliePastureSprites;
+                      const appearanceMod = global.ColliePastureAppearance;
+                      if (spritesMod && typeof spritesMod.setSelectedPetVariantId === "function") {
+                        matched = spritesMod.setSelectedPetVariantId(st.skinId, v.id, ctx && ctx.storage);
+                        if (appearanceMod && typeof appearanceMod.applyLook === "function") appearanceMod.applyLook();
+                      }
+                    }
+                    const nextId = (matched && matched.id) || v.id;
+                    variantPills.querySelectorAll(".pet-variant-pill").forEach((b) => {
+                      const act = b.dataset.variantId === nextId;
+                      b.classList.toggle("active", act);
+                      b.setAttribute("aria-checked", String(act));
+                    });
+                  });
+                  variantPills.appendChild(pill);
+                }
+                container.appendChild(variantPills);
+              } else {
+                lbl.textContent = "切换边牧毛色";
+                descEl.textContent = "切换统筹边牧毛色，与 Collie 主界面实时同步";
+                descEl.classList.remove("hidden");
+                const currentCoat = normalizePetCoat(st.coat !== undefined ? st.coat : manager.get(def.key));
+                const coatPills = el("div", "coat-pills");
+                coatPills.setAttribute("role", "radiogroup");
+                coatPills.setAttribute("aria-label", "切换边牧毛色");
+                for (const opt of PET_COAT_OPTIONS) {
+                  const isAct = currentCoat === opt.value;
+                  const pill = el("button", "coat-pill" + (isAct ? " active" : ""));
+                  pill.type = "button";
+                  pill.dataset.coat = opt.value;
+                  pill.setAttribute("role", "radio");
+                  pill.setAttribute("aria-checked", String(isAct));
+                  const dot = el("span", "coat-dot");
+                  dot.style.background = opt.color;
+                  pill.append(dot, el("span", "", opt.label));
+                  pill.addEventListener("click", (ev) => {
+                    manager.set(def.key, opt.value, { source: "modal" });
+                    if (ctx && typeof ctx.onSelectCoat === "function") {
+                      ctx.onSelectCoat(ev, opt.value, opt.label);
+                    }
+                  });
+                  coatPills.appendChild(pill);
+                }
+                container.appendChild(coatPills);
+              }
+            };
+
+            container._renderPetAppearance = renderPetAppearance;
+            ctrlWrap.appendChild(container);
+            control = container;
+            renderPetAppearance(curValues);
+          } else if (def.type === "action") {
+            const actionWrap = el("div", "settings-action-btns");
+            actionWrap.dataset.settingControl = def.key;
+
+            const renderActionRow = () => {
+              actionWrap.replaceChildren();
+              const st = (ctx && typeof ctx.getLayoutActionState === "function")
+                ? (ctx.getLayoutActionState() || {})
+                : {};
+              const customCount = Math.max(0, Number(st.customPosCount) || 0);
+              const meadowCount = Math.max(0, Number(st.meadowCount) || 0);
+              const topicUnit = String(st.topicUnit || "话题羊");
+              const topicCounter = String(st.topicCounter || "只");
+
+              if (customCount > 0) {
+                descEl.textContent = `已有 ${customCount} ${topicCounter}${topicUnit}自定义摆放，可清除手动摆放并按最新活跃度重新排布`;
+                descEl.classList.remove("hidden");
+                const resetPosBtn = el("button", "btn sm settings-reset-pos-btn", "重置全部位置");
+                resetPosBtn.type = "button";
+                resetPosBtn.title = `清除全部手动摆放，并按最新活跃度重新排布${topicUnit}`;
+                resetPosBtn.addEventListener("click", () => {
+                  if (ctx && typeof ctx.onResetAllPositions === "function") {
+                    ctx.onResetAllPositions();
+                  }
+                  renderActionRow();
+                });
+                actionWrap.appendChild(resetPosBtn);
+              } else {
+                descEl.textContent = `按最新活跃度由近及远自然重排全部${topicUnit}（定时任务固定在后景）`;
+                descEl.classList.remove("hidden");
+              }
+
+              const resortBtn = el("button", "btn sm settings-resort-btn", "按活跃度重排");
+              resortBtn.type = "button";
+              resortBtn.title = `按最新活跃度由近及远自然重排全部${topicUnit}（定时任务固定在后景）`;
+              resortBtn.disabled = meadowCount < 2 && customCount === 0;
+              resortBtn.addEventListener("click", () => {
+                if (ctx && typeof ctx.onResortByActivity === "function") {
+                  ctx.onResortByActivity();
+                }
+                renderActionRow();
+              });
+              actionWrap.appendChild(resortBtn);
+            };
+
+            actionWrap._renderActionRow = renderActionRow;
+            ctrlWrap.appendChild(actionWrap);
+            control = actionWrap;
+            renderActionRow();
           }
 
           row.append(info, ctrlWrap);
           listEl.appendChild(row);
-          controlRefs.set(def.key, { def, row, control, valueEl, hintEl });
+          controlRefs.set(def.key, { def, row, control, valueEl, hintEl, labelEl: lbl, descEl });
         }
         secEl.appendChild(listEl);
         bodyEl.appendChild(secEl);
@@ -962,6 +1518,12 @@
           if (valueEl) {
             valueEl.textContent = typeof def.formatValue === "function" ? def.formatValue(val) : String(val);
           }
+        } else if (def.type === "zones" && control && typeof control._renderZoneRows === "function") {
+          control._renderZoneRows(false);
+        } else if (def.type === "petAppearance" && control && typeof control._renderPetAppearance === "function") {
+          control._renderPetAppearance(values);
+        } else if (def.type === "action" && control && typeof control._renderActionRow === "function") {
+          control._renderActionRow();
         }
 
         if (hintEl) {
@@ -1027,6 +1589,14 @@
       toggle,
       isOpen: () => isOpenState,
       sync,
+      focusSetting: (key) => {
+        if (!isOpenState) open();
+        const ref = controlRefs.get(String(key || ""));
+        if (ref && ref.row && typeof ref.row.scrollIntoView === "function") {
+          try { ref.row.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) { ref.row.scrollIntoView(); }
+        }
+        return Boolean(ref);
+      },
       rebuild: () => {
         buildDom();
         sync();
@@ -1043,6 +1613,12 @@
     DEFAULT_ZOOM_OPTIONS,
     BGM_LOOP_OPTIONS,
     AUTO_PEN_PRESET_OPTIONS,
+    PET_COAT_OPTIONS,
+    DISPATCH_KIND_OPTIONS,
+    normalizePetCoat,
+    normalizeDispatchKind,
+    normalizeDispatchMachine,
+    resolvePetControlModeFromSkin,
     createDefaultRegistry,
     parseRawEnvelope,
     createSettingsManager,

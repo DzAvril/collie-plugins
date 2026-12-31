@@ -500,7 +500,7 @@ test("Regression: sending message 2 after reading message 1 must NEVER turn mess
   const ta = footEl.querySelector(".reply-textarea");
   const form = footEl.querySelector(".reply-composer");
   ta.value = "增加一个配置：只有任务结束后才发送消息通知，中间过程的消息不通知";
-  form.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  form.querySelector(".reply-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(drawer.isOpen(), false, "Drawer should auto-close after sending msg 2");
 
@@ -581,7 +581,7 @@ test("Regression: sending message 2 in open drawer clears stale '以下为新消
   const ta = footEl.querySelector(".reply-textarea");
   const form = footEl.querySelector(".reply-composer");
   ta.value = "我来回复消息2";
-  form.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  form.querySelector(".reply-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 25));
 
   assert.equal(bodyEl.querySelectorAll(".unread-divider").length, 0, "Sending msg 2 must clear stale '以下为新消息' divider");

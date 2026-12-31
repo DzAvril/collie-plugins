@@ -39,12 +39,1090 @@
   const STORAGE_AUTO_PEN_UNIT = "collie.pasture.autoPenUnit";
   const STORAGE_LAST_READ = "collie.pasture.lastReadAt";
   const STORAGE_LAST_READ_ENTRY = "collie.pasture.lastReadEntryId";
+  const STORAGE_LAST_INTERACT = "collie.pasture.lastInteractAt";
   const STORAGE_UNREAD_DONE = "collie.pasture.unreadFinishedTopics";
   const STORAGE_PEER_LAST_READ = "collie.pasture.peerLastReadAt";
   const STORAGE_QUOTA_PREFS = "collie.pasture.quotaPrefs";
   const STORAGE_SHEEP_POSITIONS = "collie.pasture.sheepPositions";
+  const STORAGE_PINNED_CHARACTERS = "collie.pasture.pinnedCharacters";
   const STORAGE_ZEN_TOPICS = "collie.pasture.zenTopicKeys";
   const STORAGE_ZEN_MODE = "collie.pasture.zenMode";
+  const STORAGE_ZONE_RULES = "collie.pasture.zoneRules";
+  const STORAGE_TOPIC_ZONES = "collie.pasture.topicZones";
+  const STORAGE_ACTIVE_ZONE = "collie.pasture.activeZone";
+  const STORAGE_AUTO_ZONE_LOCKS = "collie.pasture.autoZoneLocks";
+
+  /* ---------------- Zero-Burden Pure-Frontend Auto-Zoning Engine ---------------- */
+  const ZonesEngine = (function buildZonesEngine() {
+    const ALL_ZONE_ID = "all";
+    const TODAY_ZONE_ID = "today";
+    const FALLBACK_ZONE_ID = "misc";
+    const ZONE_RULES_VERSION = 1;
+    const MAX_ZONES = 12;
+    const MAX_KEYWORDS_PER_ZONE = 120;
+    const MAX_TOPIC_OVERRIDES = 500;
+    const MAX_AUTO_ZONE_LOCKS = 512;
+    const autoZoneLockCache = new Map(); // topicKey -> { zoneId, titleNorm, rulesSig, score, matchedKeywords }
+
+    const ZONE_COLOR_PALETTE = Object.freeze([
+      "#e07b39",
+      "#3b82f6",
+      "#2a9d68",
+      "#7c6ee6",
+      "#d9468f",
+      "#0ea5a4",
+      "#ca8a04",
+      "#6366f1",
+      "#ea580c",
+      "#0284c7",
+    ]);
+
+    const DEFAULT_ZONES = Object.freeze([
+      Object.freeze({
+        id: "ops",
+        name: "告警排查",
+        color: "#e07b39",
+        isFallback: false,
+        keywords: Object.freeze([
+          "告警", "报警", "排查", "巡检", "故障", "异常", "报错", "崩溃", "卡顿", "慢查",
+          "延迟", "超时", "切流", "灰度", "压测", "限流", "降级", "熔断", "回滚", "监控",
+          "指标", "日志", "诊断", "值班", "修复", "热修", "止血", "内存泄漏", "死锁", "线上",
+          "oom", "alert", "oncall", "incident", "debug", "hotfix", "rollback", "latency",
+          "timeout", "crash", "error", "trace", "pprof", "grafana", "metrics", "stress",
+          "loadtest", "canary", "traffic", "ops",
+        ]),
+      }),
+      Object.freeze({
+        id: "dev",
+        name: "研发优化",
+        color: "#3b82f6",
+        isFallback: false,
+        keywords: Object.freeze([
+          "模型", "优化", "推理", "训练", "微调", "量化", "蒸馏", "剪枝", "加速", "算子",
+          "内核", "显存", "吞吐", "精度", "评测", "基准", "编译", "构建", "研发", "开发",
+          "重构", "架构", "设计", "需求", "特性", "接口", "单测", "测试", "评审", "代码",
+          "算法", "前端", "后端", "数据库", "性能", "ocr", "asr", "vlm", "llm", "tts",
+          "rag", "embedding", "transformer", "attention", "cuda", "triton", "tensorrt",
+          "onnx", "vllm", "sglang", "pytorch", "benchmark", "kernel", "fp8", "int8",
+          "bf16", "kvcache", "refactor", "feature", "impl", "pr", "mr", "review", "perf",
+          "optim", "build", "test", "api", "sdk", "ci", "dev", "sql",
+        ]),
+      }),
+      Object.freeze({
+        id: "tools",
+        name: "插件工具",
+        color: "#2a9d68",
+        isFallback: false,
+        keywords: Object.freeze([
+          "插件", "草原", "牧场", "画风", "皮肤", "托管", "工作流", "自动化", "脚本", "工具",
+          "技能", "指令", "配置", "集成", "网关", "代理", "调度", "定时", "同步", "迁移",
+          "装机", "部署", "发布", "cli", "mcp", "skill", "plugin", "pasture", "workflow",
+          "agent", "bot", "hook", "cron", "daemon", "hosting", "skin", "theme", "drawer",
+          "layout", "zen", "ui", "ux", "hud", "sync", "deploy", "release", "tool", "tools",
+        ]),
+      }),
+      Object.freeze({
+        id: "misc",
+        name: "日常其他",
+        color: "#7c6ee6",
+        isFallback: true,
+        keywords: Object.freeze([
+          "晨报", "日报", "周报", "月报", "台账", "汇总", "复盘", "纪要", "会议", "文档",
+          "笔记", "计划", "待办", "日程", "清单", "梳理", "调研", "学习", "阅读", "翻译",
+          "写作", "总结", "备忘", "日常", "其他", "杂项", "briefing", "report", "ledger",
+          "summary", "doc", "note", "plan", "todo", "meeting", "memo", "daily", "weekly",
+          "misc",
+        ]),
+      }),
+    ]);
+
+    const ASCII_LETTERS_RE = /^[a-z]+$/;
+    const ASCII_ALNUM_RE = /^[a-z0-9]+$/;
+    const COLOR_HEX_RE = /^#[0-9a-f]{3,8}$/i;
+    const keywordRegexCache = new Map();
+
+    function escapeRegExp(s) {
+      return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+
+    function cloneZone(z) {
+      return {
+        id: String(z.id),
+        name: String(z.name),
+        color: String(z.color),
+        isFallback: Boolean(z.isFallback),
+        keywords: Array.isArray(z.keywords) ? z.keywords.map((k) => String(k)) : [],
+      };
+    }
+
+    function cloneDefaultZones() {
+      return DEFAULT_ZONES.map(cloneZone);
+    }
+
+    function normalizeZoneId(raw, fallback) {
+      const cleaned = String(raw || "")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "_")
+        .replace(/^[^a-z0-9]+/, "")
+        .slice(0, 32);
+      if (!cleaned || cleaned === ALL_ZONE_ID || cleaned === TODAY_ZONE_ID || cleaned === "__auto__" || cleaned === "__proto__" || cleaned === "constructor" || cleaned === "prototype") {
+        return fallback || "";
+      }
+      return cleaned;
+    }
+
+    function parseKeywordsInput(raw) {
+      let tokens = [];
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (typeof item === "string") {
+            for (const part of item.split(/[\s,，、;；\n\r]+/)) {
+              if (part) tokens.push(part);
+            }
+          }
+        }
+      } else if (typeof raw === "string") {
+        tokens = raw.split(/[\s,，、;；\n\r]+/);
+      }
+      const seen = new Set();
+      const out = [];
+      for (const t of tokens) {
+        const clean = String(t || "").trim().toLowerCase().slice(0, 40);
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push(clean);
+        if (out.length >= MAX_KEYWORDS_PER_ZONE) break;
+      }
+      return out;
+    }
+
+    function formatKeywordsInput(keywords) {
+      if (!Array.isArray(keywords)) return "";
+      return keywords.map((k) => String(k || "").trim()).filter(Boolean).join(", ");
+    }
+
+    function normalizeZoneColor(raw, idx) {
+      const s = String(raw || "").trim();
+      if (COLOR_HEX_RE.test(s)) return s.toLowerCase();
+      return ZONE_COLOR_PALETTE[(Number(idx) || 0) % ZONE_COLOR_PALETTE.length];
+    }
+
+    function normalizeZoneRules(raw) {
+      let source = raw;
+      if (typeof source === "string" && source.trim()) {
+        try { source = JSON.parse(source); } catch (_) { return cloneDefaultZones(); }
+      }
+      if (source && typeof source === "object" && !Array.isArray(source)) {
+        if (Array.isArray(source.zones)) source = source.zones;
+        else return cloneDefaultZones();
+      }
+      if (!Array.isArray(source) || source.length === 0) return cloneDefaultZones();
+
+      const seenIds = new Set();
+      const out = [];
+      let fallbackIndex = -1;
+
+      for (let i = 0; i < source.length && out.length < MAX_ZONES; i++) {
+        const item = source[i];
+        if (!item || typeof item !== "object") continue;
+        const name = String(item.name || item.label || "").trim().slice(0, 20);
+        let id = normalizeZoneId(item.id, "");
+        if (!id) id = normalizeZoneId(`zone_${out.length + 1}`, `zone_${out.length + 1}`);
+        if (!name && !id) continue;
+        let uniqueId = id;
+        let suffix = 2;
+        while (seenIds.has(uniqueId) || uniqueId === ALL_ZONE_ID || uniqueId === TODAY_ZONE_ID) {
+          uniqueId = `${id.slice(0, 26)}_${suffix++}`;
+        }
+        seenIds.add(uniqueId);
+
+        const isFallback = Boolean(item.isFallback);
+        if (isFallback && fallbackIndex < 0) fallbackIndex = out.length;
+
+        out.push({
+          id: uniqueId,
+          name: name || uniqueId,
+          color: normalizeZoneColor(item.color, out.length),
+          isFallback: isFallback && fallbackIndex === out.length,
+          keywords: parseKeywordsInput(item.keywords),
+        });
+      }
+
+      if (out.length === 0) return cloneDefaultZones();
+      if (fallbackIndex < 0) {
+        const miscIdx = out.findIndex((z) => z.id === FALLBACK_ZONE_ID);
+        out[miscIdx >= 0 ? miscIdx : out.length - 1].isFallback = true;
+      } else {
+        for (let i = 0; i < out.length; i++) out[i].isFallback = i === fallbackIndex;
+      }
+      return out;
+    }
+
+    function areZoneRulesEqual(a, b) {
+      const na = normalizeZoneRules(a);
+      const nb = normalizeZoneRules(b);
+      if (na.length !== nb.length) return false;
+      for (let i = 0; i < na.length; i++) {
+        const za = na[i];
+        const zb = nb[i];
+        if (
+          za.id !== zb.id
+          || za.name !== zb.name
+          || za.color !== zb.color
+          || za.isFallback !== zb.isFallback
+          || za.keywords.length !== zb.keywords.length
+        ) {
+          return false;
+        }
+        for (let j = 0; j < za.keywords.length; j++) {
+          if (za.keywords[j] !== zb.keywords[j]) return false;
+        }
+      }
+      return true;
+    }
+
+    function exportZoneRulesEnvelope(zones) {
+      return {
+        version: ZONE_RULES_VERSION,
+        zones: normalizeZoneRules(zones),
+      };
+    }
+
+    function importZoneRulesEnvelope(raw) {
+      let parsed = raw;
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (!trimmed) return { ok: false, error: "规则内容不能为空", zones: cloneDefaultZones() };
+        try { parsed = JSON.parse(trimmed); } catch (_) {
+          return { ok: false, error: "JSON 格式无效，无法导入牧区规则", zones: cloneDefaultZones() };
+        }
+      }
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : (parsed && typeof parsed === "object" && Array.isArray(parsed.zones) ? parsed.zones : null);
+      if (!arr || arr.length === 0) {
+        return { ok: false, error: "未找到有效的牧区规则列表（需要非空 zones 数组）", zones: cloneDefaultZones() };
+      }
+      return { ok: true, error: "", zones: normalizeZoneRules(arr) };
+    }
+
+    function normalizeTopicZoneOverrides(raw, validZones) {
+      const out = Object.create(null);
+      let src = raw;
+      if (typeof src === "string" && src.trim()) {
+        try { src = JSON.parse(src); } catch (_) { return out; }
+      }
+      if (!src || typeof src !== "object" || Array.isArray(src)) return out;
+      const validSet = Array.isArray(validZones) && validZones.length > 0
+        ? new Set(validZones.map((z) => String(z && z.id || "")).filter(Boolean))
+        : null;
+      const entries = Object.entries(src);
+      const slice = entries.length > MAX_TOPIC_OVERRIDES ? entries.slice(-MAX_TOPIC_OVERRIDES) : entries;
+      for (const [k, v] of slice) {
+        const key = String(k || "").trim();
+        if (!key || key === "__proto__" || key === "constructor" || key === "prototype" || key === "__free__") continue;
+        const zid = normalizeZoneId(v, "");
+        if (!zid) continue;
+        if (validSet && !validSet.has(zid)) continue;
+        out[key] = zid;
+      }
+      return out;
+    }
+
+    function resolveActiveZoneId(rawId, zones) {
+      const id = String(rawId || "").trim().toLowerCase();
+      if (!id || id === ALL_ZONE_ID) return ALL_ZONE_ID;
+      if (id === TODAY_ZONE_ID) return TODAY_ZONE_ID;
+      const listZ = Array.isArray(zones) && zones.length ? zones : DEFAULT_ZONES;
+      return listZ.some((z) => z && z.id === id) ? id : ALL_ZONE_ID;
+    }
+
+    function formatLocalYMD(tsOrDate) {
+      const d = tsOrDate instanceof Date
+        ? tsOrDate
+        : (tsOrDate !== undefined && tsOrDate !== null ? new Date(tsOrDate) : new Date());
+      if (Number.isNaN(d.getTime())) return "";
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return `${y}-${m}-${day}`;
+    }
+
+    function getLocalDayBounds(nowMs) {
+      const baseMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+      const d = new Date(baseMs);
+      const startMs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
+      const endMs = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0).getTime();
+      return { ymd: formatLocalYMD(d), startMs, endMs };
+    }
+
+    function toValidTimestampMs(ts) {
+      if (ts === null || ts === undefined || ts === "") return NaN;
+      if (typeof ts === "number") return Number.isFinite(ts) && ts > 0 ? ts : NaN;
+      if (ts instanceof Date) {
+        const ms = ts.getTime();
+        return Number.isFinite(ms) && ms > 0 ? ms : NaN;
+      }
+      const parsed = Date.parse(String(ts));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : NaN;
+    }
+
+    function isTimestampInDayBounds(ts, startMs, endMs) {
+      const ms = toValidTimestampMs(ts);
+      return Number.isFinite(ms) && ms >= startMs && ms < endMs;
+    }
+
+    function normalizeTodayMatchKey(raw) {
+      return String(raw || "").trim().toLowerCase();
+    }
+
+    function indexTodaySnapshot(todaySnap, localYMD) {
+      if (!todaySnap || typeof todaySnap !== "object" || todaySnap.is_today === false) return null;
+      const snapDate = String(todaySnap.date || "").trim();
+      if (snapDate && localYMD && snapDate !== localYMD) return null;
+      const hasArrays = Array.isArray(todaySnap.recent)
+        || Array.isArray(todaySnap.done)
+        || Array.isArray(todaySnap.remaining_timers);
+      if (!hasArrays) return null;
+
+      const byTopicKey = new Map();
+      const byRootId = new Map();
+      const timerTopics = new Set();
+      const timerRoots = new Set();
+      const timerIds = new Set();
+
+      const recordItem = (it, bucket) => {
+        if (!it || typeof it !== "object") return;
+        const latestMs = toValidTimestampMs(it.latest_at) || 0;
+        const meta = {
+          bucket,
+          status: String(it.status || (bucket === "done" ? "done" : "active")).trim().toLowerCase(),
+          doneReason: String(it.done_reason || "").trim().toLowerCase(),
+          closed: Boolean(it.closed || it.done_reason === "closed"),
+          latestAt: String(it.latest_at || "").trim(),
+          latestMs,
+          time: String(it.time || "").trim(),
+          summary: String(it.summary || "").trim(),
+          artifactsCount: Array.isArray(it.artifacts) ? it.artifacts.length : 0,
+        };
+        const tk = normalizeTodayMatchKey(it.topic);
+        const titleK = normalizeTodayMatchKey(it.title);
+        const rid = String(it.root_id || "").trim();
+        if (tk && !byTopicKey.has(tk)) byTopicKey.set(tk, meta);
+        if (titleK && !byTopicKey.has(titleK)) byTopicKey.set(titleK, meta);
+        if (rid && !byRootId.has(rid)) byRootId.set(rid, meta);
+      };
+
+      for (const it of (Array.isArray(todaySnap.recent) ? todaySnap.recent : [])) recordItem(it, "recent");
+      for (const it of (Array.isArray(todaySnap.done) ? todaySnap.done : [])) recordItem(it, "done");
+      for (const tm of (Array.isArray(todaySnap.remaining_timers) ? todaySnap.remaining_timers : [])) {
+        if (!tm || typeof tm !== "object") continue;
+        const tk = normalizeTodayMatchKey(tm.topic);
+        const rid = String(tm.root_id || "").trim();
+        const tid = String(tm.id || "").trim();
+        if (tk) timerTopics.add(tk);
+        if (rid) timerRoots.add(rid);
+        if (tid) timerIds.add(tid);
+      }
+
+      return {
+        date: snapDate || localYMD || "",
+        byTopicKey,
+        byRootId,
+        timerTopics,
+        timerRoots,
+        timerIds,
+        stats: (todaySnap.stats && typeof todaySnap.stats === "object") ? todaySnap.stats : null,
+      };
+    }
+
+    function evaluateTopicToday(topic, ctx) {
+      if (!topic || typeof topic !== "object") {
+        return { isToday: false, reason: "", todayStatus: "", todayDone: false, todayClosed: false, todayDoneReason: "", todayLatestMs: 0 };
+      }
+      const cfg = ctx || {};
+      const nowMs = Number.isFinite(Number(cfg.nowMs)) ? Number(cfg.nowMs) : Date.now();
+      const bounds = cfg.dayBounds || getLocalDayBounds(nowMs);
+      const { startMs, endMs } = bounds;
+      const todayIndex = cfg.todayIndex || null;
+
+      let isToday = false;
+      let reason = "";
+      let todayStatus = "";
+      let todayDone = false;
+      let todayClosed = false;
+      let todayDoneReason = "";
+      let todayLatestMs = 0;
+
+      // 1. Authoritative backend /api/super/today match (entries, closed-today, artifacts, remaining timers)
+      if (todayIndex) {
+        const keyNorm = normalizeTodayMatchKey(topic.key);
+        const titleNorm = normalizeTodayMatchKey(topic.title);
+        const rid = String(topic.rootId || topic.root_id || "").trim();
+        const tid = String(topic.timerId || "").trim();
+        const hit = (keyNorm && todayIndex.byTopicKey.get(keyNorm))
+          || (titleNorm && todayIndex.byTopicKey.get(titleNorm))
+          || (rid && todayIndex.byRootId.get(rid))
+          || null;
+        if (hit) {
+          isToday = true;
+          reason = hit.bucket === "done" ? (hit.closed ? "api_closed" : "api_done") : "api_recent";
+          todayStatus = hit.status || (hit.bucket === "done" ? "done" : "active");
+          todayDone = hit.bucket === "done";
+          todayClosed = Boolean(hit.closed);
+          todayDoneReason = hit.doneReason || "";
+          if (hit.latestMs > todayLatestMs) todayLatestMs = hit.latestMs;
+        }
+        const timerHit = (keyNorm && todayIndex.timerTopics.has(keyNorm))
+          || (titleNorm && todayIndex.timerTopics.has(titleNorm))
+          || (rid && todayIndex.timerRoots.has(rid))
+          || (tid && todayIndex.timerIds.has(tid));
+        if (timerHit && !isToday) {
+          isToday = true;
+          reason = "api_timer";
+          todayStatus = "scheduled";
+        }
+      }
+
+      // 2. Live actionable signals aligned with Collie Today (needs_you / active_worker / remaining_timers)
+      const st = String(topic.state || "idle");
+      const attnTotal = Number(topic.attentionTotal || 0) || (Array.isArray(topic.attentionCards) ? topic.attentionCards.length : 0);
+      const isLiveAttn = st === "attention" || attnTotal > 0;
+      const isLiveWorking = st === "working" || Number(topic.workingCount || 0) > 0 || Boolean(topic.routerBusy);
+      const nextRunMs = toValidTimestampMs(topic.waitingTimerNextRun);
+      const hasTodayRemainingTimer = Boolean(topic.hasWaitingTimer)
+        && Number.isFinite(nextRunMs)
+        && nextRunMs >= nowMs
+        && nextRunMs < endMs;
+
+      if (isLiveAttn) {
+        isToday = true;
+        if (!reason) reason = "live_attention";
+        todayStatus = "attn";
+        todayDone = false;
+      } else if (isLiveWorking) {
+        isToday = true;
+        if (!reason) reason = "live_working";
+        todayStatus = "running";
+        todayDone = false;
+      } else if (hasTodayRemainingTimer && !isToday) {
+        isToday = true;
+        reason = "today_timer";
+        todayStatus = "scheduled";
+      }
+
+      // 3. Exact local natural day [startMs, endMs) activity fallback & real-time SSE coverage
+      const latestMs = Math.max(
+        toValidTimestampMs(topic.latestMsgMs) || 0,
+        toValidTimestampMs(topic.latestAt) || 0
+      );
+      if (latestMs >= startMs && latestMs < endMs) {
+        isToday = true;
+        if (!reason) reason = "local_latest";
+        if (latestMs > todayLatestMs) todayLatestMs = latestMs;
+      }
+      const closedMs = toValidTimestampMs(topic.closedAt);
+      if (Number.isFinite(closedMs) && closedMs >= startMs && closedMs < endMs) {
+        isToday = true;
+        if (!reason) reason = "local_closed";
+        todayClosed = true;
+        if (!isLiveAttn && !isLiveWorking) todayDone = true;
+        if (!todayDoneReason) todayDoneReason = "closed";
+        if (closedMs > todayLatestMs) todayLatestMs = closedMs;
+      }
+      if (Array.isArray(topic.entries)) {
+        for (let i = topic.entries.length - 1; i >= 0; i--) {
+          const e = topic.entries[i];
+          if (!e) continue;
+          const role = String(e.role || "").toLowerCase();
+          const tone = String(e.tone || "").toLowerCase();
+          const isSubstantive = role === "user" || role === "collie"
+            || (role === "event" && (tone === "done" || tone === "error" || tone === "blocked" || (Array.isArray(e.files) && e.files.length > 0)));
+          if (!isSubstantive) continue;
+          const ems = toValidTimestampMs(e.at);
+          if (Number.isFinite(ems) && ems >= startMs && ems < endMs) {
+            isToday = true;
+            if (!reason) reason = "local_entry";
+            if (ems > todayLatestMs) todayLatestMs = ems;
+            break;
+          }
+        }
+      }
+      if (!isToday) {
+        const agentLists = [topic.agents, topic.barnAgents];
+        for (const arr of agentLists) {
+          if (!Array.isArray(arr)) continue;
+          for (const ag of arr) {
+            if (!ag) continue;
+            for (const field of [ag.reportAt, ag.endedAt, ag.createdAt]) {
+              const ams = toValidTimestampMs(field);
+              if (Number.isFinite(ams) && ams >= startMs && ams < endMs) {
+                isToday = true;
+                reason = "local_agent";
+                if (ams > todayLatestMs) todayLatestMs = ams;
+                break;
+              }
+            }
+            if (isToday) break;
+          }
+          if (isToday) break;
+        }
+      }
+
+      if (isToday && Boolean(topic.closed) && !isLiveAttn && !isLiveWorking) {
+        todayClosed = true;
+        todayDone = true;
+        if (!todayDoneReason) todayDoneReason = "closed";
+      }
+      if (isToday && !todayStatus) {
+        if (todayDone) todayStatus = "done";
+        else if (topic.hasUnread || Number(topic.unreadCount || 0) > 0) todayStatus = "unread";
+        else todayStatus = "active";
+      }
+
+      return {
+        isToday,
+        reason,
+        todayStatus,
+        todayDone,
+        todayClosed,
+        todayDoneReason,
+        todayLatestMs,
+      };
+    }
+
+    function matchKeywordInText(textLower, keywordLower) {
+      if (!textLower || !keywordLower) return false;
+      if (keywordLower.length <= 4 && ASCII_ALNUM_RE.test(keywordLower)) {
+        let re = keywordRegexCache.get(keywordLower);
+        if (!re) {
+          const esc = escapeRegExp(keywordLower);
+          re = ASCII_LETTERS_RE.test(keywordLower)
+            ? new RegExp(`(?<![a-z])${esc}(?![a-z])`)
+            : new RegExp(`(?<![a-z0-9])${esc}(?![a-z0-9])`);
+          if (keywordRegexCache.size > 1000) keywordRegexCache.clear();
+          keywordRegexCache.set(keywordLower, re);
+        }
+        return re.test(textLower);
+      }
+      return textLower.includes(keywordLower);
+    }
+
+    function extractTopicMatchSignals(topic) {
+      if (!topic || typeof topic !== "object") return { title: "", workers: "", summary: "" };
+      const title = String(topic.title || topic.key || "").trim().toLowerCase();
+      const workerParts = [];
+      const seenW = new Set();
+      const pushW = (v) => {
+        const s = String(v || "").trim().toLowerCase();
+        if (s && !seenW.has(s)) { seenW.add(s); workerParts.push(s); }
+      };
+      if (Array.isArray(topic.agents)) {
+        for (const a of topic.agents) {
+          if (!a) continue;
+          pushW(a.label); pushW(a.name); pushW(a.task ? String(a.task).slice(0, 120) : "");
+        }
+      }
+      if (Array.isArray(topic.barnAgents)) {
+        for (const a of topic.barnAgents.slice(0, 6)) {
+          if (!a) continue;
+          pushW(a.label); pushW(a.name);
+        }
+      }
+      if (Array.isArray(topic.workerNames)) {
+        for (const wn of topic.workerNames.slice(0, 10)) pushW(wn);
+      }
+      const sumParts = [];
+      // Prefer stable snapshot preview over drawer-hydrated entries/latestSummary so opening a topic
+      // drawer never mutates auto-zone classification and makes the topic jump between zones.
+      if (topic.preview) {
+        sumParts.push(String(topic.preview).slice(0, 240));
+      } else if (topic.latestSummary) {
+        sumParts.push(String(topic.latestSummary).slice(0, 240));
+      }
+      return { title, workers: workerParts.join(" "), summary: sumParts.join(" ").toLowerCase() };
+    }
+
+    function findFallbackZone(zones) {
+      const listZ = Array.isArray(zones) && zones.length ? zones : DEFAULT_ZONES;
+      return listZ.find((z) => z && z.isFallback)
+        || listZ.find((z) => z && z.id === FALLBACK_ZONE_ID)
+        || listZ[listZ.length - 1];
+    }
+
+    function computeZoneRulesSignature(rawZones) {
+      const zones = Array.isArray(rawZones) && rawZones.length ? rawZones : DEFAULT_ZONES;
+      const parts = [];
+      for (let i = 0; i < zones.length; i++) {
+        const z = zones[i];
+        if (!z) continue;
+        const kws = Array.isArray(z.keywords) ? z.keywords.join(",") : "";
+        parts.push(`${z.id}:${z.isFallback ? 1 : 0}:${kws}`);
+      }
+      return parts.join("|");
+    }
+
+    function setAutoZoneLock(lockMap, key, entry) {
+      if (!lockMap || !key || !entry) return;
+      if (lockMap.has(key)) lockMap.delete(key);
+      lockMap.set(key, entry);
+      while (lockMap.size > MAX_AUTO_ZONE_LOCKS) {
+        const oldestKey = lockMap.keys().next().value;
+        if (oldestKey === undefined) break;
+        lockMap.delete(oldestKey);
+      }
+    }
+
+    function normalizeAutoZoneLocks(raw, validZones) {
+      const out = new Map();
+      let src = raw;
+      if (typeof src === "string" && src.trim()) {
+        try { src = JSON.parse(src); } catch (_) { return out; }
+      }
+      const zones = Array.isArray(validZones) && validZones.length ? validZones : DEFAULT_ZONES;
+      const fallbackZone = findFallbackZone(zones);
+      const validIds = new Set(zones.map((z) => String(z && z.id || "")).filter(Boolean));
+      const rulesSig = computeZoneRulesSignature(zones);
+      const entries = src instanceof Map
+        ? Array.from(src.entries())
+        : (src && typeof src === "object" && !Array.isArray(src) ? Object.entries(src) : []);
+      const slice = entries.length > MAX_AUTO_ZONE_LOCKS ? entries.slice(-MAX_AUTO_ZONE_LOCKS) : entries;
+      for (const [k, v] of slice) {
+        const key = String(k || "").trim();
+        if (!key || key === "__proto__" || key === "constructor" || key === "prototype" || key === "__free__") continue;
+        if (!v || typeof v !== "object") continue;
+        const zid = normalizeZoneId(v.zoneId, "");
+        if (!zid || !validIds.has(zid)) continue;
+        if (fallbackZone && zid === fallbackZone.id) continue;
+        const entrySig = String(v.rulesSig || "");
+        if (entrySig && entrySig !== rulesSig) continue;
+        setAutoZoneLock(out, key, {
+          zoneId: zid,
+          titleNorm: String(v.titleNorm || "").trim().toLowerCase(),
+          rulesSig: entrySig || rulesSig,
+          score: Number.isFinite(Number(v.score)) ? Number(v.score) : 0,
+          matchedKeywords: Array.isArray(v.matchedKeywords) ? v.matchedKeywords.slice(0, 6).map((w) => String(w)) : [],
+        });
+      }
+      return out;
+    }
+
+    function serializeAutoZoneLocks(lockMap) {
+      const out = {};
+      if (!(lockMap instanceof Map)) return out;
+      for (const [k, v] of lockMap.entries()) {
+        if (!k || !v || !v.zoneId) continue;
+        out[k] = {
+          zoneId: v.zoneId,
+          titleNorm: v.titleNorm || "",
+          rulesSig: v.rulesSig || "",
+          score: Number(v.score || 0),
+          matchedKeywords: Array.isArray(v.matchedKeywords) ? v.matchedKeywords.slice(0, 6) : [],
+        };
+      }
+      return out;
+    }
+
+    function resetAutoZoneLocks(topicKey) {
+      if (topicKey === undefined || topicKey === null) {
+        autoZoneLockCache.clear();
+        return;
+      }
+      const k = String(topicKey || "").trim();
+      if (k) autoZoneLockCache.delete(k);
+    }
+
+    function classifyTopicAuto(topic, rawZones, stickyLocks) {
+      const zones = Array.isArray(rawZones) && rawZones.length ? rawZones : DEFAULT_ZONES;
+      const signals = extractTopicMatchSignals(topic);
+      const fallbackZone = findFallbackZone(zones);
+      const rulesSig = computeZoneRulesSignature(zones);
+      const lockMap = stickyLocks instanceof Map ? stickyLocks : autoZoneLockCache;
+      const cacheKey = topic && typeof topic === "object"
+        ? String(topic.key || topic.title || "").trim()
+        : "";
+      const titleNorm = signals.title;
+
+      // Sticky auto-zone lock: once a topic hits a non-fallback zone, lock it while title & rules
+      // remain unchanged so new messages or drawer hydration never bounce it across zones.
+      // Topics in the fallback zone (misc) are NOT locked, allowing a one-time upgrade once an
+      // explicit signal arrives.
+      if (cacheKey && lockMap) {
+        const locked = lockMap.get(cacheKey);
+        if (locked && locked.rulesSig === rulesSig && locked.titleNorm === titleNorm) {
+          const lockedZone = zones.find((z) => z && z.id === locked.zoneId);
+          if (lockedZone && lockedZone.id !== fallbackZone.id && !lockedZone.isFallback) {
+            setAutoZoneLock(lockMap, cacheKey, locked);
+            return {
+              zoneId: lockedZone.id,
+              zone: lockedZone,
+              score: Number(locked.score || 0),
+              matchedKeywords: Array.isArray(locked.matchedKeywords) ? locked.matchedKeywords.slice() : [],
+              isManual: false,
+              isAutoLocked: true,
+            };
+          }
+        }
+      }
+
+      let bestZone = null;
+      let bestScore = 0;
+      let bestMatched = [];
+
+      for (let i = 0; i < zones.length; i++) {
+        const z = zones[i];
+        if (!z || !Array.isArray(z.keywords) || z.keywords.length === 0) continue;
+        let score = 0;
+        const matched = [];
+        for (let j = 0; j < z.keywords.length; j++) {
+          const kw = z.keywords[j];
+          if (!kw) continue;
+          let kwScore = 0;
+          if (signals.title && matchKeywordInText(signals.title, kw)) {
+            kwScore += 3.0 + Math.min(0.6, kw.length * 0.08);
+          }
+          if (signals.workers && matchKeywordInText(signals.workers, kw)) {
+            kwScore += 1.8;
+          }
+          if (signals.summary && matchKeywordInText(signals.summary, kw)) {
+            kwScore += 1.0;
+          }
+          if (kwScore > 0) {
+            score += kwScore;
+            if (matched.length < 6) matched.push(kw);
+          }
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestZone = z;
+          bestMatched = matched;
+        }
+      }
+
+      const chosen = bestZone || fallbackZone;
+      const isFallbackChosen = !bestZone || chosen.id === fallbackZone.id || Boolean(chosen.isFallback);
+      const roundedScore = Number(bestScore.toFixed(2));
+      if (cacheKey && lockMap) {
+        if (!isFallbackChosen) {
+          setAutoZoneLock(lockMap, cacheKey, {
+            zoneId: chosen.id,
+            titleNorm,
+            rulesSig,
+            score: roundedScore,
+            matchedKeywords: bestMatched.slice(),
+          });
+        } else {
+          lockMap.delete(cacheKey);
+        }
+      }
+      return {
+        zoneId: chosen.id,
+        zone: chosen,
+        score: roundedScore,
+        matchedKeywords: bestMatched,
+        isManual: false,
+        isAutoLocked: !isFallbackChosen && Boolean(cacheKey),
+      };
+    }
+
+    function classifyTopic(topic, rawZones, overrides, stickyLocks) {
+      const zones = Array.isArray(rawZones) && rawZones.length ? rawZones : DEFAULT_ZONES;
+      const autoRes = classifyTopicAuto(topic, zones, stickyLocks);
+      if (overrides && typeof overrides === "object" && topic) {
+        const key = String(topic.key || "").trim();
+        const title = String(topic.title || "").trim();
+        const manualId = (key && Object.prototype.hasOwnProperty.call(overrides, key) && overrides[key])
+          || (title && Object.prototype.hasOwnProperty.call(overrides, title) && overrides[title])
+          || "";
+        if (manualId) {
+          const matchedZone = zones.find((z) => z && z.id === manualId);
+          if (matchedZone) {
+            return {
+              zoneId: matchedZone.id,
+              zone: matchedZone,
+              score: autoRes.score,
+              matchedKeywords: autoRes.matchedKeywords,
+              isManual: true,
+              autoZoneId: autoRes.zoneId,
+              autoZone: autoRes.zone,
+            };
+          }
+        }
+      }
+      return { ...autoRes, autoZoneId: autoRes.zoneId, autoZone: autoRes.zone };
+    }
+
+    function computeZoneSummary(topics, rawZones, rawActiveZoneId) {
+      const zones = Array.isArray(rawZones) && rawZones.length ? rawZones : DEFAULT_ZONES;
+      const activeZoneId = resolveActiveZoneId(rawActiveZoneId, zones);
+      const listT = Array.isArray(topics) ? topics : [];
+
+      const makeBucket = (meta) => ({
+        id: meta.id,
+        name: meta.name,
+        color: meta.color || "#64748b",
+        isAll: Boolean(meta.isAll),
+        isToday: Boolean(meta.isToday),
+        isFallback: Boolean(meta.isFallback),
+        shortcut: meta.shortcut || "",
+        active: meta.id === activeZoneId,
+        count: 0,
+        doneCount: 0,
+        workingCount: 0,
+        attentionCount: 0,
+        attentionItemCount: 0,
+        unreadCount: 0,
+        unreadTopicCount: 0,
+        scheduledCount: 0,
+        idleCount: 0,
+      });
+
+      const allBucket = makeBucket({
+        id: ALL_ZONE_ID,
+        name: "全部",
+        color: "#4f6d5a",
+        isAll: true,
+        isToday: false,
+        isFallback: false,
+        shortcut: "0",
+      });
+
+      const todayBucket = makeBucket({
+        id: TODAY_ZONE_ID,
+        name: "今日",
+        color: "#d97706",
+        isAll: false,
+        isToday: true,
+        isFallback: false,
+        shortcut: "T",
+      });
+
+      const zoneBuckets = zones.map((z, idx) => makeBucket({
+        id: z.id,
+        name: z.name,
+        color: z.color,
+        isAll: false,
+        isToday: false,
+        isFallback: Boolean(z.isFallback),
+        shortcut: idx < 9 ? String(idx + 1) : "",
+      }));
+      const bucketById = new Map(zoneBuckets.map((b) => [b.id, b]));
+      const fallbackBucket = zoneBuckets.find((b) => b.isFallback) || zoneBuckets[zoneBuckets.length - 1];
+
+      const recordTopic = (bucket, tp) => {
+        bucket.count += 1;
+        if (tp.todayDone || tp.todayClosed) bucket.doneCount += 1;
+        const st = String(tp.state || "idle");
+        const attnItems = Number(tp.attentionTotal || 0) || (Array.isArray(tp.attentionCards) ? tp.attentionCards.length : 0);
+        const isAttn = st === "attention" || attnItems > 0;
+        const isWorking = st === "working" || Number(tp.workingCount || 0) > 0 || Boolean(tp.routerBusy);
+        const isSched = st === "scheduled" || Boolean(tp.hasWaitingTimer) || Boolean(tp.isTimerOnly);
+        if (isAttn) {
+          bucket.attentionCount += 1;
+          bucket.attentionItemCount += Math.max(1, attnItems);
+        }
+        if (isWorking) bucket.workingCount += 1;
+        if (isSched && !isAttn && !isWorking) bucket.scheduledCount += 1;
+        if (!isAttn && !isWorking && !isSched) bucket.idleCount += 1;
+        const uCnt = Math.max(0, Number(tp.unreadCount || 0));
+        if (uCnt > 0 || tp.hasUnread) {
+          bucket.unreadTopicCount += 1;
+          bucket.unreadCount += Math.max(1, uCnt);
+        }
+      };
+
+      const visibleTopics = [];
+      const nonTodayTopics = [];
+      for (const tp of listT) {
+        if (!tp) continue;
+        recordTopic(allBucket, tp);
+        const inToday = Boolean(tp.isToday);
+        if (inToday) recordTopic(todayBucket, tp);
+        else nonTodayTopics.push(tp);
+        const zid = tp.zoneId && bucketById.has(tp.zoneId) ? tp.zoneId : (fallbackBucket ? fallbackBucket.id : "");
+        const zb = bucketById.get(zid) || fallbackBucket;
+        if (zb) recordTopic(zb, tp);
+        if (activeZoneId === ALL_ZONE_ID) {
+          visibleTopics.push(tp);
+        } else if (activeZoneId === TODAY_ZONE_ID) {
+          if (inToday) visibleTopics.push(tp);
+        } else if (zid === activeZoneId) {
+          visibleTopics.push(tp);
+        }
+      }
+
+      const otherZonesAlert = {
+        attentionCount: 0,
+        attentionItemCount: 0,
+        workingCount: 0,
+        unreadCount: 0,
+        unreadTopicCount: 0,
+        attentionZoneIds: [],
+      };
+      if (activeZoneId === TODAY_ZONE_ID) {
+        const attnZoneSet = new Set();
+        for (const tp of nonTodayTopics) {
+          const st = String(tp.state || "idle");
+          const attnItems = Number(tp.attentionTotal || 0) || (Array.isArray(tp.attentionCards) ? tp.attentionCards.length : 0);
+          const isAttn = st === "attention" || attnItems > 0;
+          const isWorking = st === "working" || Number(tp.workingCount || 0) > 0 || Boolean(tp.routerBusy);
+          if (isAttn) {
+            otherZonesAlert.attentionCount += 1;
+            otherZonesAlert.attentionItemCount += Math.max(1, attnItems);
+            const zid = tp.zoneId && bucketById.has(tp.zoneId) ? tp.zoneId : (fallbackBucket ? fallbackBucket.id : "");
+            if (zid) attnZoneSet.add(zid);
+          }
+          if (isWorking) otherZonesAlert.workingCount += 1;
+          const uCnt = Math.max(0, Number(tp.unreadCount || 0));
+          if (uCnt > 0 || tp.hasUnread) {
+            otherZonesAlert.unreadTopicCount += 1;
+            otherZonesAlert.unreadCount += Math.max(1, uCnt);
+          }
+        }
+        otherZonesAlert.attentionZoneIds = Array.from(attnZoneSet);
+      } else if (activeZoneId !== ALL_ZONE_ID) {
+        for (const zb of zoneBuckets) {
+          if (zb.id === activeZoneId) continue;
+          otherZonesAlert.attentionCount += zb.attentionCount;
+          otherZonesAlert.attentionItemCount += zb.attentionItemCount;
+          otherZonesAlert.workingCount += zb.workingCount;
+          otherZonesAlert.unreadCount += zb.unreadCount;
+          otherZonesAlert.unreadTopicCount += zb.unreadTopicCount;
+          if (zb.attentionCount > 0) otherZonesAlert.attentionZoneIds.push(zb.id);
+        }
+      }
+
+      return {
+        activeZoneId,
+        all: allBucket,
+        today: todayBucket,
+        zones: zoneBuckets,
+        items: [allBucket, todayBucket, ...zoneBuckets],
+        otherZonesAlert,
+        visibleTopics,
+      };
+    }
+
+    function resolveTargetZoneForTopicJump(topic, activeZoneId, rawZones) {
+      const zones = Array.isArray(rawZones) && rawZones.length ? rawZones : DEFAULT_ZONES;
+      const cur = resolveActiveZoneId(activeZoneId, zones);
+      if (cur === ALL_ZONE_ID || !topic) return { needsSwitch: false, targetZoneId: cur };
+      if (cur === TODAY_ZONE_ID) {
+        if (topic.isToday) return { needsSwitch: false, targetZoneId: TODAY_ZONE_ID };
+        const topicZoneId = String(topic.zoneId || "").trim();
+        const validTarget = topicZoneId && zones.some((z) => z && z.id === topicZoneId) ? topicZoneId : ALL_ZONE_ID;
+        return { needsSwitch: true, targetZoneId: validTarget };
+      }
+      const topicZoneId = String(topic.zoneId || "").trim();
+      if (topicZoneId && topicZoneId === cur) return { needsSwitch: false, targetZoneId: cur };
+      const validTarget = topicZoneId && zones.some((z) => z && z.id === topicZoneId) ? topicZoneId : ALL_ZONE_ID;
+      return { needsSwitch: true, targetZoneId: validTarget };
+    }
+
+    function isEditableElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = String(el.tagName || "").toUpperCase();
+      if (tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (tag === "INPUT") {
+        const t = String(el.type || "text").toLowerCase();
+        return t !== "button" && t !== "submit" && t !== "reset" && t !== "checkbox" && t !== "radio";
+      }
+      return Boolean(el.isContentEditable);
+    }
+
+    function shouldTriggerZoneShortcut(ev, opts) {
+      if (!ev || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return null;
+      const cfg = opts || {};
+      if (cfg.gameModeActive || cfg.settingsModalOpen || cfg.lightboxOpen || cfg.searchModalOpen) return null;
+      if (ev.ctrlKey || ev.altKey || ev.shiftKey) return null;
+      const key = String(ev.key || "");
+      const code = String(ev.code || "");
+      let digit = -1;
+      if (/^[0-9]$/.test(key)) {
+        digit = Number(key);
+      } else if (/^Digit([0-9])$/.test(code)) {
+        digit = Number(code.slice(5));
+      }
+      if (digit < 0) return null;
+      const active = cfg.activeElement !== undefined
+        ? cfg.activeElement
+        : (typeof document !== "undefined" ? document.activeElement : null);
+      if (isEditableElement(ev.target) || isEditableElement(active)) return null;
+      return { zoneIndex: digit };
+    }
+
+    function shouldTriggerTodayShortcut(ev, opts) {
+      if (!ev || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return false;
+      const cfg = opts || {};
+      if (cfg.gameModeActive || cfg.settingsModalOpen || cfg.lightboxOpen || cfg.searchModalOpen) return false;
+      if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return false;
+      const key = String(ev.key || "");
+      const code = String(ev.code || "");
+      if (key !== "t" && key !== "T" && code !== "KeyT") return false;
+      const active = cfg.activeElement !== undefined
+        ? cfg.activeElement
+        : (typeof document !== "undefined" ? document.activeElement : null);
+      if (isEditableElement(ev.target) || isEditableElement(active)) return false;
+      return true;
+    }
+
+    function getZoneCornerBadge(item) {
+      if (!item || item.active || item.isAll) return "";
+      if (Number(item.attentionCount || 0) > 0) return "attn";
+      if (Number(item.workingCount || 0) > 0) return "working";
+      return "";
+    }
+
+    return Object.freeze({
+      ALL_ZONE_ID,
+      TODAY_ZONE_ID,
+      FALLBACK_ZONE_ID,
+      STORAGE_ZONE_RULES,
+      STORAGE_TOPIC_ZONES,
+      STORAGE_ACTIVE_ZONE,
+      STORAGE_AUTO_ZONE_LOCKS,
+      ZONE_RULES_VERSION,
+      MAX_ZONES,
+      MAX_KEYWORDS_PER_ZONE,
+      MAX_TOPIC_OVERRIDES,
+      MAX_AUTO_ZONE_LOCKS,
+      ZONE_COLOR_PALETTE,
+      DEFAULT_ZONES,
+      cloneDefaultZones,
+      normalizeZoneId,
+      parseKeywordsInput,
+      formatKeywordsInput,
+      normalizeZoneRules,
+      areZoneRulesEqual,
+      exportZoneRulesEnvelope,
+      importZoneRulesEnvelope,
+      normalizeTopicZoneOverrides,
+      computeZoneRulesSignature,
+      normalizeAutoZoneLocks,
+      serializeAutoZoneLocks,
+      resetAutoZoneLocks,
+      resolveActiveZoneId,
+      formatLocalYMD,
+      getLocalDayBounds,
+      isTimestampInDayBounds,
+      indexTodaySnapshot,
+      evaluateTopicToday,
+      matchKeywordInText,
+      extractTopicMatchSignals,
+      classifyTopicAuto,
+      classifyTopic,
+      computeZoneSummary,
+      resolveTargetZoneForTopicJump,
+      shouldTriggerZoneShortcut,
+      shouldTriggerTodayShortcut,
+      getZoneCornerBadge,
+    });
+  })();
+  global.ColliePastureZones = ZonesEngine;
+  function getZonesMod() {
+    return (global && global.ColliePastureZones) || ZonesEngine;
+  }
   const MAX_CUSTOM_SHEEP_POSITIONS = 200;
   const MAX_ZEN_TOPICS = 200;
   const MAIN_READ_CURSOR_KEY = "collie.chatReadEntryId";
@@ -61,7 +1139,7 @@
   const PEER_ONLINE_WINDOW_MS = 15 * MINUTE_MS;
   const DEFAULT_RECENT_IDLE_WINDOW_MS = 6 * HOUR_MS;
   const DEFAULT_AUTO_PEN_IDLE_MS = DEFAULT_RECENT_IDLE_WINDOW_MS;
-  const DEFAULT_MAX_INITIAL_RECENT_IDLE = 6;
+  const DEFAULT_MAX_INITIAL_RECENT_IDLE = 24;
   const AUTO_PEN_CUSTOM_VALUE = "custom";
 
   const AUTO_PEN_UNITS = Object.freeze([
@@ -156,8 +1234,10 @@
     if (autoPenMs <= 0) return false;
     if (!pen || pen.isFreePasture || pen.isTimerOnly) return false;
     if (cfg.openTopicKey && pen.key === cfg.openTopicKey) return false;
-    // Strict safety boundary: ONLY stopped/idle topics (never working, attention, scheduled, or with live agents)
+    // Strict safety boundary: ONLY stopped/idle topics (never working, attention, scheduled, unread, open check cards, or with live agents)
     if (pen.state !== "idle") return false;
+    if (pen.hasUnread && !pen.closed) return false;
+    if (Array.isArray(pen.reviewCards) && pen.reviewCards.length > 0) return false;
     if (pen.workingCount > 0 || pen.routerBusy) return false;
     if (pen.attentionTotal > 0 || (pen.attentionCards && pen.attentionCards.length > 0) || pen.attentionAgentCount > 0) return false;
     if (pen.hasWaitingTimer || pen.scheduledAgentCount > 0) return false;
@@ -165,8 +1245,9 @@
 
     const now = Number(cfg.now || Date.now());
     const latestMs = Number(pen.latestMsgMs || 0);
+    const todayMs = Number(pen.todayLatestMs || 0);
     const releasedMs = Number(cfg.releasedAtMs || 0);
-    const anchorMs = Math.max(latestMs, releasedMs);
+    const anchorMs = Math.max(latestMs, todayMs, releasedMs);
     if (anchorMs <= 0) return true;
     return (now - anchorMs) >= autoPenMs;
   }
@@ -285,6 +1366,23 @@
     const hr = Math.floor(min / 60);
     if (hr < 24) return `${hr}h${min % 60 ? (min % 60) + "m" : ""}`;
     return `${Math.floor(hr / 24)}d${hr % 24 ? (hr % 24) + "h" : ""}`;
+  }
+
+  /**
+   * Free pasture ("__free__") is a virtual fallback container for topicless active workers / pending cards.
+   * Keep it on the meadow ONLY while it has at least one attention item or active/waiting worker
+   * (working / blocked / error / failed / scheduled-waiting). Done/idle-only topicless workers must NOT
+   * pin the unarchivable virtual bucket on the meadow.
+   */
+  function shouldKeepFreePastureOnMeadow(pen) {
+    if (!pen || !pen.isFreePasture) return false;
+    if (Number(pen.attentionTotal || 0) > 0) return true;
+    if (Number(pen.workingCount || 0) > 0 || Boolean(pen.routerBusy)) return true;
+    if (Number(pen.scheduledAgentCount || 0) > 0 || Boolean(pen.hasWaitingTimer)) return true;
+    if (Array.isArray(pen.agents) && pen.agents.some((a) => a && (a.state === "working" || a.state === "attention" || a.state === "scheduled"))) {
+      return true;
+    }
+    return false;
   }
 
   function isBarnWorker(w) {
@@ -440,7 +1538,20 @@
   }
 
   const ZEN_AUTO_ENROLL_TTL_MS = 180_000;
+  const WHISTLE_AUTO_JUMP_TTL_MS = 120_000;
   const MAX_PENDING_ZEN_AUTO_ENROLLS = 16;
+
+  function hasResolvableTopicInModel(model, topicKey) {
+    const k = normalizeZenTopicKey(topicKey);
+    if (!k || !model) return false;
+    if (Array.isArray(model.allPens) && model.allPens.some((p) => p && !p.isFreePasture && !p.isTimerOnly && (p.key === k || p.title === k))) {
+      return true;
+    }
+    if (Array.isArray(model.barnTopics) && model.barnTopics.some((p) => p && !p.isFreePasture && !p.isTimerOnly && (p.key === k || p.title === k))) {
+      return true;
+    }
+    return false;
+  }
 
   function normalizeZenAutoEnrollText(raw) {
     return String(raw || "").replace(/\s+/g, " ").trim().slice(0, 120);
@@ -506,18 +1617,20 @@
   }
 
   /**
-   * Pure resolver for a pending Zen auto-enroll tracker against the latest superSnap & computed model.
+   * Shared pure resolver for pending topic trackers (used by both Zen auto-enroll and whistle auto-jump).
    * Priority:
-   *  1. Exact client_msg_id / entryId / rootId match (handles async classification & temp->formal rename).
+   *  1. Exact client_msg_id / entryId / rootId match (handles async classification, existing-topic routing & temp->formal rename).
    *  2. Exact spawned workerName match.
    *  3. User entry textFingerprint + timestamp window match (promotes tracker to exact entryId/rootId).
    *  4. Explicit topic specified at creation time.
    *  5. Conservative brand-new topic fallback (strictly excludes knownTopicKeys, __free__, timers, and old topics).
+   *  6. Optional updated-existing-topic text match (whistle auto-jump only, when backend updates topic preview without echoing entry).
    */
-  function resolvePendingZenAutoEnroll(record, superSnap, model, nowMs) {
+  function resolvePendingTopicTracker(record, superSnap, model, nowMs, opts) {
     if (!record || record.cancelled) return "";
     const now = Number(nowMs || Date.now());
     if (record.expiresAtMs && now > record.expiresAtMs) return "";
+    const cfg = (opts && typeof opts === "object") ? opts : {};
 
     const allPens = Array.isArray(model?.allPens) ? model.allPens : [];
     const entries = Array.isArray(superSnap?.entries) ? superSnap.entries : [];
@@ -671,6 +1784,9 @@
       const candidates = allPens.filter((p) => {
         if (!p || !p.key || p.isFreePasture || p.isTimerOnly) return false;
         if (known.has(p.key)) return false;
+        if (p.rootId && (record.rootId || record.entryId) && p.rootId !== record.rootId && p.rootId !== record.entryId) {
+          return false;
+        }
         const ts = Number(p.latestMsgMs || 0) || (Date.parse(p.latestAt || 0) || 0);
         if (ts > 0 && ts < minTs) return false;
         return isEnrollable(p.key);
@@ -700,9 +1816,50 @@
           return normalizeZenTopicKey(hit.key);
         }
       }
+
+      // 7. Whistle auto-jump fallback for updated existing topics when backend only updates topic preview/timestamp
+      if (cfg.allowUpdatedExistingByText && record.textFingerprint) {
+        const fp = record.textFingerprint;
+        const prevLatest = record.knownTopicLatestMs instanceof Map ? record.knownTopicLatestMs : null;
+        const existingHits = allPens.filter((p) => {
+          if (!p || !p.key || p.isFreePasture || p.isTimerOnly) return false;
+          if (!isEnrollable(p.key)) return false;
+          const ts = Number(p.latestMsgMs || 0) || (Date.parse(p.latestAt || 0) || 0);
+          if (ts > 0 && ts < minTs) return false;
+          if (prevLatest && prevLatest.has(p.key)) {
+            const oldTs = Number(prevLatest.get(p.key) || 0);
+            if (ts <= oldTs) return false;
+          }
+          const pv = normalizeZenAutoEnrollText(p.preview || "");
+          if (pv && (pv === fp || (fp.length >= 8 && (pv.includes(fp) || fp.includes(pv))))) return true;
+          if (Array.isArray(p.entries)) {
+            return p.entries.some((e) => {
+              if (!e || e.role !== "user") return false;
+              const eTs = Date.parse(e.at || 0) || 0;
+              if (eTs > 0 && eTs < minTs) return false;
+              const et = normalizeZenAutoEnrollText(e.text || "");
+              return Boolean(et && (et === fp || (fp.length >= 8 && (et.includes(fp) || fp.includes(et)))));
+            });
+          }
+          return false;
+        });
+        if (existingHits.length === 1) {
+          const hit = existingHits[0];
+          if (hit.rootId && !record.rootId) record.rootId = hit.rootId;
+          return normalizeZenTopicKey(hit.key);
+        }
+      }
     }
 
     return "";
+  }
+
+  function resolvePendingZenAutoEnroll(record, superSnap, model, nowMs) {
+    return resolvePendingTopicTracker(record, superSnap, model, nowMs, { allowUpdatedExistingByText: false });
+  }
+
+  function resolvePendingWhistleAutoJump(record, superSnap, model, nowMs) {
+    return resolvePendingTopicTracker(record, superSnap, model, nowMs, { allowUpdatedExistingByText: true });
   }
 
   /**
@@ -1310,7 +2467,246 @@
   }
 
   /**
-   * Compute full normalized pasture domain model from super + state + quota + identity + peers + allTopicsSnap.
+   * Merge an incremental Collie Hub SSE `super` frame onto the previous full snapshot.
+   *
+   * Collie Hub's stateBroadcaster (`selectSSESuperPayload`) emits full `super` JSON on the
+   * first SSE frame and incremental slim/delta frames afterwards, where unchanged arrays are
+   * omitted in favor of `*_unchanged: true` flags and small in-place updates are sent via
+   * `topics_patch` / `workers_patch`.
+   *
+   * If an incremental frame depends on a base array that is missing from `prevSnap`, sets
+   * `metaOut.needsFullResync = true` so the live store can perform a one-shot `/api/super`
+   * full resync.
+   */
+  const TOPIC_READ_KEY_MAX_RUNES = 64;
+
+  function stripPinnedTopicDisplayString(raw) {
+    let s = typeof raw === "string" ? raw.trim() : "";
+    while (s) {
+      const low = s.toLowerCase();
+      if (low.startsWith("topic:")) {
+        s = s.slice(6).trim();
+        continue;
+      }
+      if (low.startsWith("t:")) {
+        s = s.slice(2).trim();
+        continue;
+      }
+      if (
+        low.startsWith("r:")
+        || low.startsWith("root:")
+        || low.startsWith("task:")
+        || low.startsWith("worker:")
+      ) {
+        return "";
+      }
+      return s;
+    }
+    return "";
+  }
+
+  function cleanTopicReadKey(raw) {
+    const stripped = stripPinnedTopicDisplayString(String(raw ?? ""));
+    if (!stripped || stripped === "__free__") return "";
+    let s = stripped
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F-\u009F]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s || s === "__free__") return "";
+    const chars = Array.from(s);
+    if (chars.length > TOPIC_READ_KEY_MAX_RUNES) {
+      s = chars.slice(0, TOPIC_READ_KEY_MAX_RUNES).join("").trim();
+    }
+    return s ? s.toLowerCase() : "";
+  }
+
+  function hasIncompleteSuperSections(snap) {
+    const inc = snap && snap._incompleteSections;
+    return Boolean(inc && typeof inc === "object" && Object.keys(inc).some((k) => Boolean(inc[k])));
+  }
+
+  function mergeSuperSnapshot(prevSnap, incomingSnap, metaOut) {
+    const prev = (prevSnap && typeof prevSnap === "object" && !Array.isArray(prevSnap)) ? prevSnap : null;
+    if (!incomingSnap || typeof incomingSnap !== "object" || Array.isArray(incomingSnap)) {
+      return prev;
+    }
+    const prevInc = (prev && prev._incompleteSections && typeof prev._incompleteSections === "object")
+      ? prev._incompleteSections
+      : null;
+
+    // Monotonic chat_revision guard (aligned with Collie normSup): never let a stale HTTP resync regress newer state
+    const nextRev = Number(incomingSnap.chat_revision || 0);
+    const prevRev = Number(prev?.chat_revision || 0);
+    if (prev && !hasIncompleteSuperSections(prev) && prevRev > 0 && nextRev > 0 && nextRev < prevRev) {
+      if (metaOut && typeof metaOut === "object") metaOut.needsFullResync = false;
+      return prev;
+    }
+
+    const next = { ...incomingSnap };
+    delete next._incompleteSections;
+    const incompleteSections = Object.create(null);
+    let needsFullResync = false;
+    const hasAnyUnchangedFlag = Boolean(
+      next.pinned_unchanged
+      || next.workers_unchanged
+      || next.entries_unchanged
+      || next.topics_unchanged
+      || next.threads_unchanged
+      || next.ended_worker_index_unchanged
+      || Array.isArray(next.topics_patch)
+      || Array.isArray(next.workers_patch)
+    );
+
+    const mergeCollectionSection = (field, unchangedKey, patchKey) => {
+      const hasExplicitArr = Array.isArray(next[field]);
+      const isUnchanged = Boolean(next[unchangedKey]);
+      const hasPatchArr = patchKey ? Array.isArray(next[patchKey]) : false;
+      const prevArr = Array.isArray(prev?.[field]) ? prev[field] : null;
+      const prevWasIncomplete = Boolean(prevInc && prevInc[field]);
+
+      // Guard against transient empty array on an otherwise incremental/delta frame wiping a populated base
+      if (hasExplicitArr && next[field].length === 0 && prevArr && prevArr.length > 0 && hasAnyUnchangedFlag && (field === "topics" || field === "entries" || field === "workers")) {
+        next[field] = prevArr;
+        incompleteSections[field] = true;
+        needsFullResync = true;
+      } else if (!hasExplicitArr) {
+        if (isUnchanged || hasPatchArr) {
+          if (prevArr && !prevWasIncomplete) {
+            next[field] = prevArr;
+          } else {
+            next[field] = prevArr ? prevArr.slice() : [];
+            incompleteSections[field] = true;
+            needsFullResync = true;
+          }
+        } else if (prevArr && prevArr.length > 0) {
+          // Section omitted without *_unchanged (e.g. Hub handover/warm-up frame where cur.topics == ""):
+          // NEVER silently wipe a populated prev array down to undefined!
+          next[field] = prevArr;
+          incompleteSections[field] = true;
+          needsFullResync = true;
+        } else if (prevWasIncomplete) {
+          next[field] = prevArr ? prevArr.slice() : [];
+          incompleteSections[field] = true;
+          needsFullResync = true;
+        }
+      }
+      delete next[unchangedKey];
+    };
+
+    // 1. pinned
+    mergeCollectionSection("pinned", "pinned_unchanged", "");
+
+    // 2. workers (+ workers_patch)
+    const workersPatch = Array.isArray(next.workers_patch) ? next.workers_patch : null;
+    mergeCollectionSection("workers", "workers_unchanged", "workers_patch");
+    if (workersPatch && workersPatch.length > 0 && Array.isArray(next.workers)) {
+      const byName = new Map();
+      for (const pw of workersPatch) {
+        const wName = String(pw?.name || "").trim();
+        if (wName) byName.set(wName, pw);
+      }
+      if (byName.size > 0) {
+        const applied = new Set();
+        const merged = next.workers.map((w) => {
+          const wName = String(w?.name || "").trim();
+          if (wName && byName.has(wName)) {
+            const pw = byName.get(wName);
+            applied.add(pw);
+            return pw;
+          }
+          return w;
+        });
+        for (const pw of workersPatch) {
+          if (pw && !applied.has(pw)) merged.push(pw);
+        }
+        next.workers = merged;
+      }
+    }
+    delete next.workers_patch;
+
+    // 3. entries
+    mergeCollectionSection("entries", "entries_unchanged", "");
+
+    // 4. topics (+ topics_patch)
+    const topicsPatch = Array.isArray(next.topics_patch) ? next.topics_patch : null;
+    mergeCollectionSection("topics", "topics_unchanged", "topics_patch");
+    if (topicsPatch && topicsPatch.length > 0 && Array.isArray(next.topics)) {
+      const byRoot = new Map();
+      const byTopic = new Map();
+      for (const pt of topicsPatch) {
+        if (!pt || typeof pt !== "object") continue;
+        const rid = String(pt.root_id || "").trim();
+        const tName = String(pt.topic || pt.title || "").trim();
+        if (rid) byRoot.set(rid, pt);
+        if (tName) byTopic.set(tName, pt);
+      }
+      if (byRoot.size > 0 || byTopic.size > 0) {
+        const applied = new Set();
+        const merged = next.topics.map((t) => {
+          if (!t || typeof t !== "object") return t;
+          const rid = String(t.root_id || "").trim();
+          if (rid && byRoot.has(rid)) {
+            const pt = byRoot.get(rid);
+            applied.add(pt);
+            return pt;
+          }
+          const tName = String(t.topic || t.title || "").trim();
+          if (tName && byTopic.has(tName)) {
+            const pt = byTopic.get(tName);
+            applied.add(pt);
+            return pt;
+          }
+          return t;
+        });
+        for (const pt of topicsPatch) {
+          if (pt && typeof pt === "object" && !applied.has(pt)) merged.push(pt);
+        }
+        next.topics = merged;
+      }
+    }
+    delete next.topics_patch;
+
+    // 5. threads
+    mergeCollectionSection("threads", "threads_unchanged", "");
+
+    // 6. ended_worker_index
+    mergeCollectionSection("ended_worker_index", "ended_worker_index_unchanged", "");
+
+    // 7. Read cursors (preserve across incremental SSE delta frames; prune stale cursors when floor advances)
+    if (next.last_read_entry_id === undefined && prev?.last_read_entry_id !== undefined) {
+      next.last_read_entry_id = prev.last_read_entry_id;
+    }
+    if (next.topic_read_floor === undefined && prev?.topic_read_floor !== undefined) {
+      next.topic_read_floor = prev.topic_read_floor;
+    }
+    const nextFloorNum = entryIdNum(next.topic_read_floor);
+    const prevFloorNum = entryIdNum(prev?.topic_read_floor);
+    if (next.topic_read_cursors === undefined) {
+      if (prev?.topic_read_cursors && typeof prev.topic_read_cursors === "object" && !Array.isArray(prev.topic_read_cursors)) {
+        if (nextFloorNum > prevFloorNum) {
+          const pruned = {};
+          for (const [k, v] of Object.entries(prev.topic_read_cursors)) {
+            if (entryIdNum(v) > nextFloorNum) pruned[k] = v;
+          }
+          next.topic_read_cursors = pruned;
+        } else {
+          next.topic_read_cursors = prev.topic_read_cursors;
+        }
+      }
+    }
+
+    if (Object.keys(incompleteSections).length > 0) {
+      next._incompleteSections = incompleteSections;
+    }
+    if (metaOut && typeof metaOut === "object") {
+      metaOut.needsFullResync = needsFullResync;
+    }
+    return next;
+  }
+
+  /**
+   * Compute full normalized pasture domain model from super + state + quota + identity + peers + allTopicsSnap + todaySnap.
    */
   function computePastureModel({
     superSnap,
@@ -1319,6 +2715,7 @@
     quotaPrefs,
     timersSnap,
     allTopicsSnap,
+    todaySnap,
     identitySnap,
     peersSnap,
     peerLastRead,
@@ -1329,20 +2726,29 @@
     restoredArchiveTopics,
     meadowReleasedAt,
     customSheepPositions,
+    pinnedCharacters,
     autoPenIdleMs,
     openTopicKey,
     hideDrawerActivity,
     zenMode,
     zenTopicKeys,
+    zoneRules,
+    topicZoneOverrides,
+    activeZoneId,
+    autoZoneLocks,
     lastReadAt,
     lastReadEntryId,
+    lastInteractAt,
     mainReadCursorId,
+    optimisticTopicReadCursors,
+    optimisticTopicReadFloor,
     unreadFinishedTopics,
     hydratedTopicEntries,
     hydratedEntriesById,
     initialBaselineMs,
     recentIdleWindowMs,
     maxInitialRecentIdle,
+    sseOffline,
     nowMs,
   }) {
     const now = nowMs || Date.now();
@@ -1357,10 +2763,47 @@
     const unreadDoneSet = toStringSet(unreadFinishedTopics);
     const lastReadMap = (lastReadAt && typeof lastReadAt === "object") ? lastReadAt : {};
     const lastReadEntryMap = (lastReadEntryId && typeof lastReadEntryId === "object") ? lastReadEntryId : {};
+    const lastInteractMap = (lastInteractAt && typeof lastInteractAt === "object") ? lastInteractAt : {};
     const globalReadNum = Math.max(
       entryIdNum(superData.last_read_entry_id),
       entryIdNum(mainReadCursorId)
     );
+    const rawTopicReadCursors = (
+      superData.topic_read_cursors
+      && typeof superData.topic_read_cursors === "object"
+      && !Array.isArray(superData.topic_read_cursors)
+    ) ? superData.topic_read_cursors : null;
+    const rawTopicReadFloor = String(superData.topic_read_floor || "").trim();
+    const rawServerTopicFloorNum = entryIdNum(rawTopicReadFloor);
+    const optimisticFloorNum = entryIdNum(optimisticTopicReadFloor);
+    const hasPerTopicReadModel = Boolean(
+      rawServerTopicFloorNum > 0
+      || (rawTopicReadCursors && Object.keys(rawTopicReadCursors).length > 0)
+    );
+    const serverTopicFloorNum = Math.max(rawServerTopicFloorNum, optimisticFloorNum);
+    const serverTopicReadMap = Object.create(null);
+    const mergeServerTopicCursor = (rk, rv) => {
+      const k = cleanTopicReadKey(rk);
+      const n = entryIdNum(rv);
+      if (k && n > (serverTopicReadMap[k] || 0)) {
+        serverTopicReadMap[k] = n;
+      }
+    };
+    if (rawTopicReadCursors) {
+      for (const [rk, rv] of Object.entries(rawTopicReadCursors)) {
+        mergeServerTopicCursor(rk, rv);
+      }
+    }
+    if (optimisticTopicReadCursors instanceof Map) {
+      for (const [rk, rv] of optimisticTopicReadCursors.entries()) {
+        mergeServerTopicCursor(rk, rv);
+      }
+    } else if (optimisticTopicReadCursors && typeof optimisticTopicReadCursors === "object" && !Array.isArray(optimisticTopicReadCursors)) {
+      for (const [rk, rv] of Object.entries(optimisticTopicReadCursors)) {
+        mergeServerTopicCursor(rk, rv);
+      }
+    }
+    const optimisticFloorAdvanced = optimisticFloorNum > rawServerTopicFloorNum && optimisticFloorNum > 0;
     const baselineMs = Number(initialBaselineMs || 0);
     const effectiveAutoPenMs = normalizeAutoPenIdleMs(
       autoPenIdleMs !== undefined ? autoPenIdleMs : recentIdleWindowMs
@@ -1567,12 +3010,15 @@
           id: m.local ? "" : m.id,
           rawId: m.id,
           name: m.alias || m.name || (m.local ? "本机 Hub" : m.id),
+          alias: String(m.alias || ""),
+          rawName: String(m.name || ""),
           local: Boolean(m.local),
+          hub: Boolean(m.hub),
           online: m.online !== false,
           os: m.os || "",
           agents: list(m.agents),
         }))
-      : [{ id: "", rawId: "local", name: "本机 Hub", local: true, online: true, os: "linux", agents: [] }];
+      : [{ id: "", rawId: "local", name: "本机 Hub", alias: "", rawName: "本机 Hub", local: true, hub: false, online: true, os: "linux", agents: [] }];
 
     // Build Topic Pens
     const pinnedSet = new Set(list(superData.pinned_topics));
@@ -1589,8 +3035,15 @@
           rootId: meta?.root_id || "",
           preview: meta?.preview || timerPreviewByTopic.get(tName) || "",
           latestAt: meta?.latest_at || "",
+          closed: Boolean(meta?.closed),
+          closedAt: meta?.closed_at || "",
           pinned: Boolean(meta?.pinned || pinnedSet.has(title) || pinnedSet.has(key)),
+          serverUnread: meta?.unread === true,
+          hasServerUnreadFlag: typeof meta?.unread === "boolean",
           routerBusy: Boolean(meta?.router_busy),
+          routerBusySince: String(meta?.router_busy_since || "").trim(),
+          routerBusySource: String(meta?.router_busy_source || "").trim(),
+          entryIds: Array.isArray(meta?.entry_ids) ? meta.entry_ids.map((x) => String(x || "").trim()).filter(Boolean) : [],
           hasWaitingTimer: hasTimer,
           waitingTimerNextRun: meta?.waiting_timer_next_run || waitingTimersByTopic.get(tName) || waitingTimersByTopic.get(key) || null,
           timerCount: tCount,
@@ -1873,17 +3326,46 @@
 
       const readAt = Number(lastReadMap[pen.key] || 0);
       const topicReadNum = entryIdNum(lastReadEntryMap[pen.key]);
-      const effectiveReadNum = Math.max(globalReadNum, topicReadNum);
-      const coveredByMainCursor = globalReadNum > 0
+      const penReadKeyTitle = cleanTopicReadKey(pen.title || pen.key);
+      const penReadKeyRaw = cleanTopicReadKey(pen.key);
+      const penReadKeyRoot = cleanTopicReadKey(pen.rootId);
+      const perTopicCursorNum = Math.max(
+        penReadKeyTitle ? (serverTopicReadMap[penReadKeyTitle] || 0) : 0,
+        penReadKeyRaw ? (serverTopicReadMap[penReadKeyRaw] || 0) : 0,
+        penReadKeyRoot ? (serverTopicReadMap[penReadKeyRoot] || 0) : 0
+      );
+      const perTopicServerReadNum = Math.max(serverTopicFloorNum, perTopicCursorNum);
+      // Align with Collie Hub: when per-topic read model is present (topic_read_cursors / topic_read_floor),
+      // evaluate strictly via max(topic_read_cursors[k], topic_read_floor); otherwise fall back to legacy last_read_entry_id.
+      const serverReadNumForPen = hasPerTopicReadModel ? perTopicServerReadNum : globalReadNum;
+      const effectiveReadNum = Math.max(serverReadNumForPen, topicReadNum);
+      const serverExplicitlyRead = Boolean(
+        hasPerTopicReadModel
+        && !pen.isFreePasture
+        && (
+          pen.closed
+          || (pen.hasServerUnreadFlag && pen.serverUnread === false)
+        )
+      );
+      const coveredByMainCursor = (
+        serverReadNumForPen > 0
         && !hasUnhydratedNewerMeta
         && (
-          (maxNonUserEntryNum > 0 && maxNonUserEntryNum <= globalReadNum)
-          || (maxNonUserEntryNum === 0 && maxEntryNum > 0 && maxEntryNum <= globalReadNum)
-        );
-      const isUnreadFinished = !coveredByMainCursor && unreadDoneSet.has(pen.key);
+          (maxNonUserEntryNum > 0 && maxNonUserEntryNum <= serverReadNumForPen)
+          || (maxNonUserEntryNum === 0 && maxEntryNum > 0 && maxEntryNum <= serverReadNumForPen)
+        )
+      ) || (
+        serverExplicitlyRead
+        && !hasUnhydratedNewerMeta
+        && (maxNonUserEntryNum === 0 || (effectiveReadNum > 0 && maxNonUserEntryNum <= effectiveReadNum) || (
+          topicEntries.length > 0
+          && String(topicEntries[topicEntries.length - 1]?.role || "").toLowerCase() === "user"
+        ))
+      );
+      const isUnreadFinished = !coveredByMainCursor && !pen.closed && unreadDoneSet.has(pen.key);
 
       const unreadEntryIds = [];
-      if (!coveredByMainCursor) {
+      if (!coveredByMainCursor && !pen.closed) {
         for (const e of topicEntries) {
           if (String(e.role || "").toLowerCase() === "user") continue;
           if (isHiddenActivity(e)) continue;
@@ -1902,8 +3384,18 @@
       }
 
       let unreadCount = unreadEntryIds.length;
-      if (!coveredByMainCursor && unreadCount === 0) {
-        if (hasUnhydratedNewerMeta) {
+      if (!coveredByMainCursor && !pen.closed && unreadCount === 0) {
+        const locallyReadAtMeta = readAt > 0 && penMetaLatestMs > 0 && readAt >= penMetaLatestMs;
+        if (hasPerTopicReadModel && pen.hasServerUnreadFlag) {
+          if (pen.serverUnread && !optimisticFloorAdvanced && !locallyReadAtMeta) {
+            const cursorCoversKnown = maxNonUserEntryNum > 0
+              ? effectiveReadNum >= maxNonUserEntryNum
+              : (maxEntryNum > 0 && effectiveReadNum >= maxEntryNum);
+            if (!cursorCoversKnown) {
+              unreadCount = 1;
+            }
+          }
+        } else if (hasUnhydratedNewerMeta) {
           if (readAt > 0 && penMetaLatestMs > readAt) {
             unreadCount = 1;
           } else if (readAt === 0 && baselineMs > 0 && penMetaLatestMs > baselineMs) {
@@ -1921,6 +3413,12 @@
         const t = Date.parse(e?.at || 0) || 0;
         if (t >= cutoff24h) recentMsgCount++;
       }
+
+      const recordedInteractMs = Math.max(
+        Number(lastInteractMap[pen.key] || 0) || 0,
+        pen.title && pen.title !== pen.key ? (Number(lastInteractMap[pen.title] || 0) || 0) : 0
+      );
+      const lastInteractMs = Math.max(latestMsgMs, recordedInteractMs);
 
       return {
         ...pen,
@@ -1941,7 +3439,9 @@
         barnAgents: topicBarnAgents,
         latestSummary,
         latestMsgMs,
+        lastInteractMs,
         maxEntryNum,
+        serverReadNum: serverReadNumForPen,
         unreadEntryIds,
         unreadCount,
         hasUnread: unreadCount > 0,
@@ -1961,6 +3461,28 @@
       return String(a.key || "").localeCompare(String(b.key || ""));
     });
 
+    // Tag every topic with Today perspective metadata (aligned with Collie GET /api/super/today + local natural day [00:00, 24:00))
+    const ZonesModForToday = getZonesMod();
+    const todayDayBounds = ZonesModForToday
+      ? ZonesModForToday.getLocalDayBounds(now)
+      : { ymd: "", startMs: 0, endMs: 0 };
+    const todayIndex = ZonesModForToday
+      ? ZonesModForToday.indexTodaySnapshot(todaySnap, todayDayBounds.ymd)
+      : null;
+    const todayEvalCtx = { nowMs: now, dayBounds: todayDayBounds, todayIndex };
+    const applyTodayToTopic = (tp) => {
+      if (!tp || !ZonesModForToday) return;
+      const ev = ZonesModForToday.evaluateTopicToday(tp, todayEvalCtx);
+      tp.isToday = Boolean(ev.isToday);
+      tp.todayStatus = ev.todayStatus || "";
+      tp.todayDone = Boolean(ev.todayDone);
+      tp.todayClosed = Boolean(ev.todayClosed);
+      tp.todayDoneReason = ev.todayDoneReason || "";
+      tp.todayLatestMs = Number(ev.todayLatestMs || 0);
+      tp.todayReason = ev.reason || "";
+    };
+    for (const pen of allPens) applyTodayToTopic(pen);
+
     // Topic-first meadow vs 羊圈 admission rule:
     // - working & attention ALWAYS stay on meadow (auto-releasing from manualPenTopics so alerts are never missed)
     // - manualPenTopics -> 羊圈 (persisted until user releases or topic re-enters working/attention)
@@ -1972,7 +3494,7 @@
     const autoPennedKeys = [];
     let initialRecentIdleCount = 0;
     for (const pen of allPens) {
-      if (pen.isFreePasture && pen.agents.length === 0 && pen.attentionTotal === 0) {
+      if (pen.isFreePasture && !shouldKeepFreePastureOnMeadow(pen)) {
         continue;
       }
       const isForceActive = pen.state === "attention" || pen.state === "working";
@@ -1984,7 +3506,11 @@
         barnTopics.push(pen);
         continue;
       }
-      const isScheduledOrLive = pen.state === "scheduled" || pen.hasWaitingTimer || pen.agents.length > 0;
+      const isScheduledOrLive = pen.state === "scheduled"
+        || pen.hasWaitingTimer
+        || pen.agents.length > 0
+        || (Boolean(pen.hasUnread) && !pen.closed)
+        || (Array.isArray(pen.reviewCards) && pen.reviewCards.length > 0);
       if (isScheduledOrLive || (activeOpenTopicKey && pen.key === activeOpenTopicKey)) {
         meadowTopics.push(pen);
         continue;
@@ -2005,10 +3531,10 @@
         continue;
       }
       const releasedMs = Number(releasedAtMap[pen.key] || 0);
-      const anchorMs = Math.max(pen.latestMsgMs || 0, releasedMs);
+      const anchorMs = Math.max(pen.latestMsgMs || 0, pen.todayLatestMs || 0, releasedMs);
       const ageMs = anchorMs > 0 ? Math.max(0, now - anchorMs) : Infinity;
-      if ((effectiveAutoPenMs === 0 || ageMs <= recentWindowMs) && initialRecentIdleCount < maxRecentIdle) {
-        initialRecentIdleCount++;
+      if (effectiveAutoPenMs === 0 || (ageMs <= recentWindowMs && initialRecentIdleCount < maxRecentIdle)) {
+        if (effectiveAutoPenMs !== 0) initialRecentIdleCount++;
         meadowTopics.push(pen);
       } else {
         barnTopics.push(pen);
@@ -2056,6 +3582,11 @@
       const latestEntry = entries.length ? entries[entries.length - 1] : null;
       const latestAt = (latestEntry && latestEntry.at) || (h && h.latestAt) || "";
       const latestMsgMs = Math.max(Number((h && h.latestMsgMs) || 0), latestAt ? (Date.parse(latestAt) || 0) : 0);
+      const recordedInteractMs = Math.max(
+        Number(lastInteractMap[k] || 0) || 0,
+        title && title !== k ? (Number(lastInteractMap[title] || 0) || 0) : 0
+      );
+      const lastInteractMs = Math.max(latestMsgMs, recordedInteractMs);
       const latestSummary = (h && h.latestSummary) ? String(h.latestSummary) : "";
       const preview = (latestEntry && latestEntry.text)
         ? String(latestEntry.text).replace(/\s+/g, " ").trim().slice(0, 120)
@@ -2092,6 +3623,7 @@
         workerCount: Number((h && h.workerCount) || 0),
         latestAt,
         latestMsgMs,
+        lastInteractMs,
         latestSummary,
         preview,
         maxEntryNum: entries.reduce((mx, e) => Math.max(mx, entryIdNum(e && e.id)), 0),
@@ -2102,6 +3634,7 @@
       if (liveTopicKeys.has(h.key) || liveTopicKeys.has(h.title)) continue;
       if (!manualPenSet.has(h.key) && (manualMeadowSet.has(h.key) || Object.prototype.hasOwnProperty.call(restoredArchiveMap, h.key))) {
         const promoted = buildRestoredArchivePen(h);
+        applyTodayToTopic(promoted);
         allPens.push(promoted);
         meadowTopics.push(promoted);
         promotedArchiveKeys.add(h.key);
@@ -2119,6 +3652,7 @@
         key: k,
         title: (rmeta && rmeta.title) || k,
       });
+      applyTodayToTopic(promoted);
       allPens.push(promoted);
       meadowTopics.push(promoted);
       promotedArchiveKeys.add(k);
@@ -2147,6 +3681,29 @@
       : allPens.reduce((sum, p) => sum + (p.hasWaitingTimer ? Math.max(1, p.timerCount || 1) : 0), 0);
     const timersCount = Math.max(Number(superData.timers_count || 0), enabledTimerTotal);
 
+    let latestKnownEntryNum = Math.max(
+      entryIdNum(superData.last_read_entry_id),
+      serverTopicFloorNum
+    );
+    for (const v of Object.values(serverTopicReadMap)) {
+      if (v > latestKnownEntryNum) latestKnownEntryNum = v;
+    }
+    for (const e of list(superData.entries)) {
+      const en = entryIdNum(e?.id);
+      if (en > latestKnownEntryNum) latestKnownEntryNum = en;
+    }
+    for (const p of allPens) {
+      if (p && p.maxEntryNum > latestKnownEntryNum) latestKnownEntryNum = p.maxEntryNum;
+      const ridNum = entryIdNum(p?.rootId);
+      if (ridNum > latestKnownEntryNum) latestKnownEntryNum = ridNum;
+    }
+    const latestKnownEntryId = latestKnownEntryNum > 0 ? `e${latestKnownEntryNum}` : "";
+    const unreadTopicsCount = allPens.filter((p) => p && !p.isFreePasture && p.hasUnread).length;
+    const unreadMessagesCount = allPens.reduce(
+      (acc, p) => acc + (p && !p.isFreePasture ? Math.max(0, Number(p.unreadCount || 0)) : 0),
+      0
+    );
+
     const counts = {
       working: workingCount,
       workingTopics: allPens.filter(p => p.state === "working").length,
@@ -2157,6 +3714,8 @@
       attentionCards: attentionCards.length,
       attentionAgents: attentionAgentCount,
       idle: meadowTopics.filter(p => p.state === "idle").length,
+      unreadTopics: unreadTopicsCount,
+      unreadMessages: unreadMessagesCount,
       reviewCards: reviewCards.length,
       barn: barnTopics.length,
       barnAgents: Math.max(barnAgents.length, Number(superData.ended_workers_total || 0)),
@@ -2185,10 +3744,25 @@
       primaryKind: r.primary_kind || "",
       primaryModel: r.primary_model || "",
       turnKind: r.turn_kind || "",
+      replied: Boolean(r.replied),
+      queuedChat: Boolean(r.queued_chat),
+      thinkingTopics: Array.isArray(r.thinking_topics)
+        ? r.thinking_topics.map((x) => String(x || "").trim()).filter(Boolean)
+        : null,
+      health: String(r.health || "").trim().toLowerCase(),
+      turnStartedAt: String(r.turn_started_at || "").trim(),
+      lastProgressAt: String(r.last_progress_at || "").trim(),
+      activity: String(r.activity || "").trim().toLowerCase(),
+      nudged: Boolean(r.nudged),
+      stallMinutes: Number(r.stall_minutes || 0),
+      paneId: String(r.pane_id || "").trim(),
       queuedRouter: Number(superData.queued_router || 0),
       paused: Boolean(superData.paused),
       error: r.error || null,
     };
+    const msgStates = (superData.msg_states && typeof superData.msg_states === "object" && !Array.isArray(superData.msg_states))
+      ? superData.msg_states
+      : Object.create(null);
 
     const identity = {
       displayName: identityDisplayName(identitySnap),
@@ -2205,10 +3779,75 @@
 
     const zenSummary = computeZenViewSummary({ meadowTopics, allPens }, zenTopicKeys);
 
+    // Pure-frontend auto-zoning classification (zero external calls, zero Router wakeups)
+    const ZonesMod = getZonesMod();
+    const normalizedZones = ZonesMod ? ZonesMod.normalizeZoneRules(zoneRules) : [];
+    const normalizedOverrides = ZonesMod
+      ? ZonesMod.normalizeTopicZoneOverrides(topicZoneOverrides, normalizedZones)
+      : Object.create(null);
+    const resolvedActiveZoneId = ZonesMod
+      ? ZonesMod.resolveActiveZoneId(activeZoneId, normalizedZones)
+      : "all";
+    if (ZonesMod && normalizedZones.length > 0) {
+      const seenZoned = new Set();
+      const applyZoneToTopic = (tp) => {
+        if (!tp || seenZoned.has(tp)) return;
+        seenZoned.add(tp);
+        const cls = ZonesMod.classifyTopic(tp, normalizedZones, normalizedOverrides, autoZoneLocks);
+        tp.zoneId = cls.zoneId;
+        tp.zoneLabel = cls.zone ? cls.zone.name : cls.zoneId;
+        tp.zoneColor = cls.zone ? cls.zone.color : "#64748b";
+        tp.zoneManual = Boolean(cls.isManual);
+        tp.autoZoneId = cls.autoZoneId || cls.zoneId;
+        tp.autoZoneLabel = cls.autoZone ? cls.autoZone.name : tp.zoneLabel;
+      };
+      for (const tp of allPens) applyZoneToTopic(tp);
+      for (const tp of barnTopics) {
+        if (tp && tp.isToday === undefined) applyTodayToTopic(tp);
+        applyZoneToTopic(tp);
+      }
+    }
+    const zoneSummary = ZonesMod
+      ? ZonesMod.computeZoneSummary(meadowTopics, normalizedZones, resolvedActiveZoneId)
+      : {
+          activeZoneId: "all",
+          all: { id: "all", name: "全部", isAll: true, isToday: false, active: true, count: meadowTopics.length, doneCount: 0, workingCount: 0, attentionCount: 0, attentionItemCount: 0, unreadCount: 0, unreadTopicCount: 0, scheduledCount: 0, idleCount: 0, shortcut: "0" },
+          today: { id: "today", name: "今日", isAll: false, isToday: true, active: false, count: 0, doneCount: 0, workingCount: 0, attentionCount: 0, attentionItemCount: 0, unreadCount: 0, unreadTopicCount: 0, scheduledCount: 0, idleCount: 0, shortcut: "T" },
+          zones: [],
+          items: [],
+          otherZonesAlert: { attentionCount: 0, attentionItemCount: 0, workingCount: 0, unreadCount: 0, unreadTopicCount: 0, attentionZoneIds: [] },
+          visibleTopics: meadowTopics,
+        };
+    const zenZoneSummary = ZonesMod
+      ? ZonesMod.computeZoneSummary(zenSummary.visibleMeadowTopics, normalizedZones, resolvedActiveZoneId)
+      : zoneSummary;
+    const todayBarnCount = barnTopics.filter((tp) => tp && tp.isToday).length;
+    const todaySummary = {
+      date: todayDayBounds.ymd,
+      count: Number(zoneSummary?.today?.count || 0),
+      doneCount: Number(zoneSummary?.today?.doneCount || 0),
+      attentionCount: Number(zoneSummary?.today?.attentionCount || 0),
+      workingCount: Number(zoneSummary?.today?.workingCount || 0),
+      unreadCount: Number(zoneSummary?.today?.unreadCount || 0),
+      barnCount: todayBarnCount,
+      source: todayIndex ? "api" : "local",
+    };
+
+    const normalizedPinnedChars = normalizeCustomSheepPositions(pinnedCharacters);
+    for (const tp of allPens) {
+      if (tp && tp.key) {
+        tp.characterPinned = Object.prototype.hasOwnProperty.call(normalizedPinnedChars, tp.key);
+      }
+    }
     return {
       now,
+      todayDate: todayDayBounds.ymd,
+      todaySnapAvailable: Boolean(todayIndex),
+      todaySummary,
       identity,
       router,
+      msgStates,
+      sseOffline: Boolean(sseOffline),
       peers: peerData.peers,
       peersSummary: peerData.summary,
       peersEnabled: peerData.enabled,
@@ -2222,9 +3861,15 @@
       autoPennedKeys,
       autoPenIdleMs: effectiveAutoPenMs,
       customSheepPositions: normalizeCustomSheepPositions(customSheepPositions),
+      pinnedCharacters: normalizedPinnedChars,
       zenMode: Boolean(zenMode),
       zenTopicKeys: zenSummary.zenTopicKeys,
       zenSummary,
+      zones: normalizedZones,
+      topicZoneOverrides: normalizedOverrides,
+      activeZoneId: resolvedActiveZoneId,
+      zoneSummary,
+      zenZoneSummary,
       pens: activePens,
       quietPens,
       allPens,
@@ -2233,6 +3878,18 @@
       attentionCards,
       reviewCards,
       counts,
+      latestEntryNum: latestKnownEntryNum,
+      latestEntryId: latestKnownEntryId,
+      readSync: {
+        hasPerTopicReadModel,
+        lastReadEntryId: String(superData.last_read_entry_id || "").trim(),
+        topicReadFloor: rawTopicReadFloor,
+        serverTopicFloorNum,
+        latestEntryNum: latestKnownEntryNum,
+        latestEntryId: latestKnownEntryId,
+        unreadTopics: unreadTopicsCount,
+        unreadMessages: unreadMessagesCount,
+      },
       quota: extractPrimaryQuota(quotaSnap, quotaPrefs),
       tokens: extractTokenSummary(quotaSnap),
       follow: superData.follow || null,
@@ -2314,9 +3971,12 @@
     const restoredArchiveTopics = loadJsonMap(STORAGE_RESTORED_ARCHIVES);
     const meadowReleasedAt = loadJsonMap(STORAGE_MEADOW_RELEASED_AT);
     let customSheepPositions = normalizeCustomSheepPositions(loadJsonMap(STORAGE_SHEEP_POSITIONS));
+    let pinnedCharacters = normalizeCustomSheepPositions(loadJsonMap(STORAGE_PINNED_CHARACTERS));
     const zenTopicKeys = new Set(normalizeZenTopicKeys(loadJsonSet(STORAGE_ZEN_TOPICS)));
     const pendingZenAutoEnrolls = [];
     let zenAutoEnrollSeq = 0;
+    let pendingWhistleAutoJump = null;
+    let whistleAutoJumpSeq = 0;
     let zenMode = false;
     if (cfg.zenMode !== undefined) {
       zenMode = Boolean(cfg.zenMode);
@@ -2330,10 +3990,54 @@
         zenMode = false;
       }
     }
+    const initZonesMod = getZonesMod();
+    let zoneRules = initZonesMod ? initZonesMod.cloneDefaultZones() : [];
+    let topicZoneOverrides = Object.create(null);
+    let activeZoneId = "all";
+    let autoZoneLocks = new Map();
+    let lastAutoZoneLocksJson = "";
+    if (initZonesMod) {
+      try {
+        if (cfg.zoneRules !== undefined) {
+          zoneRules = initZonesMod.normalizeZoneRules(cfg.zoneRules);
+        } else if (storage) {
+          const savedRules = storage.getItem(STORAGE_ZONE_RULES);
+          if (savedRules) zoneRules = initZonesMod.normalizeZoneRules(savedRules);
+        }
+        if (cfg.topicZoneOverrides !== undefined) {
+          topicZoneOverrides = initZonesMod.normalizeTopicZoneOverrides(cfg.topicZoneOverrides, zoneRules);
+        } else if (storage) {
+          const savedOverrides = storage.getItem(STORAGE_TOPIC_ZONES);
+          if (savedOverrides) topicZoneOverrides = initZonesMod.normalizeTopicZoneOverrides(savedOverrides, zoneRules);
+        }
+        if (cfg.activeZoneId !== undefined) {
+          activeZoneId = initZonesMod.resolveActiveZoneId(cfg.activeZoneId, zoneRules);
+        } else if (storage) {
+          const savedActive = storage.getItem(STORAGE_ACTIVE_ZONE);
+          if (savedActive) activeZoneId = initZonesMod.resolveActiveZoneId(savedActive, zoneRules);
+        }
+        if (cfg.autoZoneLocks !== undefined) {
+          autoZoneLocks = initZonesMod.normalizeAutoZoneLocks(cfg.autoZoneLocks, zoneRules);
+        } else if (storage) {
+          const savedLocks = storage.getItem(STORAGE_AUTO_ZONE_LOCKS);
+          if (savedLocks) autoZoneLocks = initZonesMod.normalizeAutoZoneLocks(savedLocks, zoneRules);
+        }
+        lastAutoZoneLocksJson = JSON.stringify(initZonesMod.serializeAutoZoneLocks(autoZoneLocks));
+      } catch (_) {
+        zoneRules = initZonesMod.cloneDefaultZones();
+        topicZoneOverrides = Object.create(null);
+        activeZoneId = "all";
+        autoZoneLocks = new Map();
+        lastAutoZoneLocksJson = "";
+      }
+    }
     const unreadFinishedTopics = loadJsonSet(STORAGE_UNREAD_DONE);
     const lastReadAt = loadJsonMap(STORAGE_LAST_READ);
     const lastReadEntryId = loadJsonMap(STORAGE_LAST_READ_ENTRY);
+    const lastInteractAt = loadJsonMap(STORAGE_LAST_INTERACT);
     const peerLastRead = loadJsonMap(STORAGE_PEER_LAST_READ);
+    const optimisticTopicReadCursors = new Map();
+    let optimisticTopicReadFloor = 0;
     const peerLatestMessages = {};
     const peerPreviewFetchedAt = new Map(); // peerId -> { activeAt, todayCount, at }
     const hydratedTopicEntries = new Map(); // topicKey -> Entry[] (persisted in-memory across SSE ticks, merged chronologically)
@@ -2399,6 +4103,7 @@
       timersSnap: null,
       allTopicsSnap: null,
       allTopicsLoading: false,
+      todaySnap: null,
       peersSnap: null,
       identitySnap: null,
       config: { default_view: "topic" },
@@ -2406,7 +4111,7 @@
       lastLayoutSig: "",
     };
 
-    const lastRaw = { superSnap: "", stateSnap: "", quotaSnap: "", allTopicsSnap: "" };
+    const lastRaw = { superSnap: "", stateSnap: "", quotaSnap: "", allTopicsSnap: "", todaySnap: "" };
     const optimisticResolved = new Map(); // cardId -> expiresAtMs (15s TTL, pruned when server confirms gone)
     const STORAGE_RESOLVED_CHOICES = "collie.pasture.resolvedChoices";
     const resolvedChoices = new Map(); // cardId -> { state, text, at }
@@ -2449,6 +4154,17 @@
     let peersFetchFailedAt = 0;
     let lastAllTopicsFetchAt = 0;
     let allTopicsFetchFailedAt = 0;
+    let allTopicsRetryTimer = null;
+    let lastSuperResyncAt = 0;
+    let superResyncInFlight = false;
+    let superResyncRetryTimer = null;
+    let stopped = false;
+    let lastTodayFetchAt = 0;
+    let todayFetchFailedAt = 0;
+    let todayEtag = "";
+    let todayRefreshTimer = null;
+    let todayMidnightTimer = null;
+    let lastComputedLocalYMD = "";
 
     function activeResolvedSet() {
       if (!optimisticResolved.size) return null;
@@ -2499,6 +4215,10 @@
       if (Object.prototype.hasOwnProperty.call(customSheepPositions, k)) {
         delete customSheepPositions[k];
         saveJsonMap(STORAGE_SHEEP_POSITIONS, customSheepPositions);
+      }
+      if (Object.prototype.hasOwnProperty.call(pinnedCharacters, k)) {
+        delete pinnedCharacters[k];
+        saveJsonMap(STORAGE_PINNED_CHARACTERS, pinnedCharacters);
       }
       saveJsonSet(STORAGE_MANUAL_PEN, manualPenTopics);
       saveJsonSet(STORAGE_MANUAL_MEADOW, manualMeadowTopics);
@@ -2553,6 +4273,69 @@
       customSheepPositions = {};
       saveJsonMap(STORAGE_SHEEP_POSITIONS, customSheepPositions);
       recompute("sheep-position-reset-all");
+      return true;
+    }
+
+    function getPinnedCharacters() {
+      const copy = {};
+      for (const [k, v] of Object.entries(pinnedCharacters)) {
+        copy[k] = { x: v.x, y: v.y };
+      }
+      return copy;
+    }
+
+    function isCharacterPinned(topicKey) {
+      const k = String(topicKey || "").trim();
+      return Boolean(k && Object.prototype.hasOwnProperty.call(pinnedCharacters, k));
+    }
+
+    function pinCharacter(topicKey, pos) {
+      const k = String(topicKey || "").trim();
+      if (!k || k === "__free__") return null;
+      const norm = normalizeCustomSheepPosition(pos)
+        || (Object.prototype.hasOwnProperty.call(pinnedCharacters, k) ? pinnedCharacters[k] : null)
+        || (Object.prototype.hasOwnProperty.call(customSheepPositions, k) ? customSheepPositions[k] : null)
+        || { x: 1380, y: 1020 };
+      pinnedCharacters[k] = { x: norm.x, y: norm.y };
+      const keys = Object.keys(pinnedCharacters);
+      if (keys.length > MAX_CUSTOM_SHEEP_POSITIONS) {
+        for (const oldKey of keys.slice(0, keys.length - MAX_CUSTOM_SHEEP_POSITIONS)) {
+          delete pinnedCharacters[oldKey];
+        }
+      }
+      saveJsonMap(STORAGE_PINNED_CHARACTERS, pinnedCharacters);
+      recompute("character-pin");
+      return { x: norm.x, y: norm.y };
+    }
+
+    function unpinCharacter(topicKey) {
+      const k = String(topicKey || "").trim();
+      if (!k || !Object.prototype.hasOwnProperty.call(pinnedCharacters, k)) return false;
+      delete pinnedCharacters[k];
+      saveJsonMap(STORAGE_PINNED_CHARACTERS, pinnedCharacters);
+      recompute("character-unpin");
+      return true;
+    }
+
+    function togglePinCharacter(topicKey, pos) {
+      const k = String(topicKey || "").trim();
+      if (!k || k === "__free__") return false;
+      if (isCharacterPinned(k)) {
+        unpinCharacter(k);
+        return false;
+      }
+      pinCharacter(k, pos);
+      return true;
+    }
+
+    function renamePinnedCharacter(oldKey, newKey) {
+      const o = String(oldKey || "").trim();
+      const n = String(newKey || "").trim();
+      if (!o || !n || o === n || !Object.prototype.hasOwnProperty.call(pinnedCharacters, o)) return false;
+      pinnedCharacters[n] = pinnedCharacters[o];
+      delete pinnedCharacters[o];
+      saveJsonMap(STORAGE_PINNED_CHARACTERS, pinnedCharacters);
+      recompute("character-pin-rename");
       return true;
     }
 
@@ -2705,6 +4488,112 @@
         if (h) { addKey(h.key); addKey(h.title); }
       }
       return known;
+    }
+
+    function snapshotKnownTopicLatestMs() {
+      const latest = new Map();
+      for (const p of list(state.model?.allPens)) {
+        if (!p || !p.key || p.isFreePasture || p.isTimerOnly) continue;
+        const ts = Number(p.latestMsgMs || 0) || (Date.parse(p.latestAt || 0) || 0);
+        latest.set(p.key, ts);
+      }
+      return latest;
+    }
+
+    function serializePendingWhistleAutoJump(rec) {
+      if (!rec || rec.cancelled) return null;
+      return {
+        id: rec.id,
+        modeTab: rec.modeTab || "say",
+        createdAtMs: rec.createdAtMs,
+        expiresAtMs: rec.expiresAtMs,
+        explicitTopic: rec.explicitTopic,
+        entryId: rec.entryId,
+        rootId: rec.rootId,
+        clientMsgId: rec.clientMsgId,
+        workerName: rec.workerName,
+        resolvedTopicKey: rec.resolvedTopicKey || "",
+      };
+    }
+
+    function registerWhistleAutoJump(opts) {
+      const cfg = (opts && typeof opts === "object") ? opts : {};
+      const nowMs = nowFn();
+      const elapsedMs = Number.isFinite(Number(cfg.elapsedMs)) && Number(cfg.elapsedMs) >= 0
+        ? Math.min(60_000, Number(cfg.elapsedMs))
+        : 0;
+      const createdAtMs = Number.isFinite(Number(cfg.createdAtMs))
+        ? Number(cfg.createdAtMs)
+        : (nowMs - elapsedMs);
+      const ttlMs = Number.isFinite(Number(cfg.ttlMs)) && Number(cfg.ttlMs) > 0
+        ? Number(cfg.ttlMs)
+        : WHISTLE_AUTO_JUMP_TTL_MS;
+      const hints = extractTopicCreationHints(cfg);
+      const knownTopicKeys = cfg.knownTopicKeys instanceof Set
+        ? new Set(cfg.knownTopicKeys)
+        : (Array.isArray(cfg.knownTopicKeys) ? new Set(cfg.knownTopicKeys.map(normalizeZenTopicKey).filter(Boolean)) : snapshotKnownTopicKeys());
+      const knownTopicLatestMs = cfg.knownTopicLatestMs instanceof Map
+        ? new Map(cfg.knownTopicLatestMs)
+        : snapshotKnownTopicLatestMs();
+
+      if (pendingWhistleAutoJump) {
+        pendingWhistleAutoJump.cancelled = true;
+      }
+
+      const record = {
+        id: `whistle_jump_${++whistleAutoJumpSeq}`,
+        modeTab: String(cfg.modeTab || "say"),
+        createdAtMs,
+        expiresAtMs: Math.max(createdAtMs, nowMs) + ttlMs,
+        explicitTopic: hints.explicitTopic,
+        entryId: hints.entryId,
+        rootId: hints.rootId,
+        clientMsgId: hints.clientMsgId,
+        workerName: hints.workerName,
+        textFingerprint: hints.textFingerprint,
+        knownTopicKeys,
+        knownTopicLatestMs,
+        resolvedTopicKey: "",
+        cancelled: false,
+      };
+
+      const hitKey = resolvePendingWhistleAutoJump(record, state.superSnap, state.model, nowMs);
+      if (hitKey && hasResolvableTopicInModel(state.model, hitKey)) {
+        record.resolvedTopicKey = hitKey;
+      }
+
+      pendingWhistleAutoJump = record;
+      return serializePendingWhistleAutoJump(record);
+    }
+
+    function cancelWhistleAutoJump(_reason) {
+      if (!pendingWhistleAutoJump) return false;
+      pendingWhistleAutoJump.cancelled = true;
+      pendingWhistleAutoJump = null;
+      return true;
+    }
+
+    function getPendingWhistleAutoJump() {
+      if (!pendingWhistleAutoJump || pendingWhistleAutoJump.cancelled) {
+        pendingWhistleAutoJump = null;
+        return null;
+      }
+      const nowMs = nowFn();
+      if (pendingWhistleAutoJump.expiresAtMs && nowMs > pendingWhistleAutoJump.expiresAtMs) {
+        pendingWhistleAutoJump.cancelled = true;
+        pendingWhistleAutoJump = null;
+        return null;
+      }
+      return serializePendingWhistleAutoJump(pendingWhistleAutoJump);
+    }
+
+    function consumePendingWhistleAutoJump(trackingId) {
+      const cur = getPendingWhistleAutoJump();
+      if (!cur) return null;
+      if (trackingId && cur.id !== trackingId) return null;
+      if (pendingWhistleAutoJump) pendingWhistleAutoJump.cancelled = true;
+      pendingWhistleAutoJump = null;
+      return cur;
     }
 
     function registerZenTopicCreation(opts) {
@@ -2868,6 +4757,117 @@
       return setZenMode(!zenMode);
     }
 
+    function getZoneRules() {
+      const zm = getZonesMod();
+      return zm ? zm.normalizeZoneRules(zoneRules) : [];
+    }
+
+    function setZoneRules(nextRules) {
+      const zm = getZonesMod();
+      if (!zm) return [];
+      const normalized = zm.normalizeZoneRules(nextRules);
+      zoneRules = normalized;
+      topicZoneOverrides = zm.normalizeTopicZoneOverrides(topicZoneOverrides, zoneRules);
+      activeZoneId = zm.resolveActiveZoneId(activeZoneId, zoneRules);
+      autoZoneLocks.clear();
+      lastAutoZoneLocksJson = "{}";
+      try {
+        if (storage) {
+          storage.setItem(STORAGE_ZONE_RULES, JSON.stringify(zm.exportZoneRulesEnvelope(zoneRules)));
+          storage.setItem(STORAGE_TOPIC_ZONES, JSON.stringify(topicZoneOverrides));
+          storage.setItem(STORAGE_ACTIVE_ZONE, activeZoneId);
+          storage.setItem(STORAGE_AUTO_ZONE_LOCKS, "{}");
+        }
+      } catch (_) {}
+      recompute("zone-rules");
+      return getZoneRules();
+    }
+
+    function resetZoneRules() {
+      const zm = getZonesMod();
+      if (!zm) return [];
+      return setZoneRules(zm.cloneDefaultZones());
+    }
+
+    function getActiveZoneId() {
+      const zm = getZonesMod();
+      return zm ? zm.resolveActiveZoneId(activeZoneId, zoneRules) : "all";
+    }
+
+    function setActiveZoneId(nextId) {
+      const zm = getZonesMod();
+      const resolved = zm ? zm.resolveActiveZoneId(nextId, zoneRules) : "all";
+      if (resolved === activeZoneId) return activeZoneId;
+      activeZoneId = resolved;
+      try {
+        if (storage) storage.setItem(STORAGE_ACTIVE_ZONE, activeZoneId);
+      } catch (_) {}
+      recompute("zone-switch");
+      return activeZoneId;
+    }
+
+    function getTopicZoneOverrides() {
+      const out = {};
+      for (const [k, v] of Object.entries(topicZoneOverrides)) out[k] = v;
+      return out;
+    }
+
+    function getTopicZoneOverride(topicKey) {
+      const k = String(topicKey || "").trim();
+      if (!k || !Object.prototype.hasOwnProperty.call(topicZoneOverrides, k)) return "";
+      return String(topicZoneOverrides[k] || "");
+    }
+
+    function setTopicZoneOverride(topicKey, zoneId) {
+      const zm = getZonesMod();
+      const k = String(topicKey || "").trim();
+      if (!zm || !k || k === "__free__" || k === "__proto__" || k === "constructor" || k === "prototype") return "";
+      const raw = String(zoneId || "").trim().toLowerCase();
+      if (!raw || raw === "auto" || raw === "__auto__" || raw === "all") {
+        if (!Object.prototype.hasOwnProperty.call(topicZoneOverrides, k)) return "";
+        delete topicZoneOverrides[k];
+        try {
+          if (storage) storage.setItem(STORAGE_TOPIC_ZONES, JSON.stringify(topicZoneOverrides));
+        } catch (_) {}
+        recompute("topic-zone-override");
+        return "";
+      }
+      const valid = zoneRules.find((z) => z && z.id === raw);
+      if (!valid) return getTopicZoneOverride(k);
+      if (topicZoneOverrides[k] === valid.id) return valid.id;
+      topicZoneOverrides[k] = valid.id;
+      topicZoneOverrides = zm.normalizeTopicZoneOverrides(topicZoneOverrides, zoneRules);
+      try {
+        if (storage) storage.setItem(STORAGE_TOPIC_ZONES, JSON.stringify(topicZoneOverrides));
+      } catch (_) {}
+      recompute("topic-zone-override");
+      return valid.id;
+    }
+
+    function clearAllTopicZoneOverrides() {
+      if (!Object.keys(topicZoneOverrides).length) return false;
+      topicZoneOverrides = Object.create(null);
+      try {
+        if (storage) storage.setItem(STORAGE_TOPIC_ZONES, JSON.stringify(topicZoneOverrides));
+      } catch (_) {}
+      recompute("topic-zone-clear-all");
+      return true;
+    }
+
+    function renameTopicZoneOverride(fromKey, toKey) {
+      const from = String(fromKey || "").trim();
+      const to = String(toKey || "").trim();
+      if (!from || !to || from === to || to === "__proto__" || to === "constructor" || to === "prototype") return false;
+      if (!Object.prototype.hasOwnProperty.call(topicZoneOverrides, from)) return false;
+      topicZoneOverrides[to] = topicZoneOverrides[from];
+      delete topicZoneOverrides[from];
+      try {
+        if (storage) storage.setItem(STORAGE_TOPIC_ZONES, JSON.stringify(topicZoneOverrides));
+      } catch (_) {}
+      recompute("topic-zone-rename");
+      return true;
+    }
+
     function markTopicRead(topicKey, explicitReadMs, opts) {
       const k = String(topicKey || "").trim();
       if (!k) return false;
@@ -2901,12 +4901,117 @@
 
       lastReadAt[k] = targetTs;
       if (targetEn > prevEn) lastReadEntryId[k] = targetEn;
+      if (targetEn > 0) {
+        const optKeys = [
+          cleanTopicReadKey(k),
+          cleanTopicReadKey(existingPen?.title),
+          cleanTopicReadKey(existingPen?.rootId),
+        ].filter(Boolean);
+        for (const ok of optKeys) {
+          if (targetEn > (optimisticTopicReadCursors.get(ok) || 0)) {
+            optimisticTopicReadCursors.set(ok, targetEn);
+          }
+        }
+      }
       unreadFinishedTopics.delete(k);
       saveJsonMap(STORAGE_LAST_READ, lastReadAt);
       saveJsonMap(STORAGE_LAST_READ_ENTRY, lastReadEntryId);
       saveJsonSet(STORAGE_UNREAD_DONE, unreadFinishedTopics);
       recompute("mark-read");
       return true;
+    }
+
+    /**
+     * Record a real conversation/interaction timestamp for a topic (user reply, decision pick/reply,
+     * spawn/resume, or direct Agent answer/follow-up).
+     * Strictly NEVER called on drawer open/close/switch or mark-read.
+     */
+    function recordTopicInteraction(topicKey, explicitAtMs) {
+      const k = String(topicKey || "").trim();
+      if (!k || k === "__proto__" || k === "constructor" || k === "prototype") return false;
+      const nowMs = nowFn();
+      const prevTs = Number(lastInteractAt[k] || 0) || 0;
+      const candidate = Number.isFinite(Number(explicitAtMs)) && Number(explicitAtMs) > 0
+        ? Number(explicitAtMs)
+        : nowMs;
+      const targetTs = Math.max(prevTs, candidate);
+      if (targetTs <= prevTs) return false;
+      lastInteractAt[k] = targetTs;
+      saveJsonMap(STORAGE_LAST_INTERACT, lastInteractAt);
+      recompute("topic-interaction");
+      return true;
+    }
+
+    function renameTopicInteraction(fromKey, toKey) {
+      const from = String(fromKey || "").trim();
+      const to = String(toKey || "").trim();
+      if (!from || !to || from === to || to === "__proto__" || to === "constructor" || to === "prototype") return false;
+      if (!Object.prototype.hasOwnProperty.call(lastInteractAt, from)) return false;
+      const prevFrom = Number(lastInteractAt[from] || 0) || 0;
+      const prevTo = Number(lastInteractAt[to] || 0) || 0;
+      lastInteractAt[to] = Math.max(prevFrom, prevTo);
+      delete lastInteractAt[from];
+      saveJsonMap(STORAGE_LAST_INTERACT, lastInteractAt);
+      recompute("topic-interaction-rename");
+      return true;
+    }
+
+    function markAllTopicsRead(opts) {
+      const cfg = (opts && typeof opts === "object") ? opts : {};
+      const nowMs = nowFn();
+      const targetTs = Math.max(nowMs, Number(cfg.readMs || 0));
+      let targetEn = Math.max(
+        entryIdNum(cfg.entryId || cfg.entry_id || cfg.entryNum),
+        Number(state.model?.latestEntryNum || 0),
+        entryIdNum(state.superSnap?.last_read_entry_id),
+        entryIdNum(state.superSnap?.topic_read_floor)
+      );
+      const pens = Array.isArray(state.model?.allPens) ? state.model.allPens : [];
+      const barnList = Array.isArray(state.model?.barnTopics) ? state.model.barnTopics : [];
+      let clearedCount = 0;
+      let changed = false;
+
+      const touchPen = (p) => {
+        if (!p || !p.key) return;
+        const k = String(p.key).trim();
+        if (!k) return;
+        if (p.hasUnread) clearedCount += 1;
+        const penLatestMs = Number(p.latestMsgMs || 0) || (p.latestAt ? (Date.parse(p.latestAt) || 0) : 0);
+        const penEn = Math.max(Number(p.maxEntryNum || 0), targetEn);
+        if (penEn > targetEn) targetEn = penEn;
+        const nextTs = Math.max(Number(lastReadAt[k] || 0), targetTs, penLatestMs);
+        if (nextTs > Number(lastReadAt[k] || 0)) {
+          lastReadAt[k] = nextTs;
+          changed = true;
+        }
+        if (penEn > entryIdNum(lastReadEntryId[k])) {
+          lastReadEntryId[k] = penEn;
+          changed = true;
+        }
+      };
+      for (const p of pens) touchPen(p);
+      for (const p of barnList) touchPen(p);
+
+      if (unreadFinishedTopics.size > 0) {
+        unreadFinishedTopics.clear();
+        changed = true;
+      }
+      if (targetEn > optimisticTopicReadFloor) {
+        optimisticTopicReadFloor = targetEn;
+        changed = true;
+      }
+      if (changed) {
+        saveJsonMap(STORAGE_LAST_READ, lastReadAt);
+        saveJsonMap(STORAGE_LAST_READ_ENTRY, lastReadEntryId);
+        saveJsonSet(STORAGE_UNREAD_DONE, unreadFinishedTopics);
+        recompute("mark-all-read");
+      }
+      return {
+        changed,
+        clearedCount,
+        entryNum: targetEn,
+        entryId: targetEn > 0 ? `e${targetEn}` : "",
+      };
     }
 
     function recordHydratedEntries(entries) {
@@ -3063,8 +5168,12 @@
         autoPenIdleMs,
         unreadFinishedTopics: Array.from(unreadFinishedTopics),
         lastReadAt: { ...lastReadAt },
+        lastInteractAt: { ...lastInteractAt },
         zenMode,
         zenTopicKeys: Array.from(zenTopicKeys),
+        activeZoneId,
+        zoneRules: getZoneRules(),
+        topicZoneOverrides: getTopicZoneOverrides(),
       };
     }
 
@@ -3093,21 +5202,21 @@
 
     function layoutSignature(m) {
       if (!m) return "";
-      const pSig = m.pens.map(p => `${p.key}:${p.state}:${p.agents.length}:${p.attentionTotal}:${p.hasWaitingTimer ? 1 : 0}:${p.timerCount || 0}:${p.pinned ? 1 : 0}:${p.hasUnread ? 1 : 0}:${p.unreadCount || 0}`).join("|");
+      const pSig = m.pens.map(p => `${p.key}:${p.state}:${p.zoneId || ""}:${p.isToday ? 1 : 0}:${p.agents.length}:${p.attentionTotal}:${p.hasWaitingTimer ? 1 : 0}:${p.timerCount || 0}:${p.pinned ? 1 : 0}:${p.hasUnread ? 1 : 0}:${p.unreadCount || 0}`).join("|");
       const mSig = m.machines.map(x => `${x.id}:${x.online ? 1 : 0}`).join("|");
       const peerSig = list(m.peers).map(p => `${p.id}:${p.online ? 1 : 0}:${p.status}`).join("|");
       const posSig = Object.entries(m.customSheepPositions || {}).sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}:${v.x},${v.y}`).join("|");
       const zenSig = `${m.zenMode ? 1 : 0}:${list(m.zenTopicKeys).join(",")}`;
-      return pSig + "#" + mSig + "#" + peerSig + "#" + posSig + "#" + zenSig;
+      const zoneSig = `${m.activeZoneId || "all"}:${m.todayDate || ""}:${list(m.zones).map(z => z.id).join(",")}`;
+      return pSig + "#" + mSig + "#" + peerSig + "#" + posSig + "#" + zenSig + "#" + zoneSig;
     }
 
     function recompute(reason) {
       const nowMs = nowFn();
       const mainReadCursorId = readMainReadCursorId();
-      const mainReadNum = Math.max(
-        entryIdNum(state.superSnap?.last_read_entry_id),
-        entryIdNum(mainReadCursorId)
-      );
+      if (state.superSnap && global && global.ColliePastureActions && typeof global.ColliePastureActions.syncKnownReadCursors === "function") {
+        global.ColliePastureActions.syncKnownReadCursors(state.superSnap);
+      }
       let model = computePastureModel({
         superSnap: state.superSnap,
         stateSnap: state.stateSnap,
@@ -3115,6 +5224,7 @@
         quotaPrefs,
         timersSnap: state.timersSnap,
         allTopicsSnap: state.allTopicsSnap,
+        todaySnap: state.todaySnap,
         identitySnap: state.identitySnap,
         peersSnap: state.peersSnap,
         peerLastRead,
@@ -3125,20 +5235,41 @@
         restoredArchiveTopics,
         meadowReleasedAt,
         customSheepPositions,
+        pinnedCharacters,
         autoPenIdleMs,
         openTopicKey,
         hideDrawerActivity,
         zenMode,
         zenTopicKeys,
+        zoneRules,
+        topicZoneOverrides,
+        activeZoneId,
+        autoZoneLocks,
         lastReadAt,
         lastReadEntryId,
+        lastInteractAt,
         mainReadCursorId,
+        optimisticTopicReadCursors,
+        optimisticTopicReadFloor,
         unreadFinishedTopics,
         hydratedTopicEntries,
         hydratedEntriesById,
         initialBaselineMs,
+        sseOffline: Boolean(state.everConnected && !state.connected),
         nowMs,
       });
+
+      // Persist sticky auto-zone locks when newly acquired or updated
+      const persistZonesMod = getZonesMod();
+      if (storage && persistZonesMod && typeof persistZonesMod.serializeAutoZoneLocks === "function") {
+        try {
+          const nextLocksJson = JSON.stringify(persistZonesMod.serializeAutoZoneLocks(autoZoneLocks));
+          if (nextLocksJson !== lastAutoZoneLocksJson) {
+            lastAutoZoneLocksJson = nextLocksJson;
+            storage.setItem(STORAGE_AUTO_ZONE_LOCKS, nextLocksJson);
+          }
+        } catch (_) {}
+      }
 
       // Auto-release from manualPenTopics when a topic re-enters working/attention;
       // record idle start timestamp on working->idle so configurable auto-pen counts from stop time;
@@ -3195,7 +5326,8 @@
 
       for (const tp of model.allPens) {
         if (!tp || !tp.key || tp.isFreePasture) continue;
-        if (mainReadNum > 0 && tp.maxEntryNum > 0 && tp.maxEntryNum <= mainReadNum) {
+        const tpServerReadNum = Number(tp.serverReadNum || 0);
+        if (tpServerReadNum > 0 && tp.maxEntryNum > 0 && tp.maxEntryNum <= tpServerReadNum) {
           if (unreadFinishedTopics.delete(tp.key)) unreadDirty = true;
         }
         const prevSt = prevStatesByKey.get(tp.key);
@@ -3253,6 +5385,7 @@
           quotaPrefs,
           timersSnap: state.timersSnap,
           allTopicsSnap: state.allTopicsSnap,
+          todaySnap: state.todaySnap,
           identitySnap: state.identitySnap,
           peersSnap: state.peersSnap,
           peerLastRead,
@@ -3268,9 +5401,16 @@
           hideDrawerActivity,
           zenMode,
           zenTopicKeys,
+          zoneRules,
+          topicZoneOverrides,
+          activeZoneId,
+          autoZoneLocks,
           lastReadAt,
           lastReadEntryId,
+          lastInteractAt,
           mainReadCursorId,
+          optimisticTopicReadCursors,
+          optimisticTopicReadFloor,
           unreadFinishedTopics,
           hydratedTopicEntries,
           hydratedEntriesById,
@@ -3279,10 +5419,26 @@
         });
       }
 
+      if (pendingWhistleAutoJump) {
+        if (
+          pendingWhistleAutoJump.cancelled
+          || (pendingWhistleAutoJump.expiresAtMs && nowMs > pendingWhistleAutoJump.expiresAtMs)
+        ) {
+          pendingWhistleAutoJump.cancelled = true;
+          pendingWhistleAutoJump = null;
+        } else {
+          const hitKey = resolvePendingWhistleAutoJump(pendingWhistleAutoJump, state.superSnap, model, nowMs);
+          if (hitKey && hasResolvableTopicInModel(model, hitKey)) {
+            pendingWhistleAutoJump.resolvedTopicKey = hitKey;
+          }
+        }
+      }
+
       const sig = layoutSignature(model);
       const terrainDirty = sig !== state.lastLayoutSig;
       state.lastLayoutSig = sig;
       state.model = model;
+      if (model && model.todayDate) lastComputedLocalYMD = model.todayDate;
       for (const fn of listeners) {
         try { fn({ state, model, terrainDirty, reason }); } catch (err) { console.error(err); }
       }
@@ -3378,7 +5534,151 @@
       if (changed) recompute("peer-previews");
     }
 
+    async function loadTodayView(force) {
+      if (typeof fetch !== "function") return;
+      const now = Date.now();
+      if (!force && todayFetchFailedAt && (now - todayFetchFailedAt) < 30000) return;
+      if (!force && lastTodayFetchAt && (now - lastTodayFetchAt) < 2500) return;
+      lastTodayFetchAt = now;
+      const zm = getZonesMod();
+      const localYMD = zm ? zm.formatLocalYMD(nowFn()) : "";
+      const extraHeaders = { Accept: "application/json" };
+      if (!force && todayEtag && state.todaySnap && (!state.todaySnap.date || state.todaySnap.date === localYMD)) {
+        extraHeaders["If-None-Match"] = todayEtag;
+      }
+      try {
+        const res = await fetch("../../api/super/today", {
+          method: "GET",
+          credentials: "same-origin",
+          mode: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+          headers: extraHeaders,
+        });
+        if (res.status === 304) {
+          todayFetchFailedAt = 0;
+          return;
+        }
+        if (!res.ok) {
+          if (res.status === 404 || res.status === 403 || res.status === 401) {
+            todayFetchFailedAt = Date.now();
+          }
+          return;
+        }
+        const nextEtag = (res.headers && typeof res.headers.get === "function")
+          ? String(res.headers.get("etag") || "").trim()
+          : "";
+        const data = await res.json();
+        if (!data || typeof data !== "object" || (!Array.isArray(data.recent) && !Array.isArray(data.done))) {
+          return;
+        }
+        if (nextEtag) todayEtag = nextEtag;
+        todayFetchFailedAt = 0;
+        const fp = JSON.stringify(data);
+        if (fp !== lastRaw.todaySnap) {
+          lastRaw.todaySnap = fp;
+          state.todaySnap = data;
+          recompute("today");
+        }
+      } catch (_) {
+        todayFetchFailedAt = Date.now();
+      }
+    }
+
+    function scheduleTodayRefresh() {
+      if (todayRefreshTimer) return;
+      todayRefreshTimer = setTimeout(() => {
+        todayRefreshTimer = null;
+        if (typeof document !== "undefined" && document.hidden) return;
+        loadTodayView(false);
+      }, 900);
+    }
+
+    function scheduleTodayMidnightRefresh() {
+      if (todayMidnightTimer) {
+        clearTimeout(todayMidnightTimer);
+        todayMidnightTimer = null;
+      }
+      const zm = getZonesMod();
+      if (!zm) return;
+      const nowMs = nowFn();
+      const bounds = zm.getLocalDayBounds(nowMs);
+      const waitMs = Math.max(1000, Math.min((bounds.endMs - nowMs) + 2000, 24 * 60 * 60 * 1000 + 5000));
+      todayMidnightTimer = setTimeout(() => {
+        todayMidnightTimer = null;
+        todayEtag = "";
+        const curYMD = zm.formatLocalYMD(nowFn());
+        if (state.todaySnap && state.todaySnap.date && state.todaySnap.date !== curYMD) {
+          state.todaySnap = null;
+          lastRaw.todaySnap = "";
+        }
+        recompute("today-midnight");
+        if (typeof document === "undefined" || !document.hidden) {
+          loadTodayView(true);
+        }
+        scheduleTodayMidnightRefresh();
+      }, waitMs);
+    }
+
+    function scheduleSuperResyncRetry(delayMs) {
+      if (stopped || superResyncRetryTimer) return;
+      const wait = Math.max(1000, Number(delayMs) || 3200);
+      superResyncRetryTimer = setTimeout(() => {
+        superResyncRetryTimer = null;
+        if (stopped) return;
+        if (hasIncompleteSuperSections(state.superSnap)) {
+          void resyncFullSuperSnapshot({ force: true });
+        }
+      }, wait);
+      if (superResyncRetryTimer && typeof superResyncRetryTimer.unref === "function") {
+        superResyncRetryTimer.unref();
+      }
+    }
+
+    async function resyncFullSuperSnapshot(opts) {
+      if (stopped || typeof fetch !== "function") return;
+      const force = Boolean(opts && opts.force);
+      const now = Date.now();
+      if (superResyncInFlight) {
+        scheduleSuperResyncRetry(3200);
+        return;
+      }
+      if (!force && lastSuperResyncAt && (now - lastSuperResyncAt) < 3000) {
+        scheduleSuperResyncRetry(3200 - (now - lastSuperResyncAt));
+        return;
+      }
+      superResyncInFlight = true;
+      lastSuperResyncAt = now;
+      if (superResyncRetryTimer) {
+        clearTimeout(superResyncRetryTimer);
+        superResyncRetryTimer = null;
+      }
+      try {
+        const data = await fetchJson("../../api/super");
+        if (stopped) return;
+        if (data && typeof data === "object" && !Array.isArray(data)) {
+          lastRaw.superSnap = "";
+          const mergeMeta = { needsFullResync: false };
+          state.superSnap = mergeSuperSnapshot(state.superSnap, data, mergeMeta);
+          recompute("super-resync");
+          if (mergeMeta.needsFullResync || hasIncompleteSuperSections(state.superSnap)) {
+            scheduleSuperResyncRetry(4000);
+          }
+        } else if (hasIncompleteSuperSections(state.superSnap)) {
+          scheduleSuperResyncRetry(4000);
+        }
+      } catch (_) {
+        // Transient failure; retry automatically while snapshot remains incomplete.
+        if (hasIncompleteSuperSections(state.superSnap)) {
+          scheduleSuperResyncRetry(3500);
+        }
+      } finally {
+        superResyncInFlight = false;
+      }
+    }
+
     async function loadAllTopics(force) {
+      if (stopped) return;
       const now = Date.now();
       if (!force && allTopicsFetchFailedAt && (now - allTopicsFetchFailedAt) < 30000) return;
       if (!force && lastAllTopicsFetchAt && (now - lastAllTopicsFetchAt) < 30000) return;
@@ -3386,11 +5686,23 @@
       state.allTopicsLoading = true;
       try {
         const data = await fetchJson("../../api/super/topics?limit=1000");
-        const norm = (data && typeof data === "object" && Array.isArray(data.topics))
-          ? { topics: data.topics }
-          : { topics: [] };
+        if (stopped) return;
+        if (!data || typeof data !== "object" || !Array.isArray(data.topics)) {
+          state.allTopicsLoading = false;
+          allTopicsFetchFailedAt = Date.now();
+          if (!state.allTopicsSnap && !allTopicsRetryTimer) {
+            allTopicsRetryTimer = setTimeout(() => {
+              allTopicsRetryTimer = null;
+              if (!stopped && !state.allTopicsSnap) void loadAllTopics(true);
+            }, 30500);
+            if (allTopicsRetryTimer && typeof allTopicsRetryTimer.unref === "function") allTopicsRetryTimer.unref();
+          }
+          return;
+        }
+        const norm = { topics: data.topics };
         const fp = JSON.stringify(norm);
         allTopicsFetchFailedAt = 0;
+        if (allTopicsRetryTimer) { clearTimeout(allTopicsRetryTimer); allTopicsRetryTimer = null; }
         state.allTopicsLoading = false;
         if (fp !== lastRaw.allTopicsSnap) {
           lastRaw.allTopicsSnap = fp;
@@ -3400,6 +5712,13 @@
       } catch (err) {
         state.allTopicsLoading = false;
         allTopicsFetchFailedAt = Date.now();
+        if (!stopped && !state.allTopicsSnap && !allTopicsRetryTimer) {
+          allTopicsRetryTimer = setTimeout(() => {
+            allTopicsRetryTimer = null;
+            if (!stopped && !state.allTopicsSnap) void loadAllTopics(true);
+          }, 30500);
+          if (allTopicsRetryTimer && typeof allTopicsRetryTimer.unref === "function") allTopicsRetryTimer.unref();
+        }
       }
     }
 
@@ -3440,9 +5759,13 @@
         state.authError = null;
         state.latencyMs = Math.max(1, Math.round(performance.now() - t0));
         recompute("sse-open");
+        if (hasIncompleteSuperSections(state.superSnap)) {
+          void resyncFullSuperSnapshot({ force: true });
+        }
         loadIdentity(false);
         loadTimers();
         loadAllTopics(false);
+        loadTodayView(false);
         loadPeers(false);
       });
 
@@ -3462,9 +5785,20 @@
           lastRaw[key] = rawStr;
           const prevTimers = state.superSnap?.timers_count;
           const prevPeersSum = state.superSnap?.peers_summary ? JSON.stringify(state.superSnap.peers_summary) : "";
-          state[key] = JSON.parse(rawStr);
+          const parsed = JSON.parse(rawStr);
+          let needSuperResync = false;
+          if (key === "superSnap") {
+            const mergeMeta = { needsFullResync: false };
+            state.superSnap = mergeSuperSnapshot(state.superSnap, parsed, mergeMeta);
+            needSuperResync = Boolean(mergeMeta.needsFullResync);
+          } else {
+            state[key] = parsed;
+          }
           recompute(key);
           if (key === "superSnap") {
+            if (needSuperResync) {
+              resyncFullSuperSnapshot();
+            }
             if (state.superSnap?.timers_count !== prevTimers || (!state.timersSnap && (state.superSnap?.timers_count || 0) > 0)) {
               loadTimers();
             }
@@ -3472,6 +5806,7 @@
             if (nextPeersSum !== prevPeersSum) {
               loadPeers(true);
             }
+            scheduleTodayRefresh();
           }
         } catch (_) { /* malformed frame */ }
       };
@@ -3517,18 +5852,42 @@
       connect();
       loadIdentity(true);
       loadAllTopics(false);
+      loadTodayView(false);
       loadPeers(true);
+      scheduleTodayMidnightRefresh();
       peersTimer = setInterval(() => {
         if (!document.hidden) loadPeers(false);
       }, 30000);
       autoPenTimer = setInterval(() => {
-        if (!document.hidden && autoPenIdleMs > 0) recompute("auto-pen-tick");
+        if (document.hidden) return;
+        const zm = getZonesMod();
+        const curYMD = zm ? zm.formatLocalYMD(nowFn()) : "";
+        if (curYMD && lastComputedLocalYMD && curYMD !== lastComputedLocalYMD) {
+          todayEtag = "";
+          state.todaySnap = null;
+          lastRaw.todaySnap = "";
+          recompute("today-rollover");
+          loadTodayView(true);
+          scheduleTodayMidnightRefresh();
+          return;
+        }
+        if (autoPenIdleMs > 0) recompute("auto-pen-tick");
       }, 30000);
       if (typeof document !== "undefined") {
         document.addEventListener("visibilitychange", () => {
           if (!document.hidden) {
+            const zm = getZonesMod();
+            const curYMD = zm ? zm.formatLocalYMD(nowFn()) : "";
+            const dayRolled = Boolean(curYMD && lastComputedLocalYMD && curYMD !== lastComputedLocalYMD);
+            if (dayRolled) {
+              todayEtag = "";
+              state.todaySnap = null;
+              lastRaw.todaySnap = "";
+              scheduleTodayMidnightRefresh();
+            }
             loadIdentity(false);
             loadAllTopics(false);
+            loadTodayView(dayRolled);
             loadPeers(false);
             recompute("visibility");
           }
@@ -3536,7 +5895,7 @@
       }
       if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
         window.addEventListener("storage", (ev) => {
-          if (ev && (ev.key === MAIN_READ_CURSOR_KEY || ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === STORAGE_AUTO_PEN_UNIT || ev.key === STORAGE_QUOTA_PREFS || ev.key === STORAGE_SHEEP_POSITIONS || ev.key === STORAGE_ZEN_TOPICS || ev.key === STORAGE_ZEN_MODE || ev.key === null)) {
+          if (ev && (ev.key === MAIN_READ_CURSOR_KEY || ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === STORAGE_AUTO_PEN_UNIT || ev.key === STORAGE_QUOTA_PREFS || ev.key === STORAGE_SHEEP_POSITIONS || ev.key === STORAGE_PINNED_CHARACTERS || ev.key === STORAGE_ZEN_TOPICS || ev.key === STORAGE_ZEN_MODE || ev.key === STORAGE_ZONE_RULES || ev.key === STORAGE_TOPIC_ZONES || ev.key === STORAGE_ACTIVE_ZONE || ev.key === STORAGE_AUTO_ZONE_LOCKS || ev.key === null)) {
             if ((ev.key === STORAGE_AUTO_PEN_IDLE_MS || ev.key === null) && storage) {
               autoPenIdleMs = normalizeAutoPenIdleMs(storage.getItem(STORAGE_AUTO_PEN_IDLE_MS));
             }
@@ -3555,6 +5914,9 @@
             if ((ev.key === STORAGE_SHEEP_POSITIONS || ev.key === null) && storage) {
               customSheepPositions = normalizeCustomSheepPositions(loadJsonMap(STORAGE_SHEEP_POSITIONS));
             }
+            if ((ev.key === STORAGE_PINNED_CHARACTERS || ev.key === null) && storage) {
+              pinnedCharacters = normalizeCustomSheepPositions(loadJsonMap(STORAGE_PINNED_CHARACTERS));
+            }
             if ((ev.key === STORAGE_ZEN_TOPICS || ev.key === null) && storage) {
               const nextZenKeys = normalizeZenTopicKeys(loadJsonSet(STORAGE_ZEN_TOPICS));
               zenTopicKeys.clear();
@@ -3564,6 +5926,25 @@
               const savedZen = storage.getItem(STORAGE_ZEN_MODE);
               zenMode = savedZen === "1" || savedZen === "true";
             }
+            const zm = getZonesMod();
+            if (zm && storage) {
+              if (ev.key === STORAGE_ZONE_RULES || ev.key === null) {
+                const rawRules = storage.getItem(STORAGE_ZONE_RULES);
+                zoneRules = rawRules ? zm.normalizeZoneRules(rawRules) : zm.cloneDefaultZones();
+              }
+              if (ev.key === STORAGE_TOPIC_ZONES || ev.key === STORAGE_ZONE_RULES || ev.key === null) {
+                const rawOv = storage.getItem(STORAGE_TOPIC_ZONES);
+                topicZoneOverrides = rawOv ? zm.normalizeTopicZoneOverrides(rawOv, zoneRules) : Object.create(null);
+              }
+              if (ev.key === STORAGE_ACTIVE_ZONE || ev.key === STORAGE_ZONE_RULES || ev.key === null) {
+                activeZoneId = zm.resolveActiveZoneId(storage.getItem(STORAGE_ACTIVE_ZONE), zoneRules);
+              }
+              if (ev.key === STORAGE_AUTO_ZONE_LOCKS || ev.key === STORAGE_ZONE_RULES || ev.key === null) {
+                const rawLocks = storage.getItem(STORAGE_AUTO_ZONE_LOCKS);
+                autoZoneLocks = rawLocks ? zm.normalizeAutoZoneLocks(rawLocks, zoneRules) : new Map();
+                lastAutoZoneLocksJson = JSON.stringify(zm.serializeAutoZoneLocks(autoZoneLocks));
+              }
+            }
             recompute("main-read-cursor");
           }
         });
@@ -3571,9 +5952,14 @@
     }
 
     function stop() {
+      stopped = true;
       if (es) es.close();
       if (autoPenTimer) clearInterval(autoPenTimer);
       if (peersTimer) clearInterval(peersTimer);
+      if (todayRefreshTimer) { clearTimeout(todayRefreshTimer); todayRefreshTimer = null; }
+      if (todayMidnightTimer) { clearTimeout(todayMidnightTimer); todayMidnightTimer = null; }
+      if (superResyncRetryTimer) { clearTimeout(superResyncRetryTimer); superResyncRetryTimer = null; }
+      if (allTopicsRetryTimer) { clearTimeout(allTopicsRetryTimer); allTopicsRetryTimer = null; }
     }
 
     return {
@@ -3583,6 +5969,7 @@
       stop,
       loadTimers,
       loadAllTopics,
+      loadTodayView,
       loadIdentity,
       loadPeers,
       markPeerRead,
@@ -3597,6 +5984,12 @@
       setCustomSheepPosition,
       clearCustomSheepPosition,
       clearAllCustomSheepPositions,
+      getPinnedCharacters,
+      isCharacterPinned,
+      pinCharacter,
+      unpinCharacter,
+      togglePinCharacter,
+      renamePinnedCharacter,
       getQuotaPrefs,
       setQuotaPrefs,
       getAutoPenIdleMs,
@@ -3614,12 +6007,30 @@
       clearZenTopics,
       renameZenTopic,
       snapshotKnownTopicKeys,
+      snapshotKnownTopicLatestMs,
       registerZenTopicCreation,
       getPendingZenAutoEnrolls,
+      registerWhistleAutoJump,
+      cancelWhistleAutoJump,
+      getPendingWhistleAutoJump,
+      consumePendingWhistleAutoJump,
       getZenMode,
       setZenMode,
       toggleZenMode,
+      getZoneRules,
+      setZoneRules,
+      resetZoneRules,
+      getActiveZoneId,
+      setActiveZoneId,
+      getTopicZoneOverrides,
+      getTopicZoneOverride,
+      setTopicZoneOverride,
+      clearAllTopicZoneOverrides,
+      renameTopicZoneOverride,
       markTopicRead,
+      markAllTopicsRead,
+      recordTopicInteraction,
+      renameTopicInteraction,
       setHydratedEntries,
       setHydratedTopicEntries,
       prependTopicHistoryEntries,
@@ -4385,12 +6796,18 @@
     STORAGE_AUTO_PEN_UNIT,
     STORAGE_LAST_READ,
     STORAGE_LAST_READ_ENTRY,
+    STORAGE_LAST_INTERACT,
     STORAGE_UNREAD_DONE,
     STORAGE_PEER_LAST_READ,
     STORAGE_QUOTA_PREFS,
     STORAGE_SHEEP_POSITIONS,
+    STORAGE_PINNED_CHARACTERS,
     STORAGE_ZEN_TOPICS,
     STORAGE_ZEN_MODE,
+    STORAGE_ZONE_RULES,
+    STORAGE_TOPIC_ZONES,
+    STORAGE_ACTIVE_ZONE,
+    Zones: ZonesEngine,
     MAIN_READ_CURSOR_KEY,
     COST_MASK_TEXT,
     DEFAULT_QUOTA_PREFS,
@@ -4414,7 +6831,9 @@
     decomposeAutoPenDuration,
     formatAutoPenLabel,
     shouldAutoPenIdleTopic,
+    shouldKeepFreePastureOnMeadow,
     entryIdNum,
+    cleanTopicReadKey,
     mergeTopicEntriesChronological,
     normalizeEngine,
     engineMeta,
@@ -4431,9 +6850,12 @@
     normalizeCustomSheepPositions,
     normalizeZenTopicKey,
     normalizeZenTopicKeys,
+    WHISTLE_AUTO_JUMP_TTL_MS,
+    hasResolvableTopicInModel,
     normalizeZenAutoEnrollText,
     extractTopicCreationHints,
     resolvePendingZenAutoEnroll,
+    resolvePendingWhistleAutoJump,
     computeZenViewSummary,
     normalizeQuotaPrefs,
     formatCurrencyAmount,
@@ -4446,6 +6868,7 @@
     extractTokenSummary,
     isPeerOnline,
     normalizePeers,
+    mergeSuperSnapshot,
     computePastureModel,
     isTopicTaskInProgress,
     shouldNotifyTopicEvent,

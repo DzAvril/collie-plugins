@@ -31,8 +31,49 @@
     el._timer = setTimeout(() => el.classList.remove("visible"), Number(opts.durationMs || (opts.actionLabel ? 5200 : 3200)));
   }
 
+  const FREE_PASTURE_HINT_COOLDOWN_MS = 6000;
+
+  function formatTopicTooltip(tp, opts) {
+    const cfg = opts || {};
+    const barnName = String(cfg.barnName || "羊圈").trim() || "羊圈";
+    const isFree = Boolean(tp && (tp.isFreePasture || tp.key === "__free__"));
+    const title = `${tp.title}  [${tp.stateLabel || "近期活跃"}]`;
+    const mParts = [];
+    if (tp.workingCount > 0) mParts.push(`正在执行 ${tp.workingCount} 个 Agent`);
+    if (tp.attentionCards?.length > 0) mParts.push(`待拍板 ${tp.attentionCards.length}`);
+    if (tp.attentionAgentCount > 0) mParts.push(`待答 ${tp.attentionAgentCount}`);
+    if (tp.hasWaitingTimer) mParts.push(`定时 ${tp.timerCountdown || "等待"}`);
+    else if (tp.scheduledAgentCount > 0) mParts.push(`等待定时 ${tp.scheduledAgentCount} 个 Agent`);
+    if (!mParts.length) mParts.push(isFree ? "未归类临时容器" : "近期活跃话题");
+    const inZen = !isFree && Boolean(cfg.inZen);
+    if (inZen) mParts.push("已加入 Zen");
+    if (!isFree && tp.zoneLabel) mParts.push(`牧区：${tp.zoneLabel}`);
+    const meta = mParts.join(" · ");
+
+    const parts = [];
+    if (tp.latestSummary) parts.push(tp.latestSummary.slice(0, 100));
+    if (tp.usage && tp.usage.total_tokens && typeof cfg.formatTokenShort === "function") {
+      parts.push(`累计 Token：${cfg.formatTokenShort(tp.usage.total_tokens)}`);
+    }
+    if (isFree) {
+      parts.push(`未归类 Agent / 待拍板卡片的临时容器，不支持收进${barnName}，待活跃项结束后自动隐藏`);
+    } else {
+      parts.push(cfg.hasCustomPos
+        ? `已自定义位置 · 拖动可移位或收进${barnName}，右键快捷管理 Zen / 复位`
+        : `点击查看进展与回复 · 右键可快捷${inZen ? "移出" : "加入"} Zen 专注`);
+    }
+    return { title, meta, body: parts.join("\n") };
+  }
+
+  function formatFreePastureHintMessage(tp, barnName) {
+    const barn = String(barnName || "羊圈").trim() || "羊圈";
+    const label = (tp && tp.title) || "自由草坡（未归类）";
+    return `「${label}」是未归类临时容器，不支持拖拽或收进${barn}，待活跃项结束后自动隐藏`;
+  }
+
   function main() {
     const Store = global.ColliePastureStore;
+    const ZonesMod = global.ColliePastureZones;
     const Layout = global.ColliePastureLayout;
     const Renderer = global.ColliePastureRenderer;
     const Actions = global.ColliePastureActions;
@@ -141,6 +182,80 @@
           { value: "shanshui", label: "国风山水" },
         ];
       },
+      getMachineOptions: () => {
+        const model = store && typeof store.getModel === "function" ? store.getModel() : null;
+        const machines = Array.isArray(model && model.machines) ? model.machines : [];
+        return machines.map((m) => ({
+          value: String(m.id || ""),
+          label: m.local ? `${m.name}（本机）` : `${m.name}${m.online ? "" : " (离线)"}`,
+        }));
+      },
+      getPetAppearanceState: (vals) => {
+        const activeSkinId = (Appearance && typeof Appearance.getSkin === "function")
+          ? Appearance.getSkin()
+          : String((vals && vals.skin) || "pasture");
+        const skinCfg = (SpritesMod && typeof SpritesMod.getSkinConfig === "function")
+          ? SpritesMod.getSkinConfig(activeSkinId)
+          : null;
+        const petCtrl = (Drawer && typeof Drawer.resolveWhistlePetControlMode === "function")
+          ? Drawer.resolveWhistlePetControlMode(skinCfg)
+          : { mode: "coat", variants: [] };
+        const selectedVariantId = (petCtrl.mode === "variants" && SpritesMod && typeof SpritesMod.getSelectedPetVariantId === "function")
+          ? SpritesMod.getSelectedPetVariantId(activeSkinId)
+          : (petCtrl.variants[0] ? petCtrl.variants[0].id : null);
+        const look = (Appearance && typeof Appearance.getState === "function") ? Appearance.getState() : null;
+        return {
+          mode: petCtrl.mode,
+          skinId: activeSkinId,
+          variants: petCtrl.variants,
+          selectedVariantId,
+          coat: (look && look.coat) || (vals && vals.petCoat) || "border-collie",
+        };
+      },
+      onSelectCoat: (ev, coatId, coatLabel) => {
+        try { localStorage.setItem("collie.coat", JSON.stringify(coatId)); } catch (_) {}
+        if (Appearance && typeof Appearance.applyLook === "function") Appearance.applyLook();
+        if (Actions && typeof Actions.saveCoatPref === "function" && ev && ev.isTrusted) {
+          Actions.saveCoatPref(ev, coatId).catch(() => { /* offline/direct mode keeps localStorage */ });
+        }
+        showToast(`已切换毛色：${coatLabel || coatId}`);
+      },
+      onSelectPetVariant: (skinId, variantId) => selectPetVariant(skinId, variantId, { toast: true }),
+      getLayoutActionState: () => {
+        const model = store && typeof store.getModel === "function" ? store.getModel() : null;
+        const skinCfg = getActiveSkinConfig();
+        const unitInfo = (Drawer && typeof Drawer.resolveSkinTopicUnitLabel === "function")
+          ? Drawer.resolveSkinTopicUnitLabel(skinCfg)
+          : { unit: "话题羊", counter: "只" };
+        return {
+          customPosCount: Object.keys((model && model.customSheepPositions) || {}).length,
+          meadowCount: Array.isArray(model && model.meadowTopics) ? model.meadowTopics.length : 0,
+          topicUnit: unitInfo.unit,
+          topicCounter: unitInfo.counter,
+        };
+      },
+      onResetAllPositions: () => {
+        const skinCfg = getActiveSkinConfig();
+        const unitInfo = (Drawer && typeof Drawer.resolveSkinTopicUnitLabel === "function")
+          ? Drawer.resolveSkinTopicUnitLabel(skinCfg)
+          : { unit: "话题羊", counter: "只" };
+        if (Layout && typeof Layout.resetStickySpots === "function") Layout.resetStickySpots();
+        if (store && typeof store.clearAllCustomSheepPositions === "function") {
+          store.clearAllCustomSheepPositions();
+        }
+        handleResortByActivity({ clearCustom: false });
+        showToast(`已恢复全部${unitInfo.unit}自动排布`);
+        if (settingsModal && typeof settingsModal.sync === "function") settingsModal.sync();
+      },
+      onResortByActivity: () => {
+        const skinCfg = getActiveSkinConfig();
+        const unitInfo = (Drawer && typeof Drawer.resolveSkinTopicUnitLabel === "function")
+          ? Drawer.resolveSkinTopicUnitLabel(skinCfg)
+          : { unit: "话题羊", counter: "只" };
+        handleResortByActivity({ clearCustom: false });
+        showToast(`已按最新活跃度重排全部${unitInfo.unit}`);
+        if (settingsModal && typeof settingsModal.sync === "function") settingsModal.sync();
+      },
       getBgmHint: (vals) => {
         if (!vals || !vals.bgmEnabled) return "";
         const hasBgm = typeof sound.hasBgm === "function" ? sound.hasBgm() : false;
@@ -159,8 +274,11 @@
             autoCloseDrawerAfterAction: false,
             autoMarkRead: true,
             activitySortMode: "activity",
+            defaultDispatchMachine: "",
+            defaultDispatchKind: "",
             autoPenIdleMs: 6 * 3600 * 1000,
             skin: "pasture",
+            petCoat: "border-collie",
             weatherMode: "auto",
             ecoMode: false,
             showMinimap: true,
@@ -216,6 +334,303 @@
       if (store.getZenMode() !== savedZen) {
         store.setZenMode(savedZen);
       }
+    }
+    if (ZonesMod && typeof store.setZoneRules === "function") {
+      const savedZoneRules = settings.get("zoneRules");
+      if (Array.isArray(savedZoneRules) && savedZoneRules.length > 0 && !ZonesMod.areZoneRulesEqual(savedZoneRules, store.getZoneRules())) {
+        store.setZoneRules(savedZoneRules);
+      }
+    }
+
+    function getActiveZoneId() {
+      return (store && typeof store.getActiveZoneId === "function") ? store.getActiveZoneId() : "all";
+    }
+
+    let lastNonTodayZoneId = getActiveZoneId() === "today" ? "all" : getActiveZoneId();
+
+    function getVisibleMeadowPool(model) {
+      if (!model) return [];
+      const zenOn = isZenModeActive();
+      const base = zenOn
+        ? (model.zenSummary?.visibleMeadowTopics || [])
+        : (model.meadowTopics || []);
+      const zid = getActiveZoneId();
+      if (!zid || zid === "all") return base;
+      if (zid === "today") return base.filter((tp) => tp && tp.isToday);
+      return base.filter((tp) => tp && tp.zoneId === zid);
+    }
+
+    let lastZoneBarSig = "";
+    function renderZoneBar(model) {
+      const bar = $("zone-bar");
+      const scrollEl = $("zone-bar-scroll");
+      if (!bar || !scrollEl) return;
+      const zenOn = isZenModeActive();
+      const summary = zenOn ? (model?.zenZoneSummary || model?.zoneSummary) : model?.zoneSummary;
+      const items = Array.isArray(summary?.items) ? summary.items : [];
+      if (!items.length) {
+        bar.classList.add("hidden");
+        return;
+      }
+      bar.classList.remove("hidden");
+
+      const todayDate = String(model?.todayDate || "");
+      const todayBarnCount = Number(model?.todaySummary?.barnCount || 0);
+      const hasConcreteZones = items.some((x) => !x.isAll && !x.isToday);
+      const sig = `${todayDate}|${todayBarnCount}|` + items.map((it) => `${it.id}:${it.name}:${it.active ? 1 : 0}:${it.count}:${it.doneCount || 0}:${it.workingCount}:${it.attentionCount}:${it.unreadCount}:${it.shortcut}`).join("|");
+      if (sig !== lastZoneBarSig) {
+        lastZoneBarSig = sig;
+        scrollEl.replaceChildren();
+        for (const it of items) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "zone-pill" + (it.isToday ? " is-today" : "") + (it.active ? " active" : "");
+          btn.dataset.zoneId = it.id;
+          btn.setAttribute("role", "tab");
+          btn.setAttribute("aria-selected", String(Boolean(it.active)));
+
+          const titleParts = [
+            it.isToday && todayDate
+              ? `${it.name}（${todayDate}）· ${it.count} 个话题`
+              : `${it.name} · ${it.count} 个话题`,
+          ];
+          if (it.isToday && it.doneCount > 0) titleParts.push(`${it.doneCount} 已收尾`);
+          if (it.workingCount > 0) titleParts.push(`${it.workingCount} 运行中`);
+          if (it.attentionCount > 0) titleParts.push(`${it.attentionCount} 待拍板`);
+          if (it.unreadCount > 0) titleParts.push(`${it.unreadCount} 未读`);
+          if (it.isToday && !zenOn && todayBarnCount > 0) titleParts.push(`另有 ${todayBarnCount} 个在羊圈`);
+          if (it.shortcut) {
+            titleParts.push(it.isToday ? `快捷键 ${it.shortcut}` : `快捷键 ${it.shortcut} / ⌘+${it.shortcut}`);
+          }
+          btn.title = titleParts.join(" · ");
+
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "zone-name";
+          nameSpan.textContent = it.name;
+          btn.appendChild(nameSpan);
+
+          const cntSpan = document.createElement("span");
+          cntSpan.className = "zone-count";
+          cntSpan.textContent = String(it.count);
+          btn.appendChild(cntSpan);
+
+          // Restrained 5px top-right corner micro-dot on OTHER unselected zones only (attention > working)
+          const cornerKind = (ZonesMod && typeof ZonesMod.getZoneCornerBadge === "function")
+            ? ZonesMod.getZoneCornerBadge(it)
+            : ((!it.active && !it.isAll) ? (it.attentionCount > 0 ? "attn" : (it.workingCount > 0 ? "working" : "")) : "");
+          if (cornerKind) {
+            const dot = document.createElement("span");
+            dot.className = `zone-corner-dot is-${cornerKind}`;
+            dot.setAttribute(
+              "aria-label",
+              cornerKind === "attn" ? `${it.attentionCount} 个待拍板` : `${it.workingCount} 个运行中`
+            );
+            btn.appendChild(dot);
+          }
+
+          btn.addEventListener("click", () => {
+            setActiveZone(it.id, { toast: false });
+          });
+          scrollEl.appendChild(btn);
+
+          if (it.isToday && hasConcreteZones) {
+            const midSep = document.createElement("span");
+            midSep.className = "zone-bar-sep";
+            midSep.setAttribute("aria-hidden", "true");
+            scrollEl.appendChild(midSep);
+          }
+        }
+      }
+
+      // Contextual restrained "全部已读（同步主程序）" button — visible only when unread topics exist
+      const markAllReadBtn = $("btn-mark-all-read");
+      const markAllReadLbl = $("btn-mark-all-read-label");
+      if (markAllReadBtn) {
+        const unreadTopics = Number(model?.counts?.unreadTopics || 0);
+        const showMarkAll = unreadTopics > 0 && !activeGameSession;
+        markAllReadBtn.classList.toggle("hidden", !showMarkAll);
+        if (showMarkAll) {
+          if (markAllReadLbl) {
+            markAllReadLbl.textContent = unreadTopics > 1 ? `全部已读 ${unreadTopics}` : "全部已读";
+          }
+          markAllReadBtn.title = `将全部 ${unreadTopics} 个未读话题标为已读并同步至 Collie 主程序`;
+        }
+      }
+
+      // Friendly empty-zone hint when user selected a specific zone / Today space with 0 visible topics
+      const zoneEmptyEl = $("zone-empty-hint");
+      const zoneEmptyTxt = $("zone-empty-text");
+      const zoneEmptyAllBtn = $("zone-empty-all");
+      const curId = summary?.activeZoneId || "all";
+      const curItem = items.find((x) => x.id === curId);
+      const totalInPool = summary?.all?.count || 0;
+      const isEmptyPasture = (model?.meadowTopics?.length || 0) === 0 && (model?.barnTopics?.length || 0) === 0;
+      const showTodayNoMeadow = curId === "today"
+        && (curItem ? curItem.count === 0 : true)
+        && !zenOn
+        && (!isEmptyPasture || emptyHintDismissed);
+      const showZoneEmpty = curId !== "all"
+        && (curItem ? curItem.count === 0 : true)
+        && (totalInPool > 0 || showTodayNoMeadow)
+        && !activeGameSession;
+      if (zoneEmptyEl) {
+        zoneEmptyEl.classList.toggle("hidden", !showZoneEmpty);
+        zoneEmptyEl.classList.toggle("is-today-empty", showZoneEmpty && curId === "today");
+      }
+      if (zoneEmptyAllBtn) {
+        zoneEmptyAllBtn.classList.toggle("hidden", showZoneEmpty && curId === "today" && totalInPool === 0);
+        if (showZoneEmpty) {
+          zoneEmptyAllBtn.textContent = curId === "today" ? "查看全部" : "切回全部";
+        }
+      }
+      if (zoneEmptyTxt && showZoneEmpty) {
+        if (curId === "today") {
+          const lead = (!zenOn && todayBarnCount > 0)
+            ? `今日暂无活跃话题（另有 ${todayBarnCount} 个今日话题在羊圈）· 按 `
+            : `今日草原风和日丽，暂无活跃话题 · 按 `;
+          if (totalInPool > 0) {
+            zoneEmptyTxt.replaceChildren(
+              document.createTextNode(lead),
+              (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "N"; return k; })(),
+              document.createTextNode(" 发起新话题，或按 "),
+              (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "0"; return k; })(),
+              document.createTextNode(" / "),
+              (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "⌘0"; return k; })(),
+              document.createTextNode(" 查看全部")
+            );
+          } else {
+            zoneEmptyTxt.replaceChildren(
+              document.createTextNode(lead),
+              (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "N"; return k; })(),
+              document.createTextNode(" 发起新话题")
+            );
+          }
+        } else {
+          const zName = curItem ? curItem.name : curId;
+          zoneEmptyTxt.replaceChildren(
+            document.createTextNode(`当前牧区「${zName}」暂无活跃话题 · 按 `),
+            (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "0"; return k; })(),
+            document.createTextNode(" 或 "),
+            (() => { const k = document.createElement("span"); k.className = "kbd"; k.textContent = "⌘0"; return k; })(),
+            document.createTextNode(" 切回全部")
+          );
+        }
+      }
+    }
+
+    function setActiveZone(nextZoneId, opts) {
+      const cfg = opts || {};
+      const prevId = getActiveZoneId();
+      const resolvedId = (store && typeof store.setActiveZoneId === "function")
+        ? store.setActiveZoneId(nextZoneId)
+        : "all";
+      if (resolvedId && resolvedId !== "today") {
+        lastNonTodayZoneId = resolvedId;
+      }
+      if (resolvedId === "today" && store && typeof store.loadTodayView === "function") {
+        store.loadTodayView(false);
+      }
+      closeTopicContextMenu();
+      const model = store.getModel();
+      const visiblePool = getVisibleMeadowPool(model);
+
+      // Reconcile spotlight filter against the newly active zone
+      if (activeFilter && typeof Renderer.reconcileSpotlightFilter === "function") {
+        const rec = Renderer.reconcileSpotlightFilter(activeFilter, visiblePool);
+        if (rec.cleared) {
+          activeFilter = null;
+          syncFilterPills();
+          if (typeof renderer !== "undefined" && renderer) renderer.setFilter(null, "");
+        }
+      }
+
+      if (typeof renderer !== "undefined" && renderer) {
+        recomputeAndDraw(false);
+        const sel = renderer.getSelected ? renderer.getSelected() : null;
+        if (sel && sel.kind === "topic" && currentLayout && !currentLayout.sheepNodes.some((n) => n.key === sel.id)) {
+          renderer.setSelected(null);
+        }
+        if (!cfg.skipCamera) {
+          if (isZenModeActive() && typeof renderer.focusZenCenter === "function") {
+            renderer.focusZenCenter(cfg.animate !== false);
+          } else {
+            renderer.fitWorld(cfg.animate !== false);
+          }
+        }
+      }
+      renderZoneBar(store.getModel());
+      syncStageStrip(store.getModel());
+      if (cfg.toast && resolvedId !== prevId) {
+        const zenOn = isZenModeActive();
+        const zSum = zenOn ? (model?.zenZoneSummary || model?.zoneSummary) : model?.zoneSummary;
+        const item = zSum?.items?.find((x) => x.id === resolvedId);
+        const zName = item ? item.name : (resolvedId === "all" ? "全部" : (resolvedId === "today" ? "今日" : resolvedId));
+        const cnt = item ? item.count : visiblePool.length;
+        if (resolvedId === "all") {
+          showToast(`已切回全部牧区（${cnt} 个话题）`);
+        } else if (resolvedId === "today") {
+          showToast(cnt > 0
+            ? `已切换至今日空间（${cnt} 个话题）`
+            : `已切换至今日空间（今日暂无活跃话题）`);
+        } else {
+          showToast(`已切换牧区：${zName}（${cnt} 个话题）`);
+        }
+      }
+      return resolvedId;
+    }
+
+    function toggleTodaySpace(opts) {
+      const cur = getActiveZoneId();
+      if (cur === "today") {
+        const zRules = store && typeof store.getZoneRules === "function" ? store.getZoneRules() : [];
+        const fallback = (ZonesMod && typeof ZonesMod.resolveActiveZoneId === "function")
+          ? ZonesMod.resolveActiveZoneId(lastNonTodayZoneId, zRules)
+          : "all";
+        return setActiveZone(fallback === "today" ? "all" : fallback, opts);
+      }
+      return setActiveZone("today", opts);
+    }
+
+    function ensureTopicVisibleInActiveZone(topicKey, opts) {
+      const key = String(topicKey || "").trim();
+      const curZone = getActiveZoneId();
+      if (!key || curZone === "all") return { switched: false, zoneId: curZone, zoneName: "" };
+      const model = store.getModel();
+      const tp = model?.allPens?.find((p) => p.key === key)
+        || model?.meadowTopics?.find((p) => p.key === key)
+        || model?.barnTopics?.find((p) => p.key === key);
+      if (!tp) return { switched: false, zoneId: curZone, zoneName: "" };
+      const res = ZonesMod
+        ? ZonesMod.resolveTargetZoneForTopicJump(tp, curZone, model?.zones)
+        : { needsSwitch: false, targetZoneId: curZone };
+      if (!res.needsSwitch) return { switched: false, zoneId: curZone, zoneName: "" };
+      const targetId = res.targetZoneId || "all";
+      setActiveZone(targetId, { skipCamera: true, toast: false });
+      const targetZone = model?.zones?.find((z) => z.id === targetId);
+      const zoneName = targetId === "all" ? "全部" : (targetZone ? targetZone.name : targetId);
+      if (!(opts && opts.silent)) {
+        showToast(`已自动切至牧区「${zoneName}」并定位话题`);
+      }
+      return { switched: true, zoneId: targetId, zoneName };
+    }
+
+    function handleSetTopicZone(topicKey, nextZoneId, topicTitle) {
+      const key = String(topicKey || "").trim();
+      if (!key || !store || typeof store.setTopicZoneOverride !== "function") return "";
+      const modelBefore = store.getModel();
+      const tpBefore = modelBefore?.allPens?.find((p) => p.key === key) || modelBefore?.barnTopics?.find((p) => p.key === key);
+      const label = topicTitle || tpBefore?.title || key;
+      const applied = store.setTopicZoneOverride(key, nextZoneId);
+      const modelAfter = store.getModel();
+      const tpAfter = modelAfter?.allPens?.find((p) => p.key === key) || modelAfter?.barnTopics?.find((p) => p.key === key);
+      if (!applied) {
+        const autoName = tpAfter?.autoZoneLabel || tpAfter?.zoneLabel || "日常其他";
+        showToast(`已恢复「${label}」自动分牧区（${autoName}）`);
+      } else {
+        const zObj = modelAfter?.zones?.find((z) => z.id === applied);
+        showToast(`已将「${label}」移至牧区「${zObj ? zObj.name : applied}」`);
+      }
+      return applied;
     }
 
     function isZenModeActive() {
@@ -319,6 +734,7 @@
         return;
       }
       setZenMode(false, { skipCamera: true });
+      ensureTopicVisibleInActiveZone(key, { silent: true });
       const landing = renderer.flyToTopic(key, "#e37e22", { durationMs: 1800 });
       drawer.open("topic", key, {
         anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", key),
@@ -489,6 +905,7 @@
       tooltip.classList.remove("visible");
 
       const inZen = Boolean(store.isZenTopic && store.isZenTopic(hit.id));
+      const isCharPinned = Boolean(store.isCharacterPinned && store.isCharacterPinned(hit.id));
       const sc = getActiveSkinCopy();
       menu.replaceChildren();
 
@@ -523,6 +940,10 @@
         handleToggleZenTopic(hit.id, tp.title);
       });
 
+      addItem(isCharPinned ? "取消固定人物" : "固定人物位置", { active: isCharPinned, dot: true }, () => {
+        handleTogglePinCharacter(hit.id, tp.title);
+      });
+
       addItem("查看话题详情", {}, () => {
         renderer.setSelected({ kind: "topic", id: hit.id });
         drawer.open("topic", hit.id, {
@@ -542,6 +963,56 @@
         addItem(`收进${sc.barn}`, {}, () => {
           handleSendTopicToPen(hit.id, tp.title);
         });
+      }
+
+      // Quick single-topic zone override section inside context menu
+      const availZones = store && typeof store.getZoneRules === "function" ? store.getZoneRules() : [];
+      if (availZones.length > 0) {
+        const curOverride = store && typeof store.getTopicZoneOverride === "function"
+          ? store.getTopicZoneOverride(hit.id)
+          : "";
+        const zSep = document.createElement("div");
+        zSep.className = "tcm-sep";
+        const zLabel = document.createElement("div");
+        zLabel.className = "tcm-section-label";
+        zLabel.textContent = curOverride
+          ? `牧区（已手动指定）`
+          : `牧区（自动·${tp.autoZoneLabel || tp.zoneLabel || "日常其他"}）`;
+        const zGrid = document.createElement("div");
+        zGrid.className = "tcm-zone-grid";
+        for (const z of availZones) {
+          const zBtn = document.createElement("button");
+          zBtn.type = "button";
+          const isCur = tp.zoneId === z.id;
+          zBtn.className = "tcm-zone-pill" + (isCur ? " active" : "");
+          zBtn.dataset.zoneId = z.id;
+          const zDot = document.createElement("span");
+          zDot.className = "tcm-zone-dot";
+          zDot.style.background = z.color;
+          zDot.setAttribute("aria-hidden", "true");
+          const zTxt = document.createElement("span");
+          zTxt.textContent = z.name;
+          zBtn.append(zDot, zTxt);
+          zBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            closeTopicContextMenu();
+            handleSetTopicZone(hit.id, z.id, tp.title);
+          });
+          zGrid.appendChild(zBtn);
+        }
+        if (curOverride) {
+          const autoBtn = document.createElement("button");
+          autoBtn.type = "button";
+          autoBtn.className = "tcm-zone-pill tcm-zone-auto";
+          autoBtn.textContent = "恢复自动";
+          autoBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            closeTopicContextMenu();
+            handleSetTopicZone(hit.id, null, tp.title);
+          });
+          zGrid.appendChild(autoBtn);
+        }
+        menu.append(zSep, zLabel, zGrid);
       }
 
       menu.classList.remove("hidden");
@@ -609,8 +1080,21 @@
       const sc = getActiveSkinCopy();
       const meta = archiveMeta || (tp && tp.isArchive ? tp : undefined);
       store.releaseTopicToMeadow(topicKey, undefined, meta);
+      ensureTopicVisibleInActiveZone(topicKey, { silent: true });
       renderer.flyToTopic(topicKey, "#2a8c57");
       showToast(sc.isDefaultPasture ? `已将「${label}」放回草原吃草` : `已将「${label}」放回${sc.scene}`);
+    }
+
+    function handleTogglePinCharacter(topicKey, topicTitle) {
+      const model = store.getModel();
+      const tp = model?.allPens?.find((p) => p.key === topicKey);
+      const label = topicTitle || tp?.title || topicKey;
+      const curPos = typeof renderer.getSheepWorldPosition === "function"
+        ? renderer.getSheepWorldPosition(topicKey)
+        : null;
+      const pinned = Boolean(store.togglePinCharacter && store.togglePinCharacter(topicKey, curPos));
+      showToast(pinned ? `已固定「${label}」人物在当前位置` : `已取消固定「${label}」，恢复自然走动`);
+      return pinned;
     }
 
     function handleMoveTopicSheep(topicKey, placed, topicTitle) {
@@ -619,6 +1103,9 @@
       const label = topicTitle || tp?.title || topicKey;
       if (!placed || !Number.isFinite(Number(placed.x)) || !Number.isFinite(Number(placed.y))) return;
       store.setCustomSheepPosition(topicKey, placed);
+      if (store.isCharacterPinned && store.isCharacterPinned(topicKey)) {
+        store.pinCharacter(topicKey, placed);
+      }
       showToast(`已移动「${label}」到新位置`, {
         actionLabel: "恢复自动排布",
         onAction: () => handleResetTopicSheepPosition(topicKey, label),
@@ -663,12 +1150,15 @@
       onSendToPen: handleSendTopicToPen,
       onReleaseToMeadow: handleReleaseTopicToMeadow,
       onToggleZenTopic: handleToggleZenTopic,
+      onTogglePinCharacter: handleTogglePinCharacter,
+      onSetTopicZone: handleSetTopicZone,
       onSelectPetVariant: selectPetVariant,
       onResortByActivity: handleResortByActivity,
       onFlyToTopic: (topicKey) => {
         if (isZenModeActive() && store.isZenTopic && !store.isZenTopic(topicKey)) {
           setZenMode(false, { skipCamera: true });
         }
+        ensureTopicVisibleInActiveZone(topicKey);
         const landing = renderer.flyToTopic(topicKey, undefined, { durationMs: 1800 });
         drawer.open("topic", topicKey, {
           anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", topicKey),
@@ -677,7 +1167,89 @@
         });
       },
       onClose: () => renderer.setSelected(null),
+      onDrawerStateChange: () => syncStageStrip(),
     });
+
+    const StageStripMod = global.ColliePastureStageStrip;
+    let stageStrip = null;
+    function syncStageStrip(explicitModel) {
+      if (!stageStrip) return;
+      const model = explicitModel || (store && typeof store.getModel === "function" ? store.getModel() : null);
+      const topics = model ? getVisibleMeadowPool(model) : [];
+      const activeKey = typeof drawer.getActiveTopicKey === "function" ? drawer.getActiveTopicKey() : "";
+      const primaryKey = typeof drawer.getPrimaryTopicKey === "function" ? drawer.getPrimaryTopicKey() : "";
+      const pinnedKeys = typeof drawer.getPinnedTopicKeys === "function" ? drawer.getPinnedTopicKeys() : [];
+      stageStrip.update({
+        topics,
+        activeTopicKey: activeKey,
+        primaryTopicKey: primaryKey,
+        pinnedTopicKeys: pinnedKeys,
+        gameModeActive: Boolean(activeGameSession),
+      });
+    }
+    if (StageStripMod && typeof StageStripMod.createStageStrip === "function") {
+      stageStrip = StageStripMod.createStageStrip({
+        stripEl: $("stage-strip"),
+        listEl: $("stage-strip-list"),
+        countEl: $("stage-strip-count"),
+        collapseBtn: $("stage-strip-collapse"),
+        countPrefBtn: $("stage-strip-count-btn"),
+        overflowBtn: $("stage-strip-overflow"),
+        toggleBtn: $("stage-strip-toggle"),
+        toggleBadgeEl: $("stage-strip-toggle-badge"),
+        initialMaxCards: settings.get("stageStripMaxCards"),
+        getSkinId: () => (typeof renderer.getSkin === "function" ? renderer.getSkin() : "pasture"),
+        formatDuration: Store && Store.formatDuration,
+        onSelectTopic: (topicKey, tp, st, meta) => {
+          const color = st && st.color ? st.color : "#2a8c57";
+          const landing = renderer.flyToTopic(topicKey, color, { durationMs: 1600 });
+          renderer.setSelected({ kind: "topic", id: topicKey });
+          drawer.open("topic", topicKey, {
+            anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", topicKey),
+            anchorBox: landing ? landing.anchorBox : renderer.getEntityScreenRect("topic", topicKey),
+            anchorClearance: 64,
+            stageFromRect: meta && meta.sourceRect ? meta.sourceRect : null,
+          });
+          syncStageStrip();
+        },
+        onHoverTopic: (topicKey, tp, st) => {
+          if (!topicKey) return;
+          if (typeof renderer.highlightEntity === "function") {
+            renderer.highlightEntity("topic", topicKey, (st && st.color) || "#2a8c57", 1400);
+          }
+        },
+        onTogglePinDrawer: (topicKey) => {
+          const pinnedKeys = typeof drawer.getPinnedTopicKeys === "function" ? drawer.getPinnedTopicKeys() : [];
+          if (pinnedKeys.includes(topicKey)) {
+            if (typeof drawer.unpinTopic === "function") drawer.unpinTopic(topicKey);
+          } else {
+            if (typeof drawer.pinTopic === "function") drawer.pinTopic(topicKey);
+          }
+          syncStageStrip();
+        },
+        onOverflowClick: () => {
+          if (searchPalette && typeof searchPalette.open === "function") {
+            searchPalette.open({ focus: true });
+          }
+        },
+        onMaxCardsChange: (nextPref) => {
+          settings.set("stageStripMaxCards", nextPref, { source: "stageStrip" });
+          if (settingsModal && typeof settingsModal.sync === "function") settingsModal.sync();
+        },
+        onOpenSettings: () => {
+          if (settingsModal && typeof settingsModal.focusSetting === "function") {
+            settingsModal.focusSetting("stageStripMaxCards");
+          } else if (settingsModal && typeof settingsModal.open === "function") {
+            settingsModal.open();
+          }
+        },
+      });
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("resize", () => {
+          if (stageStrip) stageStrip.handleResize();
+        });
+      }
+    }
 
     function anchorFromElement(el) {
       const stageRect = $("stage-wrap").getBoundingClientRect();
@@ -697,12 +1269,14 @@
       const hostCoat = Appearance ? Appearance.getState().coat : "border-collie";
       const zenOn = isZenModeActive();
       const zenKeys = store.getZenTopicKeys ? store.getZenTopicKeys() : [];
+      const activeZoneId = getActiveZoneId();
       currentLayout = Layout.computeLayout(model, viewMode, {
         expandedTopicKey,
         hostCoat,
         activitySortMode,
         zenMode: zenOn,
         zenTopicKeys: zenKeys,
+        activeZoneId,
       });
       renderer.setData(model, currentLayout, viewMode);
       if (shouldFit) {
@@ -948,25 +1522,16 @@
       let title = "", meta = "", body = "";
       if (hit.kind === "topic") {
         const tp = hit.data;
-        title = `${tp.title}  [${tp.stateLabel || "近期活跃"}]`;
-        const mParts = [];
-        if (tp.workingCount > 0) mParts.push(`正在执行 ${tp.workingCount} 个 Agent`);
-        if (tp.attentionCards?.length > 0) mParts.push(`待拍板 ${tp.attentionCards.length}`);
-        if (tp.attentionAgentCount > 0) mParts.push(`待答 ${tp.attentionAgentCount}`);
-        if (tp.hasWaitingTimer) mParts.push(`定时 ${tp.timerCountdown || "等待"}`);
-        if (!mParts.length) mParts.push("近期活跃话题");
-        const inZen = Boolean(store.isZenTopic && store.isZenTopic(tp.key));
-        if (inZen) mParts.push("已加入 Zen");
-        meta = mParts.join(" · ");
-        const parts = [];
-        if (tp.latestSummary) parts.push(tp.latestSummary.slice(0, 100));
-        if (tp.usage && tp.usage.total_tokens) parts.push(`累计 Token：${Store.formatTokenShort(tp.usage.total_tokens)}`);
         const scHover = getActiveSkinCopy();
-        const hasCustomPos = Boolean(model?.customSheepPositions && model.customSheepPositions[tp.key]);
-        parts.push(hasCustomPos
-          ? `已自定义位置 · 拖动可移位或收进${scHover.barn}，右键快捷管理 Zen / 复位`
-          : `点击查看进展与回复 · 右键可快捷${inZen ? "移出" : "加入"} Zen 专注`);
-        body = parts.join("\n");
+        const formatted = formatTopicTooltip(tp, {
+          barnName: scHover.barn,
+          inZen: Boolean(store.isZenTopic && store.isZenTopic(tp.key)),
+          hasCustomPos: Boolean(model?.customSheepPositions && model.customSheepPositions[tp.key]),
+          formatTokenShort: Store.formatTokenShort,
+        });
+        title = formatted.title;
+        meta = formatted.meta;
+        body = formatted.body;
       } else if (hit.kind === "collie") {
         const r = model?.router;
         const look = Appearance.getState();
@@ -977,11 +1542,7 @@
         title = `${petName} (${r?.alive ? r.status : "离线"})`;
         meta = `${r?.kind || "claude"}${r?.model ? " · " + r.model : ""} · Context ${r?.contextPct || 0}%`
           + (petCtrlMode === "coat" ? ` · 毛色 ${look.coat}` : "");
-        const actionHint = petCtrlMode === "coat"
-          ? `点击打开 ${petName} 统筹台、发起新话题或切换毛色`
-          : (petCtrlMode === "variants"
-            ? `点击打开 ${petName} 统筹台、发起新话题或切换主角`
-            : `点击打开 ${petName} 统筹台或发起新话题`);
+        const actionHint = `点击打开 ${petName} 输入框发起新话题（主角与更多配置在右上角 ⚙ 设置）`;
         body = (r?.contextWindow ? `精确上下文：${Store.formatTokenExact(r.contextUsed)} / ${Store.formatTokenExact(r.contextWindow)} tokens\n` : "")
           + actionHint;
       } else if (hit.kind === "mailbox") {
@@ -1074,6 +1635,16 @@
       onMoveTopicSheep: handleMoveTopicSheep,
       onResetTopicSheepPosition: handleResetTopicSheepPosition,
       onTopicContextMenu: openTopicContextMenu,
+      onFreePastureHint: (() => {
+        let lastHintAt = 0;
+        return (_reason, tp) => {
+          const nowMs = Date.now();
+          if (nowMs - lastHintAt < FREE_PASTURE_HINT_COOLDOWN_MS) return;
+          lastHintAt = nowMs;
+          const sc = getActiveSkinCopy();
+          showToast(formatFreePastureHintMessage(tp, sc.barn));
+        };
+      })(),
       onClick: (hit, worldPt, screenInfo) => {
         tooltip.classList.remove("visible");
         closeTopicContextMenu();
@@ -1587,6 +2158,9 @@
       if (opts && opts.toast) {
         showToast(`已切换主角：${matched.name}`);
       }
+      if (settingsModal && typeof settingsModal.sync === "function") {
+        settingsModal.sync();
+      }
       return matched;
     }
 
@@ -1597,6 +2171,12 @@
         renderer.setSkin(look.skin);
       }
       syncSkinUI(look.skin);
+      if (settings && look.coat && settings.get("petCoat") !== look.coat) {
+        settings.set("petCoat", look.coat, { source: "external" });
+      }
+      if (settingsModal && settingsModal.isOpen()) {
+        settingsModal.sync();
+      }
     }
     buildSkinPopoverList();
     syncAppearanceToCanvas();
@@ -1808,7 +2388,7 @@
 
       if (target) {
         const model = store.getModel();
-        const meadowTopics = model && Array.isArray(model.meadowTopics) ? model.meadowTopics : [];
+        const meadowTopics = getVisibleMeadowPool(model);
         if (meadowTopics.length > 0 && typeof Renderer.reconcileSpotlightFilter === "function") {
           const rec = Renderer.reconcileSpotlightFilter(target, meadowTopics);
           if (rec.cleared) {
@@ -1850,10 +2430,18 @@
       if (!model) return;
       const Creatures = global.ColliePastureCreatures;
       const zenOn = isZenModeActive();
-      const visibleMeadow = zenOn
-        ? (model.zenSummary?.visibleMeadowTopics || [])
-        : (model.meadowTopics || []);
+      const visibleMeadow = getVisibleMeadowPool(model);
       let pick = Creatures.pickNextTopicForState(visibleMeadow, stateKey, stateCycleCursors[stateKey] || 0);
+      if (!pick.topic && getActiveZoneId() !== "all") {
+        const allInMode = zenOn
+          ? (model.zenSummary?.visibleMeadowTopics || [])
+          : (model.meadowTopics || []);
+        const crossPick = Creatures.pickNextTopicForState(allInMode, stateKey, stateCycleCursors[stateKey] || 0);
+        if (crossPick.topic) {
+          ensureTopicVisibleInActiveZone(crossPick.topic.key);
+          pick = crossPick;
+        }
+      }
       if (!pick.topic && zenOn && stateKey === "attention") {
         const outsideAttn = model.zenSummary?.outsideAttentionTopics || [];
         if (outsideAttn.length > 0) {
@@ -1911,13 +2499,14 @@
       }
       updateHUD(state, model);
       syncZenUI(model);
+      renderZoneBar(model);
+      syncStageStrip(model);
       syncGameAttentionBadge(model);
       const zenOn = isZenModeActive();
       const zenKeys = store.getZenTopicKeys ? store.getZenTopicKeys() : [];
       const zenKeySet = new Set(zenKeys);
-      const activeMeadowPool = zenOn
-        ? (model.zenSummary?.visibleMeadowTopics || [])
-        : (model.meadowTopics || []);
+      const activeZoneId = getActiveZoneId();
+      const activeMeadowPool = getVisibleMeadowPool(model);
       const curZenVisibleCount = zenOn ? activeMeadowPool.length : 0;
       const shouldFocusZenAutoEnroll = zenOn && (
         reason === "zen-topic-auto-enroll"
@@ -1941,7 +2530,7 @@
       const hasNewAttention = Store.detectNewAttentionAlerts(attentionTracker, model, Boolean(state.superSnap));
       const hasInZenAttention = !zenOn || (
         (model.attentionCards || []).some((c) => c && zenKeySet.has(String(c.topic || "").trim()))
-        || activeMeadowPool.some((t) => t && t.state === "attention")
+        || (model.zenSummary?.visibleMeadowTopics || []).some((t) => t && t.state === "attention")
       );
       if (hasNewAttention && hasInZenAttention) {
         if (!activeGameSession) {
@@ -1955,7 +2544,7 @@
           if (alertTopicKey) renderer.focusCollieOnTopic(alertTopicKey, "attention");
         }
       }
-      const layoutOpts = { expandedTopicKey, hostCoat: Appearance ? Appearance.getState().coat : "border-collie", activitySortMode, zenMode: zenOn, zenTopicKeys: zenKeys };
+      const layoutOpts = { expandedTopicKey, hostCoat: Appearance ? Appearance.getState().coat : "border-collie", activitySortMode, zenMode: zenOn, zenTopicKeys: zenKeys, activeZoneId };
       if (!terrainDirty && currentLayout && currentLayout.mode === viewMode && typeof Layout.syncLayoutData === "function") {
         const synced = Layout.syncLayoutData(currentLayout, model, layoutOpts);
         currentLayout = synced || Layout.computeLayout(model, viewMode, layoutOpts);
@@ -3041,14 +3630,24 @@
         }
         recomputeAndDraw(false);
       }
+      if (changed.has("stageStripMaxCards") && stageStrip && typeof stageStrip.setMaxCards === "function") {
+        stageStrip.setMaxCards(values.stageStripMaxCards, { silent: true });
+      }
       if (changed.has("autoPenIdleMs") && typeof store.setAutoPenIdleMs === "function") {
         const nextMs = Number(values.autoPenIdleMs);
         if (Number.isFinite(nextMs) && store.getAutoPenIdleMs() !== nextMs) {
           store.setAutoPenIdleMs(nextMs);
         }
       }
+      if (changed.has("zoneRules") && typeof store.setZoneRules === "function") {
+        store.setZoneRules(values.zoneRules);
+      }
       if (changed.has("skin")) {
         applySkin(values.skin, { toast: false, fromSettings: true });
+      }
+      if (changed.has("petCoat")) {
+        try { localStorage.setItem("collie.coat", JSON.stringify(values.petCoat)); } catch (_) {}
+        if (Appearance && typeof Appearance.applyLook === "function") Appearance.applyLook();
       }
       if (changed.has("weatherMode")) {
         const mode = String(values.weatherMode || "auto");
@@ -3106,6 +3705,9 @@
       store.subscribe((m) => {
         if (m && Number.isFinite(Number(m.autoPenIdleMs)) && Number(m.autoPenIdleMs) !== Number(settings.get("autoPenIdleMs"))) {
           settings.set("autoPenIdleMs", Number(m.autoPenIdleMs), { source: "external" });
+        }
+        if (settingsModal && settingsModal.isOpen()) {
+          settingsModal.sync();
         }
       });
     }
@@ -3221,6 +3823,7 @@
         if (isZenModeActive() && store.isZenTopic && !store.isZenTopic(key)) {
           setZenMode(false, { skipCamera: true });
         }
+        ensureTopicVisibleInActiveZone(key);
         const landing = renderer.flyToTopic(key, undefined, { durationMs: 1800 });
         drawer.open("topic", key, {
           anchor: landing ? landing.anchor : renderer.getEntityScreenPoint("topic", key),
@@ -3268,7 +3871,7 @@
     const zenEmptySearchBtn = $("zen-empty-search");
     if (zenEmptySearchBtn) {
       zenEmptySearchBtn.addEventListener("click", () => {
-        if (searchPalette) searchPalette.open({ selectExisting: false, triggerEl: btnSearch });
+        if (searchPalette) searchPalette.open({ selectExisting: true, triggerEl: btnSearch });
       });
     }
     const zenEmptyExitBtn = $("zen-empty-exit");
@@ -3288,6 +3891,61 @@
       }
     });
     syncZenUI(store.getModel());
+    renderZoneBar(store.getModel());
+
+    const zoneConfigBtnEl = $("btn-zone-config");
+    if (zoneConfigBtnEl) {
+      zoneConfigBtnEl.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (settingsModal && typeof settingsModal.focusSetting === "function") {
+          settingsModal.focusSetting("zoneRules");
+        } else if (settingsModal) {
+          settingsModal.open();
+        }
+      });
+    }
+
+    const markAllReadBtnEl = $("btn-mark-all-read");
+    if (markAllReadBtnEl) {
+      let markAllReadBusy = false;
+      markAllReadBtnEl.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (markAllReadBusy) return;
+        markAllReadBusy = true;
+        markAllReadBtnEl.disabled = true;
+        const lblEl = $("btn-mark-all-read-label");
+        const prevLbl = lblEl ? lblEl.textContent : "";
+        if (lblEl) lblEl.textContent = "同步中…";
+        try {
+          const curModel = store.getModel();
+          const localRes = typeof store.markAllTopicsRead === "function"
+            ? store.markAllTopicsRead()
+            : { entryId: String(curModel?.latestEntryId || "") };
+          const targetEntryId = String(localRes?.entryId || curModel?.latestEntryId || "").trim();
+          let syncRes = null;
+          if (targetEntryId && Actions && typeof Actions.markAllTopicsRead === "function") {
+            syncRes = await Actions.markAllTopicsRead(targetEntryId, { event: ev, force: true });
+          }
+          if (syncRes && syncRes.ok) {
+            showToast("已将全部话题标为已读并同步主程序");
+          } else {
+            showToast("已将全部话题标为已读");
+          }
+        } catch (err) {
+          if (lblEl && prevLbl) lblEl.textContent = prevLbl;
+          showToast((err && err.message) || "同步全部已读失败", true);
+        } finally {
+          markAllReadBusy = false;
+          markAllReadBtnEl.disabled = false;
+        }
+      });
+    }
+    const zoneEmptyAllBtn = $("zone-empty-all");
+    if (zoneEmptyAllBtn) {
+      zoneEmptyAllBtn.addEventListener("click", () => {
+        setActiveZone("all", { toast: true });
+      });
+    }
 
     if (SearchMod && typeof SearchMod.createSearchPalette === "function") {
       searchPalette = SearchMod.createSearchPalette({
@@ -4004,6 +4662,8 @@
         renderer.renderOnce();
       }
       syncZenUI(store.getModel());
+      renderZoneBar(store.getModel());
+      syncStageStrip(store.getModel());
       if (opts && opts.openAttention) {
         cycleNextAttention();
       }
@@ -4204,7 +4864,7 @@
         else if (skinPopoverOpen) closeSkinPopover();
         else if (weatherPopoverOpen) closeWeatherPopover();
         else if (drawer.isLightboxOpen && drawer.isLightboxOpen()) drawer.closeLightbox();
-        else if (drawer.isOpen()) drawer.close();
+        else if (typeof drawer.closeFocusedOrPrimary === "function" ? drawer.closeFocusedOrPrimary() : (drawer.isOpen() ? (drawer.close(), true) : false)) { /* closed focused or primary drawer */ }
         else if (activeFilter || (renderer.hasActiveFilter && renderer.hasActiveFilter())) clearAllSpotlightFilters();
         else if (expandedTopicKey) { expandedTopicKey = null; recomputeAndDraw(false); }
         return;
@@ -4217,10 +4877,41 @@
         setZenMode(!isZenModeActive(), { toast: true });
         return;
       }
+      if (ZonesMod && typeof ZonesMod.shouldTriggerTodayShortcut === "function" && ZonesMod.shouldTriggerTodayShortcut(e, {
+        ...shortcutCtx,
+        searchModalOpen: Boolean(searchPalette && searchPalette.isOpen()),
+      })) {
+        e.preventDefault();
+        toggleTodaySpace({ toast: true });
+        return;
+      }
+      if (ZonesMod && typeof ZonesMod.shouldTriggerZoneShortcut === "function") {
+        const zHit = ZonesMod.shouldTriggerZoneShortcut(e, {
+          ...shortcutCtx,
+          searchModalOpen: Boolean(searchPalette && searchPalette.isOpen()),
+        });
+        if (zHit) {
+          e.preventDefault();
+          if (zHit.zoneIndex === 0) {
+            setActiveZone("all", { toast: true });
+          } else {
+            const zList = store && typeof store.getZoneRules === "function" ? store.getZoneRules() : [];
+            const targetZone = zList[zHit.zoneIndex - 1];
+            if (targetZone) setActiveZone(targetZone.id, { toast: true });
+          }
+          return;
+        }
+      }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.shiftKey) {
+        if (e.code === "Digit1") { e.preventDefault(); applyFilter("working"); return; }
+        if (e.code === "Digit2") { e.preventDefault(); applyFilter("scheduled"); return; }
+        if (e.code === "Digit3") { e.preventDefault(); applyFilter("attention"); return; }
+        if (e.code === "Digit4") { e.preventDefault(); applyFilter("idle"); return; }
+      }
       if (e.key === "/") {
         e.preventDefault();
-        if (searchPalette) searchPalette.open({ selectExisting: false, triggerEl: btnSearch });
+        if (searchPalette) searchPalette.open({ selectExisting: true, triggerEl: btnSearch });
       }
       else if (e.key === "n" || e.key === "N") {
         e.preventDefault();
@@ -4257,11 +4948,14 @@
           showToast(`天气氛围：${ws.icon} ${ws.label}`);
         }
       }
-      else if (e.key === "1") { e.preventDefault(); applyFilter("working"); }
-      else if (e.key === "2") { e.preventDefault(); applyFilter("scheduled"); }
-      else if (e.key === "3") { e.preventDefault(); applyFilter("attention"); }
-      else if (e.key === "4") { e.preventDefault(); applyFilter("idle"); }
-      else if (e.key === "Tab") { e.preventDefault(); cycleNextAttention(); }
+      else if (e.key === "Tab") {
+        const hasAnyDrawer = drawer.isOpen() || (typeof drawer.getPinnedCount === "function" && drawer.getPinnedCount() > 0);
+        if (hasAnyDrawer && typeof drawer.tryAcceptTopicSuggest === "function" && drawer.tryAcceptTopicSuggest(e)) {
+          return;
+        }
+        e.preventDefault();
+        cycleNextAttention();
+      }
     });
 
     // Expose clean test/debug hooks on window for headless verification & future walkable farmer integration
@@ -4276,6 +4970,14 @@
         zenMode: isZenModeActive(),
         zenTopicKeys: store.getZenTopicKeys ? store.getZenTopicKeys() : [],
         outsideAttentionCount: store.getModel()?.zenSummary?.outsideAttentionTopicCount || 0,
+      }),
+      getZoneState: () => ({
+        activeZoneId: getActiveZoneId(),
+        zones: store.getZoneRules ? store.getZoneRules() : [],
+        zoneSummary: store.getModel()?.zoneSummary || null,
+        todayDate: store.getModel()?.todayDate || "",
+        todaySummary: store.getModel()?.todaySummary || null,
+        overrides: store.getTopicZoneOverrides ? store.getTopicZoneOverrides() : {},
       }),
       getContextAlpha: () => renderer.getContextAlpha(),
       getWindCssVars: () => {
@@ -4315,6 +5017,21 @@
       getZenTopicKeys: () => (store.getZenTopicKeys ? store.getZenTopicKeys() : []),
       isZenTopic: (k) => Boolean(store.isZenTopic && store.isZenTopic(k)),
       toggleZenTopic: (k, title) => handleToggleZenTopic(k, title),
+      getActiveZoneId,
+      setActiveZone,
+      toggleTodaySpace,
+      getZoneRules: () => (store.getZoneRules ? store.getZoneRules() : []),
+      setZoneRules: (rules) => {
+        const next = store.setZoneRules ? store.setZoneRules(rules) : [];
+        settings.set("zoneRules", next, { source: "external" });
+        return next;
+      },
+      resetZoneRules: () => {
+        const next = store.resetZoneRules ? store.resetZoneRules() : [];
+        settings.set("zoneRules", next, { source: "external" });
+        return next;
+      },
+      setTopicZoneOverride: (k, zid, title) => handleSetTopicZone(k, zid, title),
       getHighlightState: () => (renderer.getHighlightState ? renderer.getHighlightState() : null),
       flyToTopic: (k, color, opts) => renderer.flyToTopic(k, color, opts),
       camera: renderer.camera,
@@ -4328,6 +5045,8 @@
       },
       setWindOverride: (kmh, opts) => applyWindOverride(kmh, opts),
       setLabelsHidden,
+      togglePinCharacter: (topicKey, title) => handleTogglePinCharacter(topicKey, title),
+      isCharacterPinned: (topicKey) => Boolean(store.isCharacterPinned && store.isCharacterPinned(topicKey)),
       getPinnedOverlays: () => renderer.getPinnedOverlays(),
       setOverlayPinned: (k, v) => renderer.setOverlayPinned(k, v),
       toggleOverlayPinned: (k) => renderer.toggleOverlayPinned(k),
@@ -4386,6 +5105,14 @@
     store.start();
   }
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", main);
-  else main();
+  global.ColliePastureAppHelpers = Object.freeze({
+    FREE_PASTURE_HINT_COOLDOWN_MS,
+    formatTopicTooltip,
+    formatFreePastureHintMessage,
+  });
+
+  if (typeof document !== "undefined" && document) {
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", main);
+    else main();
+  }
 })(typeof window !== "undefined" ? window : globalThis);

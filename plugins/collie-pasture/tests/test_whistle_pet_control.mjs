@@ -218,13 +218,15 @@ test("Whistle pet control mode & topic unit label helpers classify all skin arch
   assert.deepEqual(drawer.resolveSkinTopicUnitLabel({ sheep: { label: "角色" } }), { unit: "角色", counter: "个" });
 });
 
-test("Whistle drawer DOM hides coat row for custom-hero external skins, renders pet.variants selector, and uses skin unit copy", () => {
+test("Whistle drawer is minimal single-input & System Settings modal hosts migrated coat/variants switcher and skin unit copy", () => {
   const { MockNode, doc } = makeMockDom();
   const prevDoc = globalThis.document;
   const prevStore = globalThis.ColliePastureStore;
   const prevSprites = globalThis.ColliePastureSprites;
   const prevAppearance = globalThis.ColliePastureAppearance;
+  const prevDrawer = globalThis.ColliePastureDrawer;
   const prevSkins = sprites.listSkins().filter((s) => s.source === "external");
+  const SettingsMod = require("../static/settings.js");
 
   const mem = new Map();
   const mockStorage = {
@@ -234,6 +236,7 @@ test("Whistle drawer DOM hides coat row for custom-hero external skins, renders 
   };
 
   let activeSkin = "pasture";
+  let activeCoat = "border-collie";
   let applyLookCalls = 0;
   const toasts = [];
   let customPositions = { t1: { x: 1, y: 2 }, t2: { x: 3, y: 4 }, t3: { x: 5, y: 6 } };
@@ -252,11 +255,12 @@ test("Whistle drawer DOM hides coat row for custom-hero external skins, renders 
     },
     identity: { name: "Bingo" },
     machines: [{ id: "local", label: "本机", local: true, online: true }],
-    allPens: [],
+    allPens: [{ key: "t1", title: "测试话题", state: "idle" }],
+    meadowTopics: [{ key: "t1", title: "测试话题", state: "idle" }],
     meadowPens: [],
     barnTopics: [],
     timeline: [],
-    recentEntries: [],
+    recentEntries: [{ id: "e1", role: "collie", text: "测试主线动态" }],
     customSheepPositions: customPositions,
   };
 
@@ -272,9 +276,10 @@ test("Whistle drawer DOM hides coat row for custom-hero external skins, renders 
     globalThis.document = doc;
     globalThis.ColliePastureStore = storeMod;
     globalThis.ColliePastureSprites = sprites;
+    globalThis.ColliePastureDrawer = drawer;
     globalThis.ColliePastureAppearance = {
       getSkin: () => activeSkin,
-      getState: () => ({ coat: "border-collie", skin: activeSkin, effectiveTheme: "dark" }),
+      getState: () => ({ coat: activeCoat, skin: activeSkin, effectiveTheme: "dark" }),
       applyLook: () => { applyLookCalls++; },
     };
 
@@ -312,6 +317,7 @@ test("Whistle drawer DOM hides coat row for custom-hero external skins, renders 
       },
     ]);
 
+    // A. Whistle drawer itself MUST NOT render coat/variants/reset/tabs/topic-counts/recent-entries
     const root = new MockNode("div");
     const bodyEl = new MockNode("div");
     const footEl = new MockNode("div");
@@ -331,21 +337,72 @@ test("Whistle drawer DOM hides coat row for custom-hero external skins, renders 
       toast: (msg) => toasts.push(msg),
     });
 
-    // 1. Native pasture skin: shows 切换边牧毛色 + 6 coat pills + token count + 话题羊 copy
-    activeSkin = "pasture";
+    activeSkin = "multi-hero-ext";
     d.open("whistle", "router", { anchor: { x: 200, y: 200 } });
-    assert.equal(bodyEl.querySelector("[data-pet-control]").dataset.petControl, "coat");
-    assert.ok(bodyEl.textContent.includes("切换边牧毛色"));
-    assert.ok(bodyEl.textContent.includes("249.4K / 512.0K tokens"));
-    assert.equal(bodyEl.querySelectorAll(".coat-pill").length, 6);
-    assert.ok(bodyEl.textContent.includes("已有 3 只话题羊自定义摆放"));
+    assert.equal(bodyEl.querySelectorAll(".coat-pill").length, 0);
+    assert.equal(bodyEl.querySelectorAll(".pet-variant-pill").length, 0);
+    assert.equal(bodyEl.querySelectorAll(".tab-btn").length, 0);
+    assert.equal(bodyEl.querySelectorAll("details").length, 0);
+    assert.equal(bodyEl.textContent.includes("切换主角"), false);
+    assert.equal(bodyEl.textContent.includes("切换边牧毛色"), false);
+    assert.equal(bodyEl.textContent.includes("重置全部位置"), false);
+    assert.equal(bodyEl.textContent.includes("全部话题"), false);
+    assert.equal(bodyEl.textContent.includes("最近主线动态"), false);
+    assert.ok(bodyEl.querySelector(".whistle-textarea"), "Whistle drawer must keep the single clean input box");
+    assert.equal(root.dataset.placement, "bottom-center");
+
+    // B. Migrated pet appearance & layout reset controls now live in System Settings modal
+    const settingsRoot = new MockNode("div");
+    settingsRoot.ownerDocument = doc;
+    const settingsCtx = {
+      storage: mockStorage,
+      getSkinOptions: () => sprites.listSkins().map((s) => ({ value: s.id, label: s.label || s.id })),
+      onSelectCoat: (_ev, cid, clabel) => {
+        activeCoat = cid;
+        applyLookCalls++;
+        toasts.push(`已切换毛色：${clabel}`);
+      },
+      onSelectPetVariant: (sid, vid) => {
+        const matched = sprites.setSelectedPetVariantId(sid, vid, mockStorage);
+        applyLookCalls++;
+        if (matched) toasts.push(`已切换主角：${matched.name}`);
+        return matched;
+      },
+      getLayoutActionState: () => {
+        const cfg = sprites.getSkinConfig(activeSkin);
+        const u = drawer.resolveSkinTopicUnitLabel(cfg);
+        return {
+          customPosCount: Object.keys(fakeModel.customSheepPositions || {}).length,
+          meadowCount: fakeModel.meadowTopics.length,
+          topicUnit: u.unit,
+          topicCounter: u.counter,
+        };
+      },
+      onResetAllPositions: () => {
+        const cfg = sprites.getSkinConfig(activeSkin);
+        const u = drawer.resolveSkinTopicUnitLabel(cfg);
+        fakeStore.clearAllCustomSheepPositions();
+        toasts.push(`已恢复全部${u.unit}自动排布`);
+      },
+    };
+    const mgr = SettingsMod.createSettingsManager({ storage: mockStorage, ctx: settingsCtx });
+    const modal = SettingsMod.createSettingsModal({ root: settingsRoot, manager: mgr, ctx: settingsCtx });
+    modal.open();
+
+    // 1. Native pasture skin: shows 切换边牧毛色 + 6 coat pills + 话题羊 copy
+    activeSkin = "pasture";
+    modal.sync();
+    assert.equal(settingsRoot.querySelector("[data-pet-control]").dataset.petControl, "coat");
+    assert.ok(settingsRoot.textContent.includes("切换边牧毛色"));
+    assert.equal(settingsRoot.querySelectorAll(".coat-pill").length, 6);
+    assert.ok(settingsRoot.textContent.includes("已有 3 只话题羊自定义摆放"));
 
     // 2. Built-in shanshui skin: declares 5 ink-wash pet.variants -> shows 切换主角 + 5 variant pills
     activeSkin = "shanshui";
-    d.open("whistle", "router", { anchor: { x: 200, y: 200 } });
-    assert.equal(bodyEl.querySelector("[data-pet-control]").dataset.petControl, "variants");
-    assert.ok(bodyEl.textContent.includes("切换主角"));
-    const ssPills = bodyEl.querySelectorAll(".pet-variant-pill");
+    modal.sync();
+    assert.equal(settingsRoot.querySelector("[data-pet-control]").dataset.petControl, "variants");
+    assert.ok(settingsRoot.textContent.includes("切换主角"));
+    const ssPills = settingsRoot.querySelectorAll(".pet-variant-pill");
     assert.equal(ssPills.length, 5);
     assert.deepEqual(
       ssPills.map((p) => p.dataset.variantId),
@@ -356,35 +413,29 @@ test("Whistle drawer DOM hides coat row for custom-hero external skins, renders 
     assert.equal(sprites.getSelectedPetVariantId("shanshui", mockStorage), "crane");
     assert.equal(ssPills[1].classList.contains("active"), true);
     assert.ok(toasts.some((m) => m.includes("已切换主角：丹顶仙鹤")));
-    // Reset shanshui variant back to default collie
     sprites.setSelectedPetVariantId("shanshui", "collie", mockStorage);
 
-    // 3. External custom-hero skin without pet.variants: hides 切换边牧毛色 & coat pills, keeps token count & custom unit
+    // 3. External custom-hero skin without pet.variants: hides pet row, keeps custom unit copy in layout action
     activeSkin = "custom-hero-ext";
-    d.open("whistle", "router", { anchor: { x: 200, y: 200 } });
-    assert.equal(bodyEl.querySelector("[data-pet-control]").dataset.petControl, "hidden");
-    assert.equal(bodyEl.textContent.includes("切换边牧毛色"), false);
-    assert.equal(bodyEl.querySelectorAll(".coat-pill").length, 0);
-    assert.equal(bodyEl.querySelectorAll(".pet-variant-pill").length, 0);
-    assert.ok(bodyEl.textContent.includes("249.4K / 512.0K tokens"));
-    assert.ok(bodyEl.textContent.includes("已有 3 位道友自定义摆放"));
+    modal.sync();
+    assert.equal(settingsRoot.querySelector("[data-pet-control]").dataset.petControl, "hidden");
+    assert.equal(settingsRoot.querySelectorAll(".coat-pill").length, 0);
+    assert.equal(settingsRoot.querySelectorAll(".pet-variant-pill").length, 0);
+    assert.ok(settingsRoot.textContent.includes("已有 3 位道友自定义摆放"));
 
     // 4. External multi-hero skin with pet.variants: shows 切换主角 + variant pills, persists & syncs on click
     activeSkin = "multi-hero-ext";
-    d.open("whistle", "router", { anchor: { x: 200, y: 200 } });
-    assert.equal(bodyEl.querySelector("[data-pet-control]").dataset.petControl, "variants");
-    assert.equal(bodyEl.textContent.includes("切换边牧毛色"), false);
-    assert.ok(bodyEl.textContent.includes("切换主角"));
-    assert.ok(bodyEl.textContent.includes("249.4K / 512.0K tokens"));
-    assert.ok(bodyEl.textContent.includes("已有 3 个英雄自定义摆放"));
-    const vPills = bodyEl.querySelectorAll(".pet-variant-pill");
+    modal.sync();
+    assert.equal(settingsRoot.querySelector("[data-pet-control]").dataset.petControl, "variants");
+    assert.ok(settingsRoot.textContent.includes("切换主角"));
+    assert.ok(settingsRoot.textContent.includes("已有 3 个英雄自定义摆放"));
+    const vPills = settingsRoot.querySelectorAll(".pet-variant-pill");
     assert.equal(vPills.length, 2);
     assert.equal(vPills[0].classList.contains("active"), true);
     assert.equal(vPills[0].getAttribute("aria-checked"), "true");
     assert.equal(vPills[1].classList.contains("active"), false);
     assert.equal(vPills[1].querySelector("img").src, "./skins/multi-hero-ext/b-icon.webp");
 
-    // Click second variant -> persists to storage, triggers appearance.applyLook() for canvas+menu sync, updates active pill
     const prevLookCalls = applyLookCalls;
     vPills[1].click();
     assert.equal(sprites.getSelectedPetVariantId("multi-hero-ext", mockStorage), "hero-beta");
@@ -396,15 +447,15 @@ test("Whistle drawer DOM hides coat row for custom-hero external skins, renders 
 
     // 5. External backdrop-only skin without custom pet sprites: still shows 切换边牧毛色
     activeSkin = "backdrop-only-ext";
-    d.open("whistle", "router", { anchor: { x: 200, y: 200 } });
-    assert.equal(bodyEl.querySelector("[data-pet-control]").dataset.petControl, "coat");
-    assert.ok(bodyEl.textContent.includes("切换边牧毛色"));
-    assert.equal(bodyEl.querySelectorAll(".coat-pill").length, 6);
+    modal.sync();
+    assert.equal(settingsRoot.querySelector("[data-pet-control]").dataset.petControl, "coat");
+    assert.ok(settingsRoot.textContent.includes("切换边牧毛色"));
+    assert.equal(settingsRoot.querySelectorAll(".coat-pill").length, 6);
 
-    // Clicking reset all uses skin unit label in toast
+    // Clicking reset all in settings uses skin unit label in toast
     activeSkin = "custom-hero-ext";
-    d.open("whistle", "router", { anchor: { x: 200, y: 200 } });
-    const resetBtn = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("重置全部位置"));
+    modal.sync();
+    const resetBtn = settingsRoot.querySelectorAll("button").find((b) => b.textContent.includes("重置全部位置"));
     assert.ok(resetBtn);
     resetBtn.click();
     assert.ok(toasts.some((m) => m.includes("已恢复全部道友自动排布")));
@@ -414,6 +465,7 @@ test("Whistle drawer DOM hides coat row for custom-hero external skins, renders 
     globalThis.ColliePastureStore = prevStore;
     globalThis.ColliePastureSprites = prevSprites;
     globalThis.ColliePastureAppearance = prevAppearance;
+    globalThis.ColliePastureDrawer = prevDrawer;
   }
 });
 

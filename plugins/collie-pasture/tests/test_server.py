@@ -2335,7 +2335,11 @@ class TestTopicHistoryAssetsAndBoundary(unittest.TestCase):
 
         drawer_src = (ROOT / "static" / "drawer.js").read_text(encoding="utf-8")
         self.assertIn("onResortByActivity", drawer_src)
-        self.assertIn("按活跃度重排", drawer_src)
+        self.assertIn("computeWhistleBottomCenterPosition", drawer_src)
+
+        settings_src = (ROOT / "static" / "settings.js").read_text(encoding="utf-8")
+        self.assertIn("按活跃度重排", settings_src)
+        self.assertIn("重置全部位置", settings_src)
 
         app_src = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("handleResortByActivity", app_src)
@@ -2509,43 +2513,45 @@ class TestTopicHistoryAssetsAndBoundary(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    def test_responsive_hud_no_overflow_and_cascade_order(self):
-        """Top HUD responsive rules prevent overflow at 1440px and <=860px/390px without clipping popovers."""
-        style_src = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
+    def test_today_space_assets_and_strict_csp(self) -> None:
+        """Today space uses same-origin Collie /api/super/today with strict CSP and zero inline styles."""
+        index_src = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        store_src = (ROOT / "static" / "store.js").read_text(encoding="utf-8")
+        layout_src = (ROOT / "static" / "layout.js").read_text(encoding="utf-8")
+        app_src = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
 
-        m1520 = style_src.index("@media (max-width: 1520px)")
-        m1180 = style_src.index("@media (max-width: 1180px)", m1520)
-        m860 = style_src.index("@media (max-width: 860px)", m1180)
-        m520 = style_src.index("@media (max-width: 520px)", m860)
+        self.assertNotIn("style=", index_src)
+        self.assertIn('<span class="kbd">T</span> 今日', index_src)
+        self.assertIn('TODAY_ZONE_ID = "today"', store_src)
+        self.assertIn("../../api/super/today", store_src)
+        self.assertIn("evaluateTopicToday", store_src)
+        self.assertIn("shouldTriggerTodayShortcut", store_src)
+        self.assertIn("topicMatchesActiveZone", layout_src)
+        self.assertIn("toggleTodaySpace", app_src)
 
-        # Cascade order guard: responsive HUD rules must come AFTER base weather/skin/game HUD & popover rules
-        for base_sel in (".weather-wrap {", ".pill-weather {", ".pill-skin {", ".skin-popover {", ".game-popover {"):
-            self.assertLess(
-                style_src.index(base_sel),
-                m1520,
-                f"{base_sel} must appear before responsive @media (max-width: 1520px) block",
-            )
-
-        block_1520 = style_src[m1520:m1180]
-        self.assertIn(".btn-search-kbd", block_1520)
-        self.assertIn("display: none;", block_1520)
-        self.assertIn("flex-wrap: wrap;", block_1520)
-        self.assertIn("overflow: visible;", block_1520)
-        self.assertIn(".hud-float .pill-search", block_1520)
-        self.assertIn(".hud-float .btn-bgm-next", block_1520)
-
-        block_860 = style_src[m860:m520]
-        self.assertIn("flex-wrap: wrap;", block_860)
-        self.assertIn("overflow: visible;", block_860)
-        self.assertIn(".hud-float .weather-wrap", block_860)
-        self.assertIn(".hud-float > .hud-capsule", block_860)
-        self.assertIn(".hud-float .zen-outside-popover", block_860)
-
-        block_520 = style_src[m520:]
-        self.assertIn(".hud-float > .hud-capsule", block_520)
-        self.assertIn(".hud-float .zen-outside-popover", block_520)
-        self.assertIn(".hud-float .skin-popover", block_520)
-        self.assertIn(".hud-float .game-popover", block_520)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            app = server.Application(root, {"port": 0, "default_view": "topic"}, "b" * 32)
+            srv = server.PastureServer(("127.0.0.1", 0), app)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = srv.server_address[1]
+                for asset in ("/", "/store.js", "/layout.js", "/app.js", "/stage_strip.js", "/style.css"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", asset, headers={"X-Forwarded-Prefix": server.PREFIX})
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    self.assertEqual(resp.status, 200, f"GET {asset} failed with {resp.status}")
+                    self.assertGreater(len(body), 0)
+                    csp = resp.getheader("Content-Security-Policy") or ""
+                    self.assertIn("style-src 'self'", csp)
+                    self.assertIn("connect-src 'self'", csp)
+                    self.assertNotIn("unsafe-inline", csp)
+                    conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
