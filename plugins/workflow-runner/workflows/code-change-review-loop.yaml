@@ -126,7 +126,7 @@ steps:
     needs:
       - collect_and_test
       - auto_fix
-    when: "{{ steps.collect_and_test.output.has_diff or steps.auto_fix.status == 'completed' }}"
+    when: "{{ (steps.auto_fix.status == 'completed' and steps.auto_fix.output.test_ok) or (steps.auto_fix.status == 'skipped' and steps.collect_and_test.output.has_diff and steps.collect_and_test.output.test_ok) }}"
     safety: read_only
     worker_kind: codex
     effort: high
@@ -165,8 +165,8 @@ steps:
 
       目标仓库：`{{ inputs.repo_path }}`
       基准引用：`{{ inputs.base_ref }}`
-      前置单测结果：`test_ok={{ steps.collect_and_test.output.test_ok }}`
-      修复步骤状态：`{{ steps.auto_fix.status }}`（摘要：{{ steps.auto_fix.summary | default('未触发修复') }}）
+      首轮单测结果：`test_ok={{ steps.collect_and_test.output.test_ok }}`
+      修复步骤状态：`{{ steps.auto_fix.status }}`（复测 `test_ok={{ steps.auto_fix.output.test_ok | default('未执行') }}`，摘要：{{ steps.auto_fix.summary | default('未触发修复') }}）
 
       审查要求：
       1. 检查 `{{ inputs.repo_path }}` 相对 `{{ inputs.base_ref }}` 的全部本地改动（含暂存与工作区改动），重点核查正确性、安全边界、并发/状态一致性与回归风险；
@@ -177,11 +177,16 @@ steps:
     title: 交付 / 提 PR 人工拍板
     type: gate
     needs:
+      - collect_and_test
+      - auto_fix
       - independent_review
+    when: "{{ steps.independent_review.status == 'completed' and steps.independent_review.output.p0_count == 0 and steps.independent_review.output.verdict != 'request_changes' and ((steps.auto_fix.status == 'completed' and steps.auto_fix.output.test_ok) or (steps.auto_fix.status == 'skipped' and steps.collect_and_test.output.test_ok)) }}"
     safety: read_only
     gate_prompt: |
       本地代码改动与独立 Code Review 已完成（本工作流严格本地运行，未执行 git push 或对外发送）：
       - 目标仓库：`{{ inputs.repo_path }}`（基准：`{{ inputs.base_ref }}`）
+      - 首轮单测：`test_ok={{ steps.collect_and_test.output.test_ok }}`（exit_code=`{{ steps.collect_and_test.output.test_exit_code }}`）
+      - 修复与复测：`{{ steps.auto_fix.status }}`（复测 `test_ok={{ steps.auto_fix.output.test_ok | default('未触发修复，沿用首轮单测') }}`，摘要：{{ steps.auto_fix.summary | default('未触发修复') }}）
       - Review 结论：{{ steps.independent_review.output.verdict | default('unknown') }}（P0={{ steps.independent_review.output.p0_count | default(0) }}，P1={{ steps.independent_review.output.p1_count | default(0) }}）
       - 审查摘要：{{ steps.independent_review.output.summary | default('无') }}
       - 评审产物：`{{ steps.independent_review.artifact_path }}/output.json`
@@ -197,3 +202,29 @@ steps:
       - label: 暂缓搁置
         value: defer
         description: 保留本地改动与评审产物，暂不交付
+
+  - id: blocked_gate
+    title: 评审未通过 / 阻塞处理人工拍板
+    type: gate
+    needs:
+      - collect_and_test
+      - auto_fix
+      - independent_review
+    when: "{{ (steps.auto_fix.status == 'completed' and not steps.auto_fix.output.test_ok) or (steps.auto_fix.status == 'skipped' and not steps.collect_and_test.output.test_ok) or (steps.independent_review.status == 'completed' and (steps.independent_review.output.p0_count > 0 or steps.independent_review.output.verdict == 'request_changes')) }}"
+    safety: read_only
+    gate_prompt: |
+      【交付已阻塞】当前运行存在未通过的单测或未清零的阻塞评审结论（已拦截批准交付选项）：
+      - 目标仓库：`{{ inputs.repo_path }}`（基准：`{{ inputs.base_ref }}`）
+      - 单测与修复：首轮 `test_ok={{ steps.collect_and_test.output.test_ok }}`，`auto_fix` 状态 `{{ steps.auto_fix.status }}`（复测 `test_ok={{ steps.auto_fix.output.test_ok | default('未执行') }}`，摘要：{{ steps.auto_fix.output.summary | default('无') }}）
+      - 独立 Review 状态：`{{ steps.independent_review.status }}`（结论 `{{ steps.independent_review.output.verdict | default('未执行') }}`，P0=`{{ steps.independent_review.output.p0_count | default(0) }}`，P1=`{{ steps.independent_review.output.p1_count | default(0) }}`）
+      - 审查摘要：{{ steps.independent_review.output.summary | default('未进入审查或无摘要') }}
+      - 产物位置：`{{ steps.auto_fix.artifact_path }}/output.json` · `{{ steps.independent_review.artifact_path }}/output.json`
+
+      请拍板处理方式（如需继续修复，可先对 `auto_fix` 发起 Reopen 返工）：
+    options:
+      - label: 再补一轮修复
+        value: request_fix
+        description: 暂不交付，需继续在本地修复阻塞问题后重新验证
+      - label: 暂缓搁置
+        value: defer
+        description: 保留本地改动与失败/审查日志，暂不交付

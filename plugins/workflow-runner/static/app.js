@@ -424,32 +424,197 @@
     return { value: nextValue, selectionStart: nextStart, selectionEnd: nextEnd };
   }
 
+  function buildGateDecisionPayload({ choice, note = "", requestId = null, expectedGeneration = 0 }) {
+    const genNum = Number(expectedGeneration);
+    const payload = {
+      choice: String(choice || "").trim(),
+      note: String(note || "").trim(),
+      expected_generation: Number.isInteger(genNum) && genNum >= 0 ? genNum : 0,
+    };
+    if (requestId) {
+      payload.request_id = String(requestId);
+    }
+    return payload;
+  }
+
+  function buildGatePreviewPayload({ choice, note = "", expectedGeneration = 0 }) {
+    const genNum = Number(expectedGeneration);
+    return {
+      choice: String(choice || "").trim(),
+      note: String(note || "").trim(),
+      expected_generation: Number.isInteger(genNum) && genNum >= 0 ? genNum : 0,
+    };
+  }
+
+  function buildStartRunPayload({ workflowId, inputs = {}, expectedEtag = null }) {
+    const payload = {
+      workflow_id: String(workflowId || "").trim(),
+      inputs: inputs && typeof inputs === "object" ? inputs : {},
+    };
+    if (typeof expectedEtag === "string" && expectedEtag.trim()) {
+      payload.expected_etag = expectedEtag.trim();
+    }
+    return payload;
+  }
+
+  function resolveChoiceAliases(gateStep, choice) {
+    const aliases = new Set();
+    if (choice === null || choice === undefined) return aliases;
+    const raw = String(choice).trim();
+    if (!raw) return aliases;
+    aliases.add(raw);
+    const opts = gateStep && Array.isArray(gateStep.options) ? gateStep.options : [];
+    for (const opt of opts) {
+      if (typeof opt === "string") {
+        if (opt.trim() === raw) aliases.add(opt.trim());
+      } else if (opt && typeof opt === "object") {
+        const lbl = typeof opt.label === "string" ? opt.label.trim() : "";
+        const val = typeof opt.value === "string" ? opt.value.trim() : "";
+        if ((lbl && raw === lbl) || (val && raw === val)) {
+          if (lbl) aliases.add(lbl);
+          if (val) aliases.add(val);
+        }
+      }
+    }
+    return aliases;
+  }
+
+  function unescapeDslStringLiteral(rawQuoted) {
+    const s = String(rawQuoted || "");
+    if (s.length < 2) return s;
+    const inner = s.slice(1, -1);
+    const out = [];
+    for (let i = 0; i < inner.length; i += 1) {
+      if (inner[i] === "\\" && i + 1 < inner.length) {
+        const nxt = inner[i + 1];
+        if (nxt === "n") out.push("\n");
+        else if (nxt === "t") out.push("\t");
+        else if (nxt === "r") out.push("\r");
+        else out.push(nxt);
+        i += 1;
+      } else {
+        out.push(inner[i]);
+      }
+    }
+    return out.join("");
+  }
+
+  function parseDslStringList(rawListInner) {
+    const items = [];
+    const s = String(rawListInner || "").trim();
+    if (!s) return items;
+    let i = 0;
+    while (i < s.length) {
+      while (i < s.length && /\s/.test(s[i])) i += 1;
+      if (i >= s.length) break;
+      const q = s[i];
+      if (q !== "'" && q !== '"') return null;
+      let j = i + 1;
+      while (j < s.length) {
+        if (s[j] === "\\" && j + 1 < s.length) {
+          j += 2;
+          continue;
+        }
+        if (s[j] === q) break;
+        j += 1;
+      }
+      if (j >= s.length || s[j] !== q) return null;
+      items.push(unescapeDslStringLiteral(s.slice(i, j + 1)));
+      i = j + 1;
+      while (i < s.length && /\s/.test(s[i])) i += 1;
+      if (i < s.length) {
+        if (s[i] !== ",") return null;
+        i += 1;
+      }
+    }
+    return items;
+  }
+
   function predictDownstreamForChoice(snapSteps, gateStepId, choice) {
     const steps = Array.isArray(snapSteps) ? snapSteps : [];
     const downstreamIds = computeDownstreamIds(steps, gateStepId).filter((id) => id !== gateStepId);
     const byId = new Map(steps.map((s) => [s.id, s]));
+    const gateStep = byId.get(gateStepId) || null;
+    const choiceAliases = resolveChoiceAliases(gateStep, choice);
     const willRun = [];
     const willSkip = [];
+    const uncertain = [];
+    const outcomeById = new Map();
+    const escId = gateStepId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const attrPattern = `(?:choice|choice_value|output\\.choice|output\\.choice_value)`;
+    const strPattern = `('(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\])*")`;
+    const eqRe = new RegExp(`^steps\\.${escId}\\.${attrPattern}\\s*(==|!=)\\s*${strPattern}$`);
+    const revEqRe = new RegExp(`^${strPattern}\\s*(==|!=)\\s*steps\\.${escId}\\.${attrPattern}$`);
+    const inRe = new RegExp(`^steps\\.${escId}\\.${attrPattern}\\s+(not\\s+in|in)\\s+\\[(.*)\\]$`);
 
     for (const sid of downstreamIds) {
       const st = byId.get(sid);
       if (!st) continue;
+      const depStates = (st.needs || []).map((dep) => outcomeById.get(dep) || "known");
       const when = String(st.when || "")
         .replace(/^\{\{\s*/, "")
         .replace(/\s*\}\}$/, "")
         .trim();
-      let matched = true;
-      if (when && choice !== null && choice !== undefined) {
-        const eqRe = new RegExp(`^steps\\.${gateStepId.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&")}\\.choice\\s*(==|!=)\\s*(['"])(.*?)\\2$`);
+      let outcome = "will_run";
+
+      if (!when) {
+        if (depStates.includes("will_skip")) outcome = "will_skip";
+        else if (depStates.includes("uncertain")) outcome = "uncertain";
+        else outcome = "will_run";
+      } else if (choiceAliases.size > 0) {
         const m = eqRe.exec(when);
+        const rm = !m ? revEqRe.exec(when) : null;
         if (m) {
-          matched = m[1] === "==" ? choice === m[3] : choice !== m[3];
+          const decoded = unescapeDslStringLiteral(m[2]);
+          const hit = choiceAliases.has(decoded);
+          outcome = (m[1] === "==" ? hit : !hit) ? "will_run" : "will_skip";
+        } else if (rm) {
+          const decoded = unescapeDslStringLiteral(rm[1]);
+          const hit = choiceAliases.has(decoded);
+          outcome = (rm[2] === "==" ? hit : !hit) ? "will_run" : "will_skip";
+        } else {
+          const im = inRe.exec(when);
+          const listItems = im ? parseDslStringList(im[2]) : null;
+          if (im && listItems !== null) {
+            const hit = listItems.some((v) => choiceAliases.has(v));
+            outcome = (im[1].startsWith("not") ? !hit : hit) ? "will_run" : "will_skip";
+          } else {
+            outcome = "uncertain";
+          }
         }
+        if (outcome === "will_run" && depStates.includes("uncertain")) {
+          outcome = "uncertain";
+        }
+      } else {
+        outcome = "uncertain";
       }
-      if (matched) willRun.push(st);
-      else willSkip.push(st);
+
+      outcomeById.set(sid, outcome);
+      if (outcome === "will_run") willRun.push(st);
+      else if (outcome === "will_skip") willSkip.push(st);
+      else uncertain.push(st);
     }
-    return { willRun, willSkip };
+    return { willRun, willSkip, uncertain };
+  }
+
+  function shouldApplyRunMutationResponse(currentState, targetRunId, returnedRun) {
+    if (!currentState || !targetRunId || !returnedRun) return false;
+    return (
+      currentState.mode === "run" &&
+      currentState.activeRunId === targetRunId &&
+      returnedRun.run_id === targetRunId
+    );
+  }
+
+  function resolveVisibleRunId(currentState) {
+    if (!currentState || currentState.mode !== "run") return null;
+    if (currentState.activeRun && currentState.activeRun.run_id) {
+      if (currentState.activeRunId && currentState.activeRun.run_id !== currentState.activeRunId) {
+        return null;
+      }
+      return currentState.activeRun.run_id;
+    }
+    return currentState.activeRunId || null;
   }
 
   function isSafeHttpUrl(rawUrl) {
@@ -1108,7 +1273,13 @@
     MAX_VISIBLE_TOASTS,
     DEFAULT_FALLBACK_ENGINES,
     applyBlockIndent,
+    buildGateDecisionPayload,
+    buildGatePreviewPayload,
+    buildStartRunPayload,
+    unescapeDslStringLiteral,
     predictDownstreamForChoice,
+    shouldApplyRunMutationResponse,
+    resolveVisibleRunId,
     computeDownstreamIds,
     isSafeHttpUrl,
     appendInlineMarkdown,
@@ -2492,6 +2663,11 @@
           res.hook,
           res.started.run_id
         );
+      } else if (startAfter && res.start_failed) {
+        await selectWorkflow(res.id, { force: true });
+        const startErrMsg = res.start_error || "启动试跑失败";
+        showToast(`已批准启用「${res.name || res.id}」v${res.version}，但启动试跑失败：${startErrMsg}`, "err");
+        showErrorBanner(`草案已批准上线，但试跑启动失败：${startErrMsg}`);
       } else {
         await selectWorkflow(res.id, { force: true });
         showToast(`已批准启用工作流「${res.name || res.id}」v${res.version}`, "ok");
@@ -3335,7 +3511,7 @@
     });
   }
 
-  async function saveActiveWorkflow({ silentToast = false, forceOverwrite = false } = {}) {
+  async function saveActiveWorkflow({ silentToast = false, forceOverwrite = false, explicitYaml = null } = {}) {
     if (state.mode === "run") {
       if (!silentToast) showToast("运行态只读，请返回编辑态保存定义");
       return false;
@@ -3347,7 +3523,10 @@
     }
 
     let body;
-    if (state.view === "yaml") {
+    if (explicitYaml !== null) {
+      state.yamlText = String(explicitYaml);
+      body = { yaml: state.yamlText };
+    } else if (state.view === "yaml") {
       state.yamlText = $("yaml-textarea").value;
       body = { yaml: state.yamlText };
     } else if (state.workflowModel) {
@@ -3381,17 +3560,17 @@
         const displayName = (saved.spec && saved.spec.name) || saved.id;
         showToast(`已保存工作流「${displayName}」`, "ok");
       }
-      return true;
+      return saved;
     } catch (err) {
       const code = err.data && err.data.code;
       if (err.status === 409 && (code === "etag_conflict" || code === "deleted_conflict")) {
         openConflictResolutionModal(wfId, code, err.message);
-        return false;
+        return null;
       }
       const errs = (err.data && Array.isArray(err.data.details) && err.data.details) || [err.message];
       setValidationBadge(false, errs);
       showToast(`保存失败：${err.message}`, "err");
-      return false;
+      return null;
     }
   }
 
@@ -3730,16 +3909,56 @@
     });
   }
 
-  function openRunLaunchModal({ prefillInputs = null, modalTitle = null } = {}) {
+  async function openRunLaunchModal({ prefillInputs = null, modalTitle = null } = {}) {
     if (state.authBlocked) return;
-    const spec =
+    let spec =
       state.mode === "run" && state.activeRun
         ? state.activeRun.workflow_snapshot
         : state.workflowModel;
+    let pinnedYaml = null;
+    let pinnedWorkflowId = state.activeWorkflowId || (spec && spec.id) || null;
+    let yamlEdited = false;
+
+    if (state.mode === "edit" && state.view === "yaml") {
+      const ta = $("yaml-textarea");
+      if (ta) {
+        const currentYaml = ta.value;
+        yamlEdited = Boolean(state.yamlDirtyFromText || currentYaml !== state.yamlText || !spec);
+        if (yamlEdited || state.dirty) {
+          try {
+            const valRes = await api("api/workflows/validate", {
+              method: "POST",
+              body: { yaml: currentYaml },
+            });
+            if (!valRes || !valRes.valid || !valRes.spec) {
+              const errs = (valRes && Array.isArray(valRes.errors) && valRes.errors) || ["当前 YAML 校验失败"];
+              setValidationBadge(false, errs);
+              showToast(`当前 YAML 存在校验错误，请修复后再启动：${errs[0]}`, "err");
+              return;
+            }
+            spec = valRes.spec;
+            pinnedYaml = currentYaml;
+            pinnedWorkflowId = state.activeWorkflowId || spec.id;
+            setValidationBadge(true, []);
+          } catch (err) {
+            const errs = (err.data && Array.isArray(err.data.details) && err.data.details) || [err.message];
+            setValidationBadge(false, errs);
+            showToast(`校验当前 YAML 失败：${err.message}`, "err");
+            return;
+          }
+        }
+      }
+    }
+
     if (!spec) {
       showToast("请先选择一个有效的工作流", "err");
       return;
     }
+
+    const pinnedEtag =
+      !specOverride && state.activeWorkflowId === (pinnedWorkflowId || spec.id) && state.activeWorkflowEtag
+        ? state.activeWorkflowEtag
+        : null;
 
     const inputValues = {};
     const fields = [];
@@ -3856,7 +4075,8 @@
 
       for (const [key, ispec] of Object.entries(inputsSchema)) {
         const val = inputValues[key];
-        if (ispec.required && ispec.type === "string" && (!val || !String(val).trim())) {
+        const isEmpty = val === undefined || val === null || String(val).trim() === "";
+        if (ispec.required && isEmpty) {
           errBox.textContent = `必填项「${ispec.description || key}」(${key}) 不能为空`;
           return;
         }
@@ -3873,26 +4093,55 @@
       else if (launchBtn) launchBtn.textContent = "启动中…";
 
       try {
-        if (saveFirst) {
-          const savedOk = await saveActiveWorkflow({ silentToast: true });
-          if (!savedOk) {
-            errBox.textContent = "保存工作流失败，请先修复校验错误后再启动";
-            if (launchBtn) {
-              launchBtn.disabled = false;
-              launchBtn.textContent = "▶ 启动 Run";
+          let savedRes = null;
+          if (saveFirst) {
+            if (pinnedYaml !== null) {
+              const ta = $("yaml-textarea");
+              if (ta && ta.value !== pinnedYaml) {
+                errBox.textContent = "YAML 内容在弹窗打开后已被修改，请关闭并重新打开启动窗口";
+                if (launchBtn) {
+                  launchBtn.disabled = false;
+                  launchBtn.textContent = "▶ 启动 Run";
+                }
+                if (saveAndLaunchBtn) {
+                  saveAndLaunchBtn.disabled = false;
+                  saveAndLaunchBtn.textContent = "保存并启动";
+                }
+                return;
+              }
             }
-            if (saveAndLaunchBtn) {
-              saveAndLaunchBtn.disabled = false;
-              saveAndLaunchBtn.textContent = "保存并启动";
+            savedRes = await saveActiveWorkflow({
+              silentToast: true,
+              explicitYaml: pinnedYaml,
+            });
+            if (!savedRes) {
+              errBox.textContent = "保存工作流失败，请先修复校验错误后再启动";
+              if (launchBtn) {
+                launchBtn.disabled = false;
+                launchBtn.textContent = "▶ 启动 Run";
+              }
+              if (saveAndLaunchBtn) {
+                saveAndLaunchBtn.disabled = false;
+                saveAndLaunchBtn.textContent = "保存并启动";
+              }
+              return;
             }
-            return;
           }
-        }
 
-        const res = await api("api/runs", {
-          method: "POST",
-          body: { workflow_id: spec.id, inputs: payloadInputs },
-        });
+          const launchWfId = saveFirst
+            ? ((savedRes && savedRes.id) || spec.id)
+            : (pinnedWorkflowId || spec.id);
+          const launchExpectedEtag = saveFirst
+            ? (savedRes && savedRes.etag) || null
+            : pinnedEtag;
+          const res = await api("api/runs", {
+            method: "POST",
+            body: buildStartRunPayload({
+              workflowId: launchWfId,
+              inputs: payloadInputs,
+              expectedEtag: launchExpectedEtag,
+            }),
+          });
         closeModal();
         const createdStatus = res.run && res.run.status;
         if (state.runFilter !== "all" && createdStatus && state.runFilter !== createdStatus) {
@@ -3922,7 +4171,7 @@
       }
     };
 
-    const isDirtyEdit = state.mode === "edit" && state.dirty;
+    const isDirtyEdit = state.mode === "edit" && (state.dirty || yamlEdited);
     launchBtn = el("button", {
       className: isDirtyEdit ? "btn btn-secondary" : "btn btn-primary",
       type: "button",
@@ -4027,23 +4276,26 @@
         reopenBtn.disabled = true;
         reopenBtn.textContent = "返工提交中…";
       }
+      const targetRunId = run.run_id;
       try {
-        const res = await api(`api/runs/${encodeURIComponent(run.run_id)}/reopen`, {
+        const res = await api(`api/runs/${encodeURIComponent(targetRunId)}/reopen`, {
           method: "POST",
           body: { step_id: targetId, reason: reasonInput.value.trim() },
         });
         for (const sid of res.result.reset_steps || []) {
-          clearGateDraft(run.run_id, sid);
+          clearGateDraft(targetRunId, sid);
         }
-        state.activeRun = res.run;
-        state.lastActiveRunSig = runDetailFingerprint(res.run);
+        if (shouldApplyRunMutationResponse(state, targetRunId, res.run)) {
+          state.activeRun = res.run;
+          state.lastActiveRunSig = runDetailFingerprint(res.run);
+        }
         closeModal();
         await loadRunList();
         renderAll();
         showHookToast(
           `已返工 ${targetId}（重置 ${res.result.reset_steps.length} 步）`,
           res.hook,
-          run.run_id
+          targetRunId
         );
       } catch (err) {
         showToast(`返工失败：${err.message}`, "err");
@@ -4074,10 +4326,60 @@
   }
 
   // ---- H3: Gate Decision Secondary Confirmation Modal ----
-  function openGateConfirmModal({ run, step, choice, note, onConfirm }) {
+  async function openGateConfirmModal({ run, step, choice, note, expectedGeneration, onConfirm }) {
+    const targetRunId = run.run_id;
+    const pinnedGeneration = Number(
+      expectedGeneration !== undefined && expectedGeneration !== null
+        ? expectedGeneration
+        : step.generation || 0
+    );
     const snapSteps = (run.workflow_snapshot && run.workflow_snapshot.steps) || [];
-    const { willRun, willSkip } = predictDownstreamForChoice(snapSteps, step.step_id, choice);
-    const hasWrite = willRun.some((s) => s.safety && s.safety !== "read_only");
+    let willRun = [];
+    let willSkip = [];
+    let uncertain = [];
+    let previewConfirmed = false;
+
+    try {
+      const previewRes = await api(
+        `api/runs/${encodeURIComponent(targetRunId)}/gates/${encodeURIComponent(step.step_id)}/preview`,
+        {
+          method: "POST",
+          body: buildGatePreviewPayload({
+            choice,
+            note,
+            expectedGeneration: pinnedGeneration,
+          }),
+        }
+      );
+      if (state.mode !== "run" || state.activeRunId !== targetRunId) {
+        return;
+      }
+      const pv = (previewRes && previewRes.preview) || {};
+      willRun = Array.isArray(pv.will_run) ? pv.will_run : [];
+      willSkip = Array.isArray(pv.will_skip) ? pv.will_skip : [];
+      uncertain = Array.isArray(pv.uncertain) ? pv.uncertain : [];
+      previewConfirmed = true;
+    } catch (err) {
+      if (state.mode !== "run" || state.activeRunId !== targetRunId) {
+        return;
+      }
+      if (err && (err.status === 409 || /代际|冲突/.test(String(err.message || "")))) {
+        showToast(`门禁代际已变更：${err.message}`, "err");
+        try {
+          await selectRun(targetRunId, { autoFit: false });
+        } catch (_) {
+          /* ignore */
+        }
+        return;
+      }
+      const fallback = predictDownstreamForChoice(snapSteps, step.step_id, choice);
+      willRun = fallback.willRun;
+      willSkip = fallback.willSkip;
+      uncertain = fallback.uncertain;
+      previewConfirmed = false;
+    }
+
+    const hasWrite = [...willRun, ...uncertain].some((s) => s.safety && s.safety !== "read_only");
 
     const impactNodes = [];
     if (willRun.length > 0) {
@@ -4100,8 +4402,37 @@
           })
         )
       );
-    } else {
-      impactNodes.push(el("div", { className: "muted", text: "该选项不会触发额外下游写入步骤，将直接收敛本次运行。" }));
+    }
+    if (uncertain.length > 0) {
+      impactNodes.push(
+        el(
+          "div",
+          { className: "panel-card gate-card" },
+          el("div", {
+            className: "panel-card-title",
+            text: `可能触发的下游步骤（条件待运行时确定，共 ${uncertain.length} 步）`,
+          }),
+          ...uncertain.map((st) => {
+            const safetyCode = st.safety || "read_only";
+            return el(
+              "div",
+              { className: "card-row" },
+              el("span", { text: `${st.title || st.id} (${st.id})` }),
+              el("span", {
+                className: `node-tag safety-${safetyCode}`,
+                text: SAFETY_SHORT[safetyCode] || safetyCode,
+              })
+            );
+          })
+        )
+      );
+    }
+    if (willRun.length === 0 && uncertain.length === 0) {
+      if (previewConfirmed) {
+        impactNodes.push(el("div", { className: "muted", text: "服务端条件求值确认：该选项不会触发额外下游步骤，将直接收敛本次运行。" }));
+      } else {
+        impactNodes.push(el("div", { className: "badge badge-warn", text: "未能完成服务端分支预览，提交后可能触发下游步骤（含潜在写入），请核对后再确认。" }));
+      }
     }
     if (willSkip.length > 0) {
       impactNodes.push(
@@ -4114,7 +4445,7 @@
 
     const doSubmit = async () => {
       closeModal({ invokeOnClose: false });
-      await onConfirm();
+      await onConfirm(pinnedGeneration);
     };
 
     openModal({
@@ -4123,7 +4454,12 @@
         el(
           "div",
           { className: "panel-card gate-card" },
-          el("div", { className: "card-row" }, el("strong", { text: `卡点：${step.title || step.step_id}` })),
+          el(
+            "div",
+            { className: "card-row" },
+            el("strong", { text: `卡点：${step.title || step.step_id}` }),
+            el("span", { className: "muted mono", text: `gen=${pinnedGeneration}` })
+          ),
           el("div", {}, "已选拍板动作：", el("strong", { text: `「${choice}」` })),
           note ? el("div", { className: "muted", text: `拍板意见：${note}` }) : null
         ),
@@ -6059,7 +6395,9 @@
         optButtons.push(btn);
       }
 
-      const executeGateDecision = async () => {
+      const seenGeneration = Number(step.generation || 0);
+      const targetRunId = run.run_id;
+      const executeGateDecision = async (expectedGeneration = seenGeneration) => {
         if (draft.submitting || !draft.choice) return;
         draft.submitting = true;
         syncGateBtnState();
@@ -6068,28 +6406,43 @@
 
         try {
           const res = await api(
-            `api/runs/${encodeURIComponent(run.run_id)}/gates/${encodeURIComponent(step.step_id)}/decide`,
+            `api/runs/${encodeURIComponent(targetRunId)}/gates/${encodeURIComponent(step.step_id)}/decide`,
             {
               method: "POST",
-              body: {
+              body: buildGateDecisionPayload({
                 choice: draft.choice,
-                note: (draft.note || "").trim(),
-                request_id: draft.requestId,
-              },
+                note: draft.note,
+                requestId: draft.requestId,
+                expectedGeneration,
+              }),
             }
           );
-          clearGateDraft(run.run_id, step.step_id);
-          state.activeRun = res.run;
-          state.lastActiveRunSig = runDetailFingerprint(res.run);
+          clearGateDraft(targetRunId, step.step_id);
+          if (shouldApplyRunMutationResponse(state, targetRunId, res.run)) {
+            state.activeRun = res.run;
+            state.lastActiveRunSig = runDetailFingerprint(res.run);
+          }
           await loadRunList();
           renderAll();
-          showHookToast(`拍板完成：${res.result.choice}`, res.hook, run.run_id);
+          showHookToast(`拍板完成：${res.result.choice}`, res.hook, targetRunId);
         } catch (err) {
           draft.submitting = false;
           showToast(`拍板失败：${err.message}`, "err");
           syncGateBtnState();
           noteInput.disabled = false;
           optButtons.forEach((b) => (b.disabled = false));
+          if (
+            err &&
+            (err.status === 409 || /代际|冲突/.test(String(err.message || ""))) &&
+            state.mode === "run" &&
+            state.activeRunId === targetRunId
+          ) {
+            try {
+              await selectRun(targetRunId, { autoFit: false });
+            } catch (_) {
+              /* ignore refresh error */
+            }
+          }
         }
       };
 
@@ -6101,12 +6454,13 @@
             showToast("请先选择一个拍板选项", "err");
             return;
           }
-          // H3: Always confirm before submitting gate decision, showing downstream impact & safety level
+          // H3: Always confirm before submitting gate decision, pinning the observed gate generation
           openGateConfirmModal({
             run,
             step,
             choice: draft.choice,
             note: (draft.note || "").trim(),
+            expectedGeneration: seenGeneration,
             onConfirm: executeGateDecision,
           });
         },
@@ -6792,11 +7146,14 @@
     });
 
     $("btn-run-pause").addEventListener("click", async () => {
-      if (!state.activeRunId) return;
+      const targetRunId = resolveVisibleRunId(state);
+      if (!targetRunId) return;
       try {
-        const res = await api(`api/runs/${encodeURIComponent(state.activeRunId)}/pause`, { method: "POST", body: {} });
-        state.activeRun = res.run;
-        state.lastActiveRunSig = runDetailFingerprint(res.run);
+        const res = await api(`api/runs/${encodeURIComponent(targetRunId)}/pause`, { method: "POST", body: {} });
+        if (shouldApplyRunMutationResponse(state, targetRunId, res.run)) {
+          state.activeRun = res.run;
+          state.lastActiveRunSig = runDetailFingerprint(res.run);
+        }
         await loadRunList();
         renderAll();
         showToast("已暂停 Run");
@@ -6805,21 +7162,24 @@
       }
     });
     $("btn-run-resume").addEventListener("click", async () => {
-      if (!state.activeRunId) return;
+      const targetRunId = resolveVisibleRunId(state);
+      if (!targetRunId) return;
       try {
-        const res = await api(`api/runs/${encodeURIComponent(state.activeRunId)}/resume`, { method: "POST", body: {} });
-        state.activeRun = res.run;
-        state.lastActiveRunSig = runDetailFingerprint(res.run);
+        const res = await api(`api/runs/${encodeURIComponent(targetRunId)}/resume`, { method: "POST", body: {} });
+        if (shouldApplyRunMutationResponse(state, targetRunId, res.run)) {
+          state.activeRun = res.run;
+          state.lastActiveRunSig = runDetailFingerprint(res.run);
+        }
         await loadRunList();
         renderAll();
-        showHookToast("已恢复 Run", res.hook, state.activeRunId);
+        showHookToast("已恢复 Run", res.hook, targetRunId);
       } catch (err) {
         showToast(err.message, "err");
       }
     });
     $("btn-run-cancel").addEventListener("click", async () => {
-      if (!state.activeRunId) return;
-      const rid = state.activeRunId;
+      const rid = resolveVisibleRunId(state);
+      if (!rid) return;
       const ok = await confirmModal({
         title: "真取消运行（终止在途执行）",
         message: `确定取消运行 ${rid} 吗？所有进行中的步骤将标记为已取消，并在后台同步终止在途 Agent Worker / 子进程。`,
@@ -6831,8 +7191,10 @@
       if (btn) btn.disabled = true;
       try {
         const res = await api(`api/runs/${encodeURIComponent(rid)}/cancel`, { method: "POST", body: {} });
-        state.activeRun = res.run;
-        state.lastActiveRunSig = runDetailFingerprint(res.run);
+        if (shouldApplyRunMutationResponse(state, rid, res.run)) {
+          state.activeRun = res.run;
+          state.lastActiveRunSig = runDetailFingerprint(res.run);
+        }
         await loadRunList();
         renderAll();
         const stopped = (res.result && Array.isArray(res.result.stopped_workers) && res.result.stopped_workers) || [];
@@ -6847,8 +7209,8 @@
       }
     });
     $("btn-run-delete").addEventListener("click", async () => {
-      if (!state.activeRunId || !state.activeRun) return;
-      const rid = state.activeRunId;
+      const rid = resolveVisibleRunId(state);
+      if (!rid || !state.activeRun || state.activeRun.run_id !== rid) return;
       const isActive = !TERMINAL_RUN_STATUSES.has(state.activeRun.status);
       const stLabel = RUN_STATUS_LABELS[state.activeRun.status] || state.activeRun.status;
       const msg = isActive
@@ -6868,7 +7230,11 @@
         });
         showToast(`已删除 Run ${rid}`, "ok");
         await loadRunList();
-        backToEditMode();
+        if (state.mode === "run" && state.activeRunId === rid) {
+          backToEditMode();
+        } else {
+          renderAll();
+        }
       } catch (err) {
         showToast(`删除 Run 失败：${err.message}`, "err");
       }

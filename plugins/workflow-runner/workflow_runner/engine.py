@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -15,11 +16,19 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 from .config import RunnerConfig, load_config
-from .expressions import eval_when, render_template
+from .expressions import (
+    ExpressionError,
+    GateChoice,
+    eval_when,
+    extract_strict_gate_choice_requirements,
+    render_template,
+)
 from .paths import RuntimePaths, ensure_runtime_dirs, resolve_paths
 from .schema import (
     HIGH_RISK_SAFETY_LEVELS,
     VALID_EXECUTION_MODES,
+    GateOption,
+    StepSpec,
     WorkflowSpec,
     find_workflow,
     is_agent_step_type,
@@ -541,28 +550,323 @@ class WorkflowEngine:
         return None
 
     @staticmethod
+    def _high_risk_step_action_digest(sspec: StepSpec) -> str:
+        """Compute canonical SHA-256 digest of a high-risk step's executable action & gate binding."""
+        payload = {
+            "id": sspec.id,
+            "type": sspec.type,
+            "safety": sspec.safety,
+            "allow_auto_write": bool(sspec.allow_auto_write),
+            "needs": list(sspec.needs),
+            "when": sspec.when,
+            "required_gate": sspec.required_gate.to_dict() if sspec.required_gate is not None else None,
+            "worker_kind": sspec.worker_kind,
+            "effort": sspec.effort,
+            "model": sspec.model,
+            "cwd": sspec.cwd,
+            "machine": sspec.machine,
+            "skills": list(sspec.skills),
+            "prompt": sspec.prompt,
+            "argv": list(sspec.argv) if sspec.argv is not None else None,
+            "command": sspec.command,
+            "parse_json": sspec.parse_json,
+            "allow_exit_codes": list(sspec.allow_exit_codes),
+            "method": sspec.method,
+            "url": sspec.url,
+            "headers": dict(sspec.headers) if sspec.headers is not None else None,
+            "body": sspec.body,
+            "expect_status": list(sspec.expect_status),
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _gate_options_digest(gate_spec: StepSpec) -> str:
+        """Compute canonical SHA-256 digest of a gate's prompt & options authorization semantics."""
+        payload = {
+            "id": gate_spec.id,
+            "prompt": gate_spec.prompt,
+            "options": [o.to_dict() for o in gate_spec.options],
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _extract_high_risk_required_checks(
+        cls,
+        spec: WorkflowSpec,
+        spec_map: Mapping[str, StepSpec],
+        sspec: StepSpec,
+    ) -> List[Tuple[str, Set[str]]]:
+        ancestors = spec.ancestors_of(sspec.id)
+        required_checks: List[Tuple[str, Set[str]]] = []
+        if sspec.required_gate is not None:
+            required_checks.append((sspec.required_gate.gate, set(sspec.required_gate.choices)))
+        elif sspec.when:
+            try:
+                strict_reqs = extract_strict_gate_choice_requirements(sspec.when)
+            except ExpressionError:
+                strict_reqs = {}
+            for gid, req_choices in strict_reqs.items():
+                if gid in ancestors and gid in spec_map and spec_map[gid].type == "gate" and req_choices:
+                    required_checks.append((gid, set(req_choices)))
+        return required_checks
+
+    @classmethod
+    def _check_required_gate_satisfied(
+        cls,
+        spec_map: Mapping[str, StepSpec],
+        step_by_id: Mapping[str, Mapping[str, Any]],
+        sspec: StepSpec,
+    ) -> Tuple[bool, Optional[str], Optional[str]]:
+        """Evaluate explicit `sspec.required_gate` against an already-settled gate step.
+
+        Returns `(satisfied, skip_reason, actual_choice_label)`.
+        """
+        if sspec.required_gate is None:
+            return True, None, None
+        gate_id = sspec.required_gate.gate
+        gate_spec = spec_map.get(gate_id)
+        gate_sr = step_by_id.get(gate_id)
+        if gate_spec is None or gate_spec.type != "gate" or gate_sr is None:
+            return False, f"所需前置人工门禁 {gate_id!r} 不存在或已失效，已跳过", None
+        g_status = str(gate_sr.get("status") or "")
+        if g_status == "skipped":
+            return False, f"所需前置人工门禁 {gate_id!r} 已跳过，未获授权，已跳过", None
+        if g_status != "completed":
+            return True, None, None
+        raw_decision = str(gate_sr.get("choice") or "").strip()
+        if not raw_decision:
+            return False, f"前置人工门禁 {gate_id!r} 缺少拍板决定，已跳过", None
+        try:
+            chosen_opt = cls._resolve_gate_option(gate_spec, raw_decision)
+        except EngineError:
+            return False, f"前置人工门禁 {gate_id!r} 的决定 {raw_decision!r} 不匹配有效选项，已跳过", raw_decision
+        decision_aliases = {chosen_opt.label}
+        if chosen_opt.value is not None:
+            decision_aliases.add(chosen_opt.value)
+        allowed_aliases: Set[str] = set()
+        for raw_allowed in sspec.required_gate.choices:
+            for opt in gate_spec.options:
+                if raw_allowed == opt.label or (opt.value is not None and raw_allowed == opt.value):
+                    allowed_aliases.add(opt.label)
+                    if opt.value is not None:
+                        allowed_aliases.add(opt.value)
+        if decision_aliases & allowed_aliases:
+            return True, None, chosen_opt.label
+        return (
+            False,
+            f"前置人工门禁 {gate_id!r} 未批准授权（实际决定: {chosen_opt.label}），已跳过",
+            chosen_opt.label,
+        )
+
+    @classmethod
+    def _build_gate_decision_artifacts(
+        cls,
+        spec: WorkflowSpec,
+        sspec: StepSpec,
+        chosen_opt: GateOption,
+        note: Optional[str] = None,
+        *,
+        include_approval_digests: bool = True,
+    ) -> Tuple[str, str, Optional[str], Dict[str, Any]]:
+        """Normalize a gate decision & build `(canonical_choice, clean_note, choice_value, gate_output)`."""
+        canonical_choice = chosen_opt.label
+        clean_note = (note or "").strip()
+        choice_value = chosen_opt.value
+        output_choice = choice_value if choice_value is not None else canonical_choice
+        gate_output: Dict[str, Any] = {
+            "choice": output_choice,
+            "choice_label": canonical_choice,
+            "note": clean_note,
+        }
+        if choice_value is not None:
+            gate_output["choice_value"] = choice_value
+        if include_approval_digests:
+            spec_map = spec.step_map()
+            gate_output["approval_gate_digest"] = cls._gate_options_digest(sspec)
+            hr_digests: Dict[str, str] = {}
+            for dsid in spec.downstream_closure(sspec.id):
+                if dsid == sspec.id:
+                    continue
+                dspec = spec_map.get(dsid)
+                if dspec is not None and dspec.safety in HIGH_RISK_SAFETY_LEVELS and not dspec.allow_auto_write:
+                    hr_digests[dsid] = cls._high_risk_step_action_digest(dspec)
+            gate_output["approved_high_risk_digests"] = hr_digests
+        return canonical_choice, clean_note, choice_value, gate_output
+
+    @classmethod
+    def _verify_high_risk_gate_approval(
+        cls,
+        spec: WorkflowSpec,
+        spec_map: Mapping[str, StepSpec],
+        step_by_id: Mapping[str, Mapping[str, Any]],
+        sspec: StepSpec,
+    ) -> None:
+        ancestors = spec.ancestors_of(sspec.id)
+        required_checks = cls._extract_high_risk_required_checks(spec, spec_map, sspec)
+
+        if not required_checks:
+            raise EngineError(
+                f"安全门控拦截：步骤 {sspec.id!r} (safety={sspec.safety}) 未显式声明授权的前置人工门禁及允许选项"
+            )
+
+        cur_action_digest = cls._high_risk_step_action_digest(sspec)
+        for gate_id, allowed_raw in required_checks:
+            if gate_id not in ancestors or gate_id not in spec_map or spec_map[gate_id].type != "gate":
+                raise EngineError(
+                    f"安全门控拦截：步骤 {sspec.id!r} (safety={sspec.safety}) 声明的门禁 {gate_id!r} 不是有效的前置人工门禁"
+                )
+            gate_spec = spec_map[gate_id]
+            gate_sr = step_by_id.get(gate_id)
+            if not gate_sr or gate_sr.get("status") != "completed":
+                gate_status = gate_sr.get("status") if gate_sr else "missing"
+                raise EngineError(
+                    f"安全门控拦截：步骤 {sspec.id!r} (safety={sspec.safety}) 所需的前置人工门禁 {gate_id!r} 未完成批准（当前状态: {gate_status}）"
+                )
+            # Verify approval-binding digests so `reopen --refresh-spec` cannot reuse an old approval
+            # after the gate's options or the high-risk step's executable definition changed.
+            gate_out = _parse_json_or_empty(gate_sr.get("output_json"))
+            if isinstance(gate_out, Mapping):
+                bound_gate_digest = gate_out.get("approval_gate_digest")
+                if isinstance(bound_gate_digest, str) and bound_gate_digest:
+                    if bound_gate_digest != cls._gate_options_digest(gate_spec):
+                        raise EngineError(
+                            f"安全门控拦截：前置人工门禁 {gate_id!r} 的选项或说明在批准后已变更，旧批准已失效，请从门禁 {gate_id!r} 重新审批"
+                        )
+                bound_hr = gate_out.get("approved_high_risk_digests")
+                if isinstance(bound_hr, Mapping):
+                    expected_digest = bound_hr.get(sspec.id)
+                    if expected_digest != cur_action_digest:
+                        raise EngineError(
+                            f"安全门控拦截：高风险步骤 {sspec.id!r} (safety={sspec.safety}) 的执行定义在门禁 {gate_id!r} 批准后已变更或新增，禁止复用旧批准，请从门禁 {gate_id!r} 重新审批"
+                        )
+            raw_decision = str(gate_sr.get("choice") or "").strip()
+            if not raw_decision:
+                raise EngineError(
+                    f"安全门控拦截：步骤 {sspec.id!r} (safety={sspec.safety}) 所需的前置人工门禁 {gate_id!r} 缺少拍板决定"
+                )
+            try:
+                chosen_opt = cls._resolve_gate_option(gate_spec, raw_decision)
+            except EngineError:
+                raise EngineError(
+                    f"安全门控拦截：步骤 {sspec.id!r} (safety={sspec.safety}) 门禁 {gate_id!r} 的决定 {raw_decision!r} 无法匹配有效选项"
+                ) from None
+            decision_aliases = {chosen_opt.label}
+            if chosen_opt.value is not None:
+                decision_aliases.add(chosen_opt.value)
+            allowed_aliases: Set[str] = set()
+            for raw_allowed in allowed_raw:
+                for opt in gate_spec.options:
+                    if raw_allowed == opt.label or (opt.value is not None and raw_allowed == opt.value):
+                        allowed_aliases.add(opt.label)
+                        if opt.value is not None:
+                            allowed_aliases.add(opt.value)
+            if not (decision_aliases & allowed_aliases):
+                raise EngineError(
+                    f"安全门控拦截：步骤 {sspec.id!r} (safety={sspec.safety}) 未获前置人工门禁 {gate_id!r} 批准（实际决定: {chosen_opt.label!r}）"
+                )
+
+    @staticmethod
+    def _resolve_gate_option(sspec: StepSpec, raw_choice: str) -> GateOption:
+        """Resolve a submitted gate choice (matching label or stable value) to a unique GateOption."""
+        matched: List[GateOption] = [
+            opt
+            for opt in sspec.options
+            if raw_choice == opt.label or (opt.value is not None and raw_choice == opt.value)
+        ]
+        if not matched:
+            valid_labels = [o.label for o in sspec.options]
+            raise EngineError(
+                f"无效门禁选项 {raw_choice!r}，可选: {', '.join(valid_labels)}"
+            )
+        if len(matched) > 1:
+            raise EngineError(f"门禁选项 {raw_choice!r} 命中多个候选项，无法唯一解析")
+        return matched[0]
+
+    @staticmethod
+    def _reopen_edge_key(trigger_step_id: str, target_step_id: str) -> str:
+        return f"{trigger_step_id}->{target_step_id}"
+
+    @classmethod
+    def _get_reopen_edge_count(
+        cls,
+        run_row: Mapping[str, Any],
+        trigger_step_id: str,
+        target_step_id: str,
+        sr: Optional[Mapping[str, Any]] = None,
+    ) -> int:
+        meta = _parse_json_or_empty(run_row.get("metadata_json"))
+        meta_cnt = 0
+        if isinstance(meta, Mapping):
+            counts = meta.get("reopen_loop_counts")
+            if isinstance(counts, Mapping):
+                raw_val = counts.get(cls._reopen_edge_key(trigger_step_id, target_step_id))
+                if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val > 0:
+                    meta_cnt = raw_val
+        sr_cnt = int(sr.get("loop_count") or 0) if sr is not None else 0
+        return max(sr_cnt, meta_cnt)
+
+    @classmethod
     def _build_context(
+        cls,
         run_row: Mapping[str, Any],
         spec: WorkflowSpec,
         step_rows: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         inputs = _parse_json_or_empty(run_row.get("inputs_json"))
+        spec_map = spec.step_map()
         steps_ctx: Dict[str, Any] = {}
         max_gen = 0
         for sr in step_rows:
+            sid = sr["step_id"]
+            sspec = spec_map.get(sid)
             gen = int(sr.get("generation") or 0)
             if gen > max_gen:
                 max_gen = gen
-            steps_ctx[sr["step_id"]] = {
+            raw_choice = sr.get("choice")
+            choice_val: Any = raw_choice
+            choice_value_only: Optional[str] = None
+            raw_output = _parse_json_or_empty(sr.get("output_json"))
+            output_ctx: Any = raw_output
+            if isinstance(raw_choice, str) and raw_choice and sspec is not None and sspec.type == "gate":
+                matched_opt = next(
+                    (
+                        o
+                        for o in sspec.options
+                        if raw_choice == o.label or (o.value is not None and raw_choice == o.value)
+                    ),
+                    None,
+                )
+                if matched_opt is not None:
+                    choice_val = GateChoice(matched_opt.label, matched_opt.value)
+                    choice_value_only = matched_opt.value
+                    if isinstance(raw_output, dict):
+                        out_copy = dict(raw_output)
+                        primary_out_choice = (
+                            matched_opt.value if matched_opt.value is not None else matched_opt.label
+                        )
+                        out_copy["choice"] = GateChoice(primary_out_choice, matched_opt.label)
+                        out_copy.setdefault("choice_label", matched_opt.label)
+                        if matched_opt.value is not None:
+                            out_copy.setdefault("choice_value", matched_opt.value)
+                        output_ctx = out_copy
+            eff_loop = (
+                cls._get_reopen_edge_count(run_row, sid, sspec.reopen_on.target, sr)
+                if sspec is not None and sspec.reopen_on is not None
+                else int(sr.get("loop_count") or 0)
+            )
+            steps_ctx[sid] = {
                 "status": sr["status"],
                 "artifact_path": sr["artifact_path"],
                 "summary": sr.get("summary") or "",
-                "choice": sr.get("choice"),
+                "choice": choice_val,
+                "choice_value": choice_value_only,
                 "note": sr.get("decision_note") or "",
-                "output": _parse_json_or_empty(sr.get("output_json")),
+                "output": output_ctx,
                 "attempt": sr.get("attempt", 0),
                 "generation": gen,
-                "loop_count": int(sr.get("loop_count") or 0),
+                "loop_count": eff_loop,
                 "error": sr.get("error") or "",
             }
         return {
@@ -839,6 +1143,42 @@ class WorkflowEngine:
                     changed = True
                     continue
 
+                if sspec.required_gate is not None:
+                    rg_ok, rg_reason, rg_actual = self._check_required_gate_satisfied(
+                        spec_map, step_by_id, sspec
+                    )
+                    if not rg_ok:
+                        reason = rg_reason or f"前置人工门禁 {sspec.required_gate.gate!r} 未批准授权，已跳过"
+                        self.store.update_step_tx(
+                            conn,
+                            run_id,
+                            sid,
+                            {
+                                "status": "skipped",
+                                "summary": reason,
+                                "finished_at": cur_iso,
+                            },
+                            now=cur_iso,
+                        )
+                        self.store.append_event_tx(
+                            conn,
+                            run_id,
+                            "step_skipped",
+                            step_id=sid,
+                            payload={
+                                "reason": "required_gate_not_approved",
+                                "gate": sspec.required_gate.gate,
+                                "actual_choice": rg_actual,
+                                "allowed_choices": list(sspec.required_gate.choices),
+                            },
+                            now=cur_iso,
+                        )
+                        sr["status"] = "skipped"
+                        sr["summary"] = reason
+                        sr["finished_at"] = cur_iso
+                        changed = True
+                        continue
+
                 if sspec.type == "gate":
                     self.store.update_step_tx(
                         conn,
@@ -922,6 +1262,73 @@ class WorkflowEngine:
 
         return run_row, spec, step_rows
 
+    @staticmethod
+    def _build_ready_step_item(
+        ctx: Mapping[str, Any],
+        sspec: StepSpec,
+        sr: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        sid = sspec.id
+        rendered_prompt = render_template(sspec.prompt, ctx) if sspec.prompt else ""
+        rendered_cwd = render_template(sspec.cwd, ctx) if sspec.cwd else None
+        rendered_model = render_template(sspec.model, ctx) if sspec.model else None
+        rendered_machine = render_template(sspec.machine, ctx) if sspec.machine else None
+        ready_item: Dict[str, Any] = {
+            "step_id": sid,
+            "title": sspec.title,
+            "type": sspec.type,
+            "needs": list(sspec.needs),
+            "safety": sspec.safety,
+            "allow_auto_write": sspec.allow_auto_write,
+            "worker_kind": sspec.worker_kind,
+            "effort": sspec.effort,
+            "model": rendered_model,
+            "cwd": rendered_cwd,
+            "machine": rendered_machine,
+            "skills": list(sspec.skills),
+            "timeout_sec": sspec.timeout_sec,
+            "attempt": sr["attempt"],
+            "next_attempt": sr["attempt"] + 1,
+            "generation": int(sr.get("generation") or 0),
+            "loop_count": int(sr.get("loop_count") or 0),
+            "max_retries": sspec.max_retries,
+            "last_error": sr.get("error"),
+            "artifact_path": sr["artifact_path"],
+            "output_schema": sspec.output_schema,
+            "rendered_prompt": rendered_prompt,
+        }
+        if sspec.reopen_on is not None:
+            ready_item["reopen_on"] = sspec.reopen_on.to_dict()
+        if sspec.type == "shell":
+            ready_item["argv"] = (
+                [render_template(arg, ctx) for arg in sspec.argv]
+                if sspec.argv is not None
+                else None
+            )
+            ready_item["command"] = (
+                render_template(sspec.command, ctx)
+                if sspec.command is not None
+                else None
+            )
+            ready_item["parse_json"] = bool(sspec.parse_json)
+            ready_item["allow_exit_codes"] = list(sspec.allow_exit_codes)
+        elif sspec.type == "http":
+            ready_item["method"] = sspec.method
+            ready_item["url"] = render_template(sspec.url, ctx) if sspec.url else ""
+            ready_item["headers"] = (
+                {k: render_template(v, ctx) for k, v in sspec.headers.items()}
+                if sspec.headers is not None
+                else {}
+            )
+            ready_item["body"] = (
+                _render_nested_templates(sspec.body, ctx)
+                if sspec.body is not None
+                else None
+            )
+            ready_item["expect_status"] = list(sspec.expect_status)
+            ready_item["parse_json"] = True if sspec.parse_json is None else bool(sspec.parse_json)
+        return ready_item
+
     def _build_next_payload(
         self,
         run_row: Mapping[str, Any],
@@ -971,6 +1378,7 @@ class WorkflowEngine:
                             "title": sspec.title,
                             "type": "gate",
                             "safety": sspec.safety,
+                            "generation": int(sr.get("generation") or 0),
                             "prompt": rendered_prompt,
                             "options": [o.to_dict() for o in sspec.options],
                             "artifact_path": sr["artifact_path"],
@@ -979,65 +1387,7 @@ class WorkflowEngine:
                 elif sr["status"] == "pending" and sspec.type != "gate" and sid not in deferred_blocked_steps:
                     dep_statuses = [step_by_id[d]["status"] for d in sspec.needs]
                     if all(st in ("completed", "skipped") for st in dep_statuses):
-                        rendered_prompt = render_template(sspec.prompt, ctx) if sspec.prompt else ""
-                        rendered_cwd = render_template(sspec.cwd, ctx) if sspec.cwd else None
-                        rendered_model = render_template(sspec.model, ctx) if sspec.model else None
-                        rendered_machine = render_template(sspec.machine, ctx) if sspec.machine else None
-                        ready_item: Dict[str, Any] = {
-                            "step_id": sid,
-                            "title": sspec.title,
-                            "type": sspec.type,
-                            "needs": list(sspec.needs),
-                            "safety": sspec.safety,
-                            "allow_auto_write": sspec.allow_auto_write,
-                            "worker_kind": sspec.worker_kind,
-                            "effort": sspec.effort,
-                            "model": rendered_model,
-                            "cwd": rendered_cwd,
-                            "machine": rendered_machine,
-                            "skills": list(sspec.skills),
-                            "timeout_sec": sspec.timeout_sec,
-                            "attempt": sr["attempt"],
-                            "next_attempt": sr["attempt"] + 1,
-                            "generation": int(sr.get("generation") or 0),
-                            "loop_count": int(sr.get("loop_count") or 0),
-                            "max_retries": sspec.max_retries,
-                            "last_error": sr.get("error"),
-                            "artifact_path": sr["artifact_path"],
-                            "output_schema": sspec.output_schema,
-                            "rendered_prompt": rendered_prompt,
-                        }
-                        if sspec.reopen_on is not None:
-                            ready_item["reopen_on"] = sspec.reopen_on.to_dict()
-                        if sspec.type == "shell":
-                            ready_item["argv"] = (
-                                [render_template(arg, ctx) for arg in sspec.argv]
-                                if sspec.argv is not None
-                                else None
-                            )
-                            ready_item["command"] = (
-                                render_template(sspec.command, ctx)
-                                if sspec.command is not None
-                                else None
-                            )
-                            ready_item["parse_json"] = bool(sspec.parse_json)
-                            ready_item["allow_exit_codes"] = list(sspec.allow_exit_codes)
-                        elif sspec.type == "http":
-                            ready_item["method"] = sspec.method
-                            ready_item["url"] = render_template(sspec.url, ctx) if sspec.url else ""
-                            ready_item["headers"] = (
-                                {k: render_template(v, ctx) for k, v in sspec.headers.items()}
-                                if sspec.headers is not None
-                                else {}
-                            )
-                            ready_item["body"] = (
-                                _render_nested_templates(sspec.body, ctx)
-                                if sspec.body is not None
-                                else None
-                            )
-                            ready_item["expect_status"] = list(sspec.expect_status)
-                            ready_item["parse_json"] = True if sspec.parse_json is None else bool(sspec.parse_json)
-                        ready_steps.append(ready_item)
+                        ready_steps.append(self._build_ready_step_item(ctx, sspec, sr))
 
         return {
             "run_id": run_row["run_id"],
@@ -1065,16 +1415,21 @@ class WorkflowEngine:
         topic: Optional[str] = None,
         execution_mode: Optional[str] = None,
         allow_file_path: bool = True,
+        spec_override: Optional[WorkflowSpec] = None,
     ) -> Dict[str, Any]:
         ensure_runtime_dirs(self.paths)
-        spec = find_workflow(
-            self.config.workflows_dir,
-            wf_ref,
-            default_worker_kind=self.config.default_worker_kind,
-            default_effort=self.config.default_effort,
-            default_timeout_sec=self.config.default_timeout_sec,
-            default_stall_timeout_sec=self.config.default_stall_timeout_sec,
-            allow_file_path=allow_file_path,
+        spec = (
+            spec_override
+            if spec_override is not None
+            else find_workflow(
+                self.config.workflows_dir,
+                wf_ref,
+                default_worker_kind=self.config.default_worker_kind,
+                default_effort=self.config.default_effort,
+                default_timeout_sec=self.config.default_timeout_sec,
+                default_stall_timeout_sec=self.config.default_stall_timeout_sec,
+                allow_file_path=allow_file_path,
+            )
         )
         validated_inputs = validate_inputs(spec, raw_inputs or {})
 
@@ -1499,12 +1854,30 @@ class WorkflowEngine:
         *,
         worker: Optional[str] = None,
         track_spawn: bool = False,
+        track_local_exec: bool = False,
+        expected_generation: Optional[int] = None,
+        expected_attempt: Optional[int] = None,
+        include_execution_payload: bool = False,
     ) -> Dict[str, Any]:
         if not self.store.db_path.exists():
             raise EngineError(f"未找到 Run: {run_id}")
+        if expected_generation is not None and (
+            isinstance(expected_generation, bool)
+            or not isinstance(expected_generation, int)
+            or expected_generation < 0
+        ):
+            raise EngineError("expected_generation 必须为非负整数")
+        if expected_attempt is not None and (
+            isinstance(expected_attempt, bool)
+            or not isinstance(expected_attempt, int)
+            or expected_attempt < 0
+        ):
+            raise EngineError("expected_attempt 必须为非负整数")
         now_dt = self._now_dt()
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
+        exec_payload: Optional[Dict[str, Any]] = None
+        run_topic: Optional[str] = None
         with self.store.transaction(readonly=False) as conn:
             run_row, spec, step_rows = self._advance_run_tx(
                 conn, run_id, now_dt=now_dt, now_iso=now_iso
@@ -1531,28 +1904,36 @@ class WorkflowEngine:
                     f"步骤 {step_id!r} 当前状态为 {sr['status']}（已由 {sr.get('worker_name') or '其他执行器'} 认领或已结束），仅 pending 状态可启动"
                 )
 
+            cur_gen = int(sr.get("generation") or 0)
+            cur_attempt = int(sr["attempt"])
+            if expected_generation is not None and cur_gen != expected_generation:
+                raise EngineConflictError(
+                    f"步骤 {step_id!r} 代际已变更（期望 gen={expected_generation}，当前 gen={cur_gen}），拒绝使用过期载荷认领"
+                )
+            if expected_attempt is not None and cur_attempt != expected_attempt:
+                raise EngineConflictError(
+                    f"步骤 {step_id!r} 尝试次数已变更（期望 attempt={expected_attempt}，当前 attempt={cur_attempt}），拒绝使用过期载荷认领"
+                )
+
             unmet = [d for d in sspec.needs if step_by_id[d]["status"] not in ("completed", "skipped")]
             if unmet:
                 raise EngineError(f"步骤 {step_id!r} 尚有未完成的前置依赖: {', '.join(unmet)}")
 
-            # Runtime hard safety gate enforcement: prod_write / external_send require an actually completed upstream gate.
+            # Runtime hard safety gate enforcement: prod_write / external_send require explicit
+            # gate + choice authorization verified inside the claim transaction.
             if sspec.safety in HIGH_RISK_SAFETY_LEVELS and not sspec.allow_auto_write:
-                ancestors = spec.ancestors_of(step_id)
-                passed_gate = any(
-                    spec_map[aid].type == "gate" and step_by_id[aid]["status"] == "completed"
-                    for aid in ancestors
-                )
-                if not passed_gate:
-                    raise EngineError(
-                        f"安全门控拦截：步骤 {step_id!r} (safety={sspec.safety}) 缺少已通过的前置人工门禁（gate）"
-                    )
+                self._verify_high_risk_gate_approval(spec, spec_map, step_by_id, sspec)
 
-            cur_attempt = int(sr["attempt"])
             new_attempt = cur_attempt + 1
             claim_id = secrets.token_hex(12)
             art_path = sr["artifact_path"]
             dfd, _ = self._open_verified_step_artifact_dir(run_id, step_id, art_path, create=True)
             os.close(dfd)
+
+            if include_execution_payload:
+                ctx = self._build_context(run_row, spec, step_rows)
+                exec_payload = self._build_ready_step_item(ctx, sspec, sr)
+            run_topic = self._resolve_run_topic(run_row)
 
             updated = self.store.update_step_tx(
                 conn,
@@ -1585,6 +1966,17 @@ class WorkflowEngine:
                     state="pending",
                     now_iso=now_iso,
                 )
+            elif track_local_exec and sspec.type in ("shell", "http"):
+                self._set_local_exec_claim_tx(
+                    conn,
+                    run_row,
+                    step_id=step_id,
+                    claim_id=claim_id,
+                    step_type=sspec.type,
+                    worker_name=worker or f"{sspec.type}-executor",
+                    state="pending",
+                    now_iso=now_iso,
+                )
 
             self.store.append_event_tx(
                 conn,
@@ -1598,16 +1990,21 @@ class WorkflowEngine:
         self._log(
             f"run={run_id} step={step_id} started attempt={new_attempt} worker={worker or '-'} claim={claim_id}"
         )
-        return {
+        out: Dict[str, Any] = {
             "run_id": run_id,
             "step_id": step_id,
             "status": "running",
             "attempt": new_attempt,
+            "generation": cur_gen,
             "claim_id": claim_id,
             "worker_name": worker,
             "artifact_path": art_path,
             "started_at": now_iso,
+            "topic": run_topic,
         }
+        if include_execution_payload and exec_payload is not None:
+            out["execution_payload"] = exec_payload
+        return out
 
     def step_done(
         self,
@@ -1825,6 +2222,8 @@ class WorkflowEngine:
                     if updated != 1:
                         raise EngineConflictError(f"步骤 {step_id!r} 完成更新发生并发冲突")
                     self._clear_reaping_claims_tx(conn, run_row, {step_id}, now_iso)
+                    if sr.get("claim_id"):
+                        self._remove_local_exec_claim_tx(conn, run_row, step_id, str(sr["claim_id"]), now_iso)
 
                     ev_payload: Dict[str, Any] = {
                         "attempt": attempt,
@@ -1858,15 +2257,18 @@ class WorkflowEngine:
 
                     # Bounded self-healing loop: evaluate `reopen_on` BEFORE publishing output.json so
                     # any DB conflict/rollback can never leave output.json out of sync with SQLite.
-                    # If parallel steps in the target closure are actively reaping, persist the
-                    # completion + deferred reopen atomically so it auto-applies once old workers stop.
-                    result_loop_count = int(sr.get("loop_count") or 0)
-                    if sspec.reopen_on is not None and run_row["status"] != "paused":
+                    # Also evaluate during `paused` draining so a pending reopen is persisted and
+                    # applied upon `resume()` BEFORE downstream steps/gates can open.
+                    result_loop_count = (
+                        self._get_reopen_edge_count(run_row, step_id, sspec.reopen_on.target, sr)
+                        if sspec.reopen_on is not None
+                        else int(sr.get("loop_count") or 0)
+                    )
+                    if sspec.reopen_on is not None:
                         eval_ctx = self._build_context(run_row, spec, step_rows)
                         eval_ctx["output"] = effective_output if effective_output is not None else {}
                         if eval_when(sspec.reopen_on.when, eval_ctx, allow_output=True):
                             if result_loop_count < sspec.reopen_on.max_loops:
-                                result_loop_count += 1
                                 reopen_target = sspec.reopen_on.target
                                 reopen_outcome = self._cascade_reopen_on_tx(
                                     conn,
@@ -1875,15 +2277,18 @@ class WorkflowEngine:
                                     step_by_id=step_by_id,
                                     target_step_id=reopen_target,
                                     trigger_step_id=step_id,
-                                    new_loop_count=result_loop_count,
+                                    new_loop_count=result_loop_count + 1,
                                     max_loops=sspec.reopen_on.max_loops,
                                     when_expr=sspec.reopen_on.when,
                                     now_dt=now_dt,
                                     now_iso=now_iso,
+                                    defer_due_to_pause=(run_row["status"] == "paused"),
                                 )
                                 reopen_triggered = bool(reopen_outcome.get("applied"))
                                 reopen_deferred = bool(reopen_outcome.get("deferred"))
                                 reopen_blocking_steps = list(reopen_outcome.get("blocking_steps") or [])
+                                if reopen_triggered:
+                                    result_loop_count += 1
                             else:
                                 self.store.append_event_tx(
                                     conn,
@@ -1951,6 +2356,57 @@ class WorkflowEngine:
             res_out["reopen_blocking_steps"] = reopen_blocking_steps
         return res_out
 
+    def _set_reopen_edge_count_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_row: Dict[str, Any],
+        trigger_step_id: str,
+        target_step_id: str,
+        count: int,
+        now_iso: str,
+    ) -> None:
+        meta = _parse_json_or_empty(run_row.get("metadata_json"))
+        if not isinstance(meta, dict):
+            meta = {}
+        counts = meta.get("reopen_loop_counts")
+        if not isinstance(counts, dict):
+            counts = {}
+            meta["reopen_loop_counts"] = counts
+        counts[self._reopen_edge_key(trigger_step_id, target_step_id)] = max(0, int(count))
+        new_meta_json = json.dumps(meta, ensure_ascii=False, allow_nan=False)
+        self.store.update_run_tx(conn, str(run_row["run_id"]), {"metadata_json": new_meta_json}, now=now_iso)
+        run_row["metadata_json"] = new_meta_json
+
+    def _clear_reopen_edge_counts_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_row: Dict[str, Any],
+        trigger_step_ids: Optional[Set[str]],
+        now_iso: str,
+    ) -> None:
+        meta = _parse_json_or_empty(run_row.get("metadata_json"))
+        if not isinstance(meta, dict):
+            return
+        counts = meta.get("reopen_loop_counts")
+        if not isinstance(counts, dict) or not counts:
+            return
+        changed = False
+        if trigger_step_ids is None:
+            meta.pop("reopen_loop_counts", None)
+            changed = True
+        else:
+            for k in list(counts.keys()):
+                trig = str(k).split("->", 1)[0]
+                if trig in trigger_step_ids:
+                    counts.pop(k, None)
+                    changed = True
+            if not counts:
+                meta.pop("reopen_loop_counts", None)
+        if changed:
+            new_meta_json = json.dumps(meta, ensure_ascii=False, allow_nan=False)
+            self.store.update_run_tx(conn, str(run_row["run_id"]), {"metadata_json": new_meta_json}, now=now_iso)
+            run_row["metadata_json"] = new_meta_json
+
     def _apply_cascade_reopen_tx(
         self,
         conn: sqlite3.Connection,
@@ -1973,6 +2429,12 @@ class WorkflowEngine:
         to_reset = spec.downstream_closure(target_step_id)
         spec_map = spec.step_map()
 
+        # Persist consumed budget independently per trigger->target edge so another
+        # step sharing the same upstream target can never clear this edge's count.
+        self._set_reopen_edge_count_tx(
+            conn, run_row, trigger_step_id, target_step_id, new_loop_count, now_iso
+        )
+
         for sid in to_reset:
             sr = step_by_id[sid]
             sspec = spec_map[sid]
@@ -1980,7 +2442,12 @@ class WorkflowEngine:
             self._archive_legacy_step_files(run_row["run_dir"], sid, stamp)
             new_art_dir = self._safe_step_artifact_dir(run_row["run_dir"], sid, new_gen, 1)
             new_art_dir.mkdir(parents=True, exist_ok=True)
-            next_loop_val = new_loop_count if sid == trigger_step_id else 0
+            if sid == trigger_step_id:
+                next_loop_val = new_loop_count
+            elif sspec.reopen_on is not None:
+                next_loop_val = self._get_reopen_edge_count(run_row, sid, sspec.reopen_on.target, sr)
+            else:
+                next_loop_val = int(sr.get("loop_count") or 0)
             reset_fields = {
                 "status": "pending",
                 "title": sspec.title,
@@ -2005,6 +2472,9 @@ class WorkflowEngine:
             }
             self.store.update_step_tx(conn, run_id, sid, reset_fields, now=now_iso)
             sr.update(reset_fields)
+
+        # Drop any superseded pending reopens whose trigger step was just reset by this cascade.
+        self._clear_pending_reopens_tx(conn, run_row, set(to_reset), now_iso)
 
         self.store.update_run_tx(
             conn,
@@ -2048,17 +2518,20 @@ class WorkflowEngine:
         when_expr: str,
         now_dt: datetime,
         now_iso: str,
+        defer_due_to_pause: bool = False,
     ) -> Dict[str, Any]:
-        """Atomically cascade-reopen `target_step_id` and downstream, or defer while parallel workers are reaping."""
+        """Atomically cascade-reopen `target_step_id` and downstream, or defer while paused or while parallel steps are in-flight."""
         run_id = str(run_row["run_id"])
         to_reset = spec.downstream_closure(target_step_id)
-        reaping_blockers = self._get_reaping_entries_for_steps(run_row, set(to_reset))
-        if reaping_blockers:
+        inflight_blockers = self._find_inflight_blockers_for_steps(
+            run_row, step_by_id, set(to_reset), now_dt=now_dt
+        )
+        if defer_due_to_pause or inflight_blockers:
             blocking_steps = sorted(
-                {str(b.get("step_id") or "") for b in reaping_blockers if b.get("step_id")}
+                {str(b.get("step_id") or "") for b in inflight_blockers if b.get("step_id")}
             )
             blocking_workers = [
-                str(b.get("worker_name") or "") for b in reaping_blockers if b.get("worker_name")
+                str(b.get("worker_name") or "") for b in inflight_blockers if b.get("worker_name")
             ]
             meta = _parse_json_or_empty(run_row.get("metadata_json"))
             if not isinstance(meta, dict):
@@ -2076,36 +2549,40 @@ class WorkflowEngine:
                     and p.get("trigger_step_id") == trigger_step_id
                 )
             ]
-            pending_list.append(
-                {
-                    "target_step_id": target_step_id,
-                    "trigger_step_id": trigger_step_id,
-                    "new_loop_count": int(new_loop_count),
-                    "max_loops": int(max_loops),
-                    "when_expr": when_expr,
-                    "reset_steps": list(to_reset),
-                    "blocking_steps": blocking_steps,
-                    "created_at": now_iso,
-                }
-            )
+            pending_entry: Dict[str, Any] = {
+                "target_step_id": target_step_id,
+                "trigger_step_id": trigger_step_id,
+                "new_loop_count": int(new_loop_count),
+                "max_loops": int(max_loops),
+                "when_expr": when_expr,
+                "reset_steps": list(to_reset),
+                "blocking_steps": blocking_steps,
+                "created_at": now_iso,
+            }
+            if defer_due_to_pause:
+                pending_entry["deferred_reason"] = "paused"
+            pending_list.append(pending_entry)
             meta["pending_reopens"] = pending_list
             new_meta_json = json.dumps(meta, ensure_ascii=False, allow_nan=False)
             self.store.update_run_tx(conn, run_id, {"metadata_json": new_meta_json}, now=now_iso)
             run_row["metadata_json"] = new_meta_json
+            ev_payload: Dict[str, Any] = {
+                "target": target_step_id,
+                "reset_steps": list(to_reset),
+                "blocking_steps": blocking_steps,
+                "blocking_workers": blocking_workers,
+                "loop_count": new_loop_count,
+                "max_loops": max_loops,
+                "when": when_expr,
+            }
+            if defer_due_to_pause:
+                ev_payload["reason"] = "paused"
             self.store.append_event_tx(
                 conn,
                 run_id,
                 "step_reopen_deferred",
                 step_id=trigger_step_id,
-                payload={
-                    "target": target_step_id,
-                    "reset_steps": list(to_reset),
-                    "blocking_steps": blocking_steps,
-                    "blocking_workers": blocking_workers,
-                    "loop_count": new_loop_count,
-                    "max_loops": max_loops,
-                    "when": when_expr,
-                },
+                payload=ev_payload,
                 now=now_iso,
             )
             return {
@@ -2168,7 +2645,7 @@ class WorkflowEngine:
                 p
                 for p in pending
                 if isinstance(p, Mapping)
-                and not (set(p.get("reset_steps") or ()) & step_ids)
+                and str(p.get("trigger_step_id") or "").strip() not in step_ids
             ]
             changed = len(kept) != len(pending)
             if kept:
@@ -2190,7 +2667,7 @@ class WorkflowEngine:
         now_dt: datetime,
         now_iso: str,
     ) -> Set[str]:
-        """Apply any deferred `reopen_on` whose reaping blockers have cleared; return still-blocked step IDs."""
+        """Apply any deferred `reopen_on` whose in-flight blockers have cleared; return still-blocked step IDs."""
         meta = _parse_json_or_empty(run_row.get("metadata_json"))
         if not isinstance(meta, dict):
             return set()
@@ -2209,7 +2686,9 @@ class WorkflowEngine:
             if not target_sid or target_sid not in spec_map or trigger_sid not in spec_map:
                 continue
             reset_steps = spec.downstream_closure(target_sid)
-            blockers = self._get_reaping_entries_for_steps(run_row, set(reset_steps))
+            blockers = self._find_inflight_blockers_for_steps(
+                run_row, step_by_id, set(reset_steps), now_dt=now_dt
+            )
             if blockers:
                 updated_entry = dict(entry)
                 updated_entry["reset_steps"] = list(reset_steps)
@@ -2229,21 +2708,52 @@ class WorkflowEngine:
             self.store.update_run_tx(conn, str(run_row["run_id"]), {"metadata_json": new_meta_json}, now=now_iso)
             run_row["metadata_json"] = new_meta_json
 
+        already_reset: Set[str] = set()
         for entry in to_apply:
-            self._apply_cascade_reopen_tx(
+            target_sid = str(entry["target_step_id"])
+            trigger_sid = str(entry["trigger_step_id"])
+            if trigger_sid in already_reset:
+                continue
+            trig_spec = spec_map.get(trigger_sid)
+            eff_max_loops = (
+                int(trig_spec.reopen_on.max_loops)
+                if trig_spec is not None and trig_spec.reopen_on is not None
+                else int(entry.get("max_loops") or 1)
+            )
+            cur_count = self._get_reopen_edge_count(
+                run_row, trigger_sid, target_sid, step_by_id.get(trigger_sid)
+            )
+            if cur_count >= eff_max_loops:
+                self.store.append_event_tx(
+                    conn,
+                    str(run_row["run_id"]),
+                    "step_reopen_limit_reached",
+                    step_id=trigger_sid,
+                    payload={
+                        "target": target_sid,
+                        "loop_count": cur_count,
+                        "max_loops": eff_max_loops,
+                        "when": str(entry.get("when_expr") or ""),
+                        "from_deferred": True,
+                    },
+                    now=now_iso,
+                )
+                continue
+            reset_done = self._apply_cascade_reopen_tx(
                 conn,
                 run_row=run_row,
                 spec=spec,
                 step_by_id=step_by_id,
-                target_step_id=str(entry["target_step_id"]),
-                trigger_step_id=str(entry["trigger_step_id"]),
-                new_loop_count=int(entry.get("new_loop_count") or 1),
-                max_loops=int(entry.get("max_loops") or 1),
+                target_step_id=target_sid,
+                trigger_step_id=trigger_sid,
+                new_loop_count=cur_count + 1,
+                max_loops=eff_max_loops,
                 when_expr=str(entry.get("when_expr") or ""),
                 now_dt=now_dt,
                 now_iso=now_iso,
                 from_deferred=True,
             )
+            already_reset.update(reset_done)
 
         still_blocked: Set[str] = set()
         for entry in remaining:
@@ -2367,6 +2877,8 @@ class WorkflowEngine:
                 if updated != 1:
                     raise EngineConflictError(f"步骤 {step_id!r} 重试更新发生并发冲突")
                 self._clear_reaping_claims_tx(conn, run_row, {step_id}, now_iso)
+                if sr.get("claim_id"):
+                    self._remove_local_exec_claim_tx(conn, run_row, step_id, str(sr["claim_id"]), now_iso)
 
                 self.store.append_event_tx(
                     conn,
@@ -2399,6 +2911,8 @@ class WorkflowEngine:
                 if updated != 1:
                     raise EngineConflictError(f"步骤 {step_id!r} 失败更新发生并发冲突")
                 self._clear_reaping_claims_tx(conn, run_row, {step_id}, now_iso)
+                if sr.get("claim_id"):
+                    self._remove_local_exec_claim_tx(conn, run_row, step_id, str(sr["claim_id"]), now_iso)
 
                 self.store.append_event_tx(
                     conn,
@@ -2447,9 +2961,16 @@ class WorkflowEngine:
         choice: str,
         note: Optional[str] = None,
         request_id: Optional[str] = None,
+        expected_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         if not self.store.db_path.exists():
             raise EngineError(f"未找到 Run: {run_id}")
+        if expected_generation is not None and (
+            isinstance(expected_generation, bool)
+            or not isinstance(expected_generation, int)
+            or expected_generation < 0
+        ):
+            raise EngineError("expected_generation 必须为非负整数")
         now_dt = self._now_dt()
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         resolved_choice = choice.strip()
@@ -2467,33 +2988,44 @@ class WorkflowEngine:
             if sspec.type != "gate":
                 raise EngineError(f"步骤 {step_id!r} 不是人工门禁（gate）")
 
-            valid_labels = [o.label for o in sspec.options]
-            valid_values = [o.value for o in sspec.options if o.value]
-            if resolved_choice not in valid_labels and resolved_choice not in valid_values:
-                raise EngineError(
-                    f"无效门禁选项 {resolved_choice!r}，可选: {', '.join(valid_labels)}"
-                )
+            chosen_opt = self._resolve_gate_option(sspec, resolved_choice)
+            canonical_choice = chosen_opt.label
+            choice_value = chosen_opt.value
 
             sr = next(s for s in step_rows if s["step_id"] == step_id)
+            cur_gen = int(sr.get("generation") or 0)
+
+            if expected_generation is None and cur_gen > 0:
+                raise EngineConflictError(
+                    f"门禁步骤 {step_id!r} 已发生返工（当前 gen={cur_gen}），必须显式携带 expected_generation 核对代际后再拍板"
+                )
+            if expected_generation is not None and cur_gen != expected_generation:
+                raise EngineConflictError(
+                    f"门禁步骤 {step_id!r} 代际已变更（期望 gen={expected_generation}，当前 gen={cur_gen}），请刷新查看最新证据后再拍板"
+                )
 
             # Idempotent replay or conflict on already-decided gate
             if sr["status"] == "completed":
-                if (
-                    clean_req_id is not None
-                    and sr.get("request_id") == clean_req_id
-                    and sr.get("choice") == resolved_choice
-                ):
+                existing_raw = str(sr.get("choice") or "")
+                same_choice = existing_raw == canonical_choice or (
+                    choice_value is not None and existing_raw == choice_value
+                )
+                if clean_req_id is not None and sr.get("request_id") == clean_req_id and same_choice:
                     nxt = self._build_next_payload(run_row, spec, step_rows, now_dt=now_dt)
-                    return {
+                    replay_out: Dict[str, Any] = {
                         "run_id": run_id,
                         "step_id": step_id,
                         "choice": sr["choice"],
                         "note": sr.get("decision_note") or "",
+                        "generation": cur_gen,
                         "idempotent_replay": True,
                         "run_status": nxt["status"],
                         "ready_steps": [s["step_id"] for s in nxt["ready_steps"]],
                         "waiting_gates": [g["step_id"] for g in nxt["waiting_gates"]],
                     }
+                    if choice_value is not None:
+                        replay_out["choice_value"] = choice_value
+                    return replay_out
                 raise EngineConflictError(
                     f"门禁步骤 {step_id!r} 已拍板（{sr.get('choice') or '-'}），不能重复提交"
                 )
@@ -2504,8 +3036,12 @@ class WorkflowEngine:
             if sr["status"] != "waiting_gate":
                 raise EngineError(f"门禁步骤 {step_id!r} 当前状态为 {sr['status']}，尚未进入 waiting_gate")
 
-            summary = f"已拍板：{resolved_choice}" + (f"（{clean_note}）" if clean_note else "")
-            gate_output = {"choice": resolved_choice, "note": clean_note}
+            canonical_choice, clean_note, choice_value, gate_output = (
+                self._build_gate_decision_artifacts(
+                    spec, sspec, chosen_opt, clean_note, include_approval_digests=True
+                )
+            )
+            summary = f"已拍板：{canonical_choice}" + (f"（{clean_note}）" if clean_note else "")
 
             updated = self.store.update_step_tx(
                 conn,
@@ -2513,7 +3049,7 @@ class WorkflowEngine:
                 step_id,
                 {
                     "status": "completed",
-                    "choice": resolved_choice,
+                    "choice": canonical_choice,
                     "decision_note": clean_note,
                     "summary": summary,
                     "output_json": json.dumps(gate_output, ensure_ascii=False),
@@ -2531,7 +3067,11 @@ class WorkflowEngine:
                 run_id,
                 "gate_decided",
                 step_id=step_id,
-                payload={**gate_output, **({"request_id": clean_req_id} if clean_req_id else {})},
+                payload={
+                    **gate_output,
+                    "generation": cur_gen,
+                    **({"request_id": clean_req_id} if clean_req_id else {}),
+                },
                 now=now_iso,
             )
 
@@ -2540,17 +3080,186 @@ class WorkflowEngine:
             )
             nxt = self._build_next_payload(run_row, spec, step_rows, now_dt=now_dt)
 
-        self._log(f"run={run_id} gate={step_id} decided choice={resolved_choice!r}")
-        return {
+        self._log(f"run={run_id} gate={step_id} decided choice={canonical_choice!r} gen={cur_gen}")
+        res_out: Dict[str, Any] = {
             "run_id": run_id,
             "step_id": step_id,
-            "choice": resolved_choice,
+            "choice": canonical_choice,
             "note": clean_note,
+            "generation": cur_gen,
             "idempotent_replay": False,
             "run_status": nxt["status"],
             "ready_steps": [s["step_id"] for s in nxt["ready_steps"]],
             "waiting_gates": [g["step_id"] for g in nxt["waiting_gates"]],
         }
+        if choice_value is not None:
+            res_out["choice_value"] = choice_value
+        return res_out
+
+    def preview_gate_decision(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        choice: str,
+        note: Optional[str] = None,
+        expected_generation: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Read-only server-side DSL preview of downstream impact for a candidate gate choice + note."""
+        if not self.store.db_path.exists():
+            raise EngineError(f"未找到 Run: {run_id}")
+        if not isinstance(choice, str) or not choice.strip():
+            raise EngineError("预览门禁影响必须提供非空 choice")
+        if note is not None and not isinstance(note, str):
+            raise EngineError("note 必须为字符串")
+        if expected_generation is not None and (
+            isinstance(expected_generation, bool)
+            or not isinstance(expected_generation, int)
+            or expected_generation < 0
+        ):
+            raise EngineError("expected_generation 必须为非负整数")
+
+        from .expressions import extract_when_refs
+
+        with self.store.transaction(readonly=True) as conn:
+            run_row, spec, step_rows = self._load_run_bundle_tx(conn, run_id)
+
+        spec_map = spec.step_map()
+        if step_id not in spec_map:
+            raise EngineError(f"步骤 {step_id!r} 不存在于工作流 {spec.id}")
+        sspec = spec_map[step_id]
+        if sspec.type != "gate":
+            raise EngineError(f"步骤 {step_id!r} 不是人工门禁（gate）")
+
+        chosen_opt = self._resolve_gate_option(sspec, choice.strip())
+        sr = next(s for s in step_rows if s["step_id"] == step_id)
+        cur_gen = int(sr.get("generation") or 0)
+        if expected_generation is not None and cur_gen != expected_generation:
+            raise EngineConflictError(
+                f"门禁步骤 {step_id!r} 代际已变更（期望 gen={expected_generation}，当前 gen={cur_gen}），请刷新查看最新证据后再预览"
+            )
+
+        canonical_choice, clean_note, choice_value, gate_output = (
+            self._build_gate_decision_artifacts(
+                spec, sspec, chosen_opt, note, include_approval_digests=False
+            )
+        )
+
+        sim_rows = [dict(r) for r in step_rows]
+        sim_by_id = {r["step_id"]: r for r in sim_rows}
+        sim_by_id[step_id]["status"] = "completed"
+        sim_by_id[step_id]["choice"] = canonical_choice
+        sim_by_id[step_id]["decision_note"] = clean_note
+        sim_by_id[step_id]["output_json"] = json.dumps(gate_output, ensure_ascii=False)
+
+        downstream_ids = [sid for sid in spec.downstream_closure(step_id) if sid != step_id]
+        outcomes: Dict[str, str] = {}
+        will_run: List[Dict[str, Any]] = []
+        will_skip: List[Dict[str, Any]] = []
+        uncertain: List[Dict[str, Any]] = []
+
+        for sid in downstream_ids:
+            dspec = spec_map[sid]
+            dsr = sim_by_id[sid]
+            dep_states: List[str] = []
+            for dep in dspec.needs:
+                if dep in outcomes:
+                    dep_states.append(outcomes[dep])
+                else:
+                    dep_states.append(str(sim_by_id[dep]["status"]))
+
+            if any(st in ("failed", "cancelled") for st in dep_states):
+                outcome = "will_skip"
+                dsr["status"] = "skipped"
+            else:
+                if dspec.when:
+                    try:
+                        refs = extract_when_refs(dspec.when)
+                    except ExpressionError:
+                        refs = []
+                    unknown_ref = False
+                    for ref in refs:
+                        if len(ref) >= 2 and ref[0] == "steps" and isinstance(ref[1], str):
+                            ref_sid = ref[1]
+                            if ref_sid == step_id:
+                                continue
+                            if ref_sid in outcomes:
+                                if outcomes[ref_sid] != "will_skip":
+                                    unknown_ref = True
+                                    break
+                            else:
+                                ref_st = str(sim_by_id.get(ref_sid, {}).get("status") or "")
+                                if ref_st not in ("completed", "skipped"):
+                                    unknown_ref = True
+                                    break
+                    if unknown_ref:
+                        outcome = "uncertain"
+                    else:
+                        sim_ctx = self._build_context(run_row, spec, sim_rows)
+                        try:
+                            cond_ok = eval_when(dspec.when, sim_ctx)
+                        except ExpressionError:
+                            outcome = "uncertain"
+                        else:
+                            if not cond_ok:
+                                outcome = "will_skip"
+                                dsr["status"] = "skipped"
+                            elif any(st in ("pending", "running", "waiting_gate", "uncertain") for st in dep_states):
+                                outcome = "uncertain"
+                            else:
+                                outcome = "will_run"
+                else:
+                    if any(st in ("skipped", "will_skip") for st in dep_states):
+                        outcome = "will_skip"
+                        dsr["status"] = "skipped"
+                    elif any(st in ("pending", "running", "waiting_gate", "uncertain") for st in dep_states):
+                        outcome = "uncertain"
+                    else:
+                        outcome = "will_run"
+
+                if outcome != "will_skip" and dspec.required_gate is not None:
+                    rg_gate_id = dspec.required_gate.gate
+                    rg_sr = sim_by_id.get(rg_gate_id)
+                    if rg_sr is not None and rg_sr.get("status") in ("completed", "skipped"):
+                        rg_ok, _, _ = self._check_required_gate_satisfied(spec_map, sim_by_id, dspec)
+                        if not rg_ok:
+                            outcome = "will_skip"
+                            dsr["status"] = "skipped"
+                    elif rg_gate_id in outcomes and outcomes[rg_gate_id] != "will_skip":
+                        outcome = "uncertain"
+
+            outcomes[sid] = outcome
+            entry = {
+                "id": dspec.id,
+                "title": dspec.title,
+                "type": dspec.type,
+                "safety": dspec.safety,
+                "allow_auto_write": dspec.allow_auto_write,
+            }
+            if outcome == "will_run":
+                will_run.append(entry)
+            elif outcome == "will_skip":
+                will_skip.append(entry)
+            else:
+                uncertain.append(entry)
+
+        has_write = any(
+            (s.get("safety") or "read_only") != "read_only" for s in (will_run + uncertain)
+        )
+        res_out: Dict[str, Any] = {
+            "run_id": run_id,
+            "step_id": step_id,
+            "generation": cur_gen,
+            "choice": canonical_choice,
+            "will_run": will_run,
+            "will_skip": will_skip,
+            "uncertain": uncertain,
+            "has_write": has_write,
+            "has_uncertain": bool(uncertain),
+        }
+        if choice_value is not None:
+            res_out["choice_value"] = choice_value
+        return res_out
 
     @staticmethod
     def _compute_spec_drift(old_spec: WorkflowSpec, new_spec: WorkflowSpec) -> Dict[str, Any]:
@@ -2565,6 +3274,7 @@ class WorkflowEngine:
             "when",
             "safety",
             "allow_auto_write",
+            "required_gate",
             "worker_kind",
             "effort",
             "model",
@@ -2664,21 +3374,137 @@ class WorkflowEngine:
                 spec_drift = self._compute_spec_drift(old_spec, new_spec)
                 new_map = new_spec.step_map()
                 old_downstream = set(old_spec.downstream_closure(step_id)) if step_id in old_spec.step_map() else set()
+                new_downstream = set(new_spec.downstream_closure(step_id))
 
                 for rem_sid in spec_drift["removed_steps"]:
                     rem_sr = step_by_id.get(rem_sid)
+                    rem_blockers = self._find_inflight_blockers_for_steps(
+                        run_row, step_by_id, {rem_sid}, now_dt=now_dt
+                    )
+                    if rem_blockers:
+                        first_rb = rem_blockers[0]
+                        raise EngineConflictError(
+                            f"步骤 {rem_sid!r} 的旧执行认领 ({first_rb.get('worker_name') or first_rb.get('blocker_type') or 'unknown'}) "
+                            "仍在运行或回收停止中（尚未确认停止），请等待停止确认后再刷新重开"
+                        )
+                    if rem_sr and rem_sid not in old_downstream and rem_sr["status"] in ("running", "completed", "waiting_gate"):
+                        raise EngineError(
+                            f"刷新后的工作流移除了已执行/运行中/待审批的上游或并行步骤 {rem_sid!r}，无法安全刷新快照"
+                        )
+
+                # Reject spec changes outside the reopen reset closure that would corrupt live
+                # running workers, waiting gates (without generation bump), or already-settled step types.
+                modified_outside: Dict[str, List[str]] = {}
+                for mod in spec_drift["modified_steps"]:
+                    mod_sid = str(mod["step_id"])
+                    if mod_sid in new_downstream:
+                        continue
+                    changed_fields = list(mod.get("changed_fields") or [])
+                    modified_outside[mod_sid] = changed_fields
+                    mod_sr = step_by_id.get(mod_sid)
+                    if not mod_sr:
+                        continue
+                    mod_blockers = self._find_inflight_blockers_for_steps(
+                        run_row, step_by_id, {mod_sid}, now_dt=now_dt
+                    )
+                    if mod_blockers or mod_sr["status"] == "running":
+                        raise EngineConflictError(
+                            f"刷新后的工作流修改了重开范围之外仍在运行中的步骤 {mod_sid!r}"
+                            f"（变更字段: {', '.join(changed_fields)}），请等待其结束或从共同上游重开"
+                        )
+                    if mod_sr["status"] == "waiting_gate":
+                        raise EngineConflictError(
+                            f"刷新后的工作流修改了重开范围之外待审批门禁 {mod_sid!r}"
+                            f"（变更字段: {', '.join(changed_fields)}），请将其纳入重开范围以刷新代际后再审批"
+                        )
+                    if mod_sr["status"] in ("completed", "skipped") and "type" in changed_fields:
+                        raise EngineConflictError(
+                            f"刷新后的工作流变更了重开范围之外已结算步骤 {mod_sid!r} 的类型 (type)，请从该步骤或其上游重开"
+                        )
+                    old_mod_spec = old_spec.step_map().get(mod_sid)
+                    new_mod_spec = new_map.get(mod_sid)
                     if (
-                        rem_sr
-                        and rem_sr["status"] == "running"
-                        and self._get_reaping_claim_entry(run_row, rem_sid, rem_sr.get("claim_id")) is not None
+                        mod_sr["status"] == "completed"
+                        and old_mod_spec is not None
+                        and new_mod_spec is not None
+                        and old_mod_spec.type == "gate"
+                        and self._gate_options_digest(old_mod_spec) != self._gate_options_digest(new_mod_spec)
                     ):
                         raise EngineConflictError(
-                            f"步骤 {rem_sid!r} 的旧 Worker 仍在回收停止中（尚未确认停止），请等待停止确认后再刷新重开"
+                            f"刷新后的工作流修改了重开范围之外已结算门禁 {mod_sid!r} 的选项或审批说明，"
+                            f"旧审批决定不能按新选项复用，请从门禁 {mod_sid!r} 重新审批"
                         )
-                    if rem_sr and rem_sid not in old_downstream and rem_sr["status"] in ("running", "completed"):
-                        raise EngineError(
-                            f"刷新后的工作流移除了已执行/运行中的上游步骤 {rem_sid!r}，无法安全刷新快照"
-                        )
+
+                # Reject changes or additions to high-risk steps when their authorizing gate is
+                # already completed OUTSIDE the reopen reset closure (prevents reusing an old approval
+                # to run a mutated action B).
+                old_map = old_spec.step_map()
+                for hr_sid in new_spec.topo_order:
+                    new_hr = new_map[hr_sid]
+                    if new_hr.safety not in HIGH_RISK_SAFETY_LEVELS or new_hr.allow_auto_write:
+                        continue
+                    old_hr = old_map.get(hr_sid)
+                    action_changed = (
+                        old_hr is None
+                        or old_hr.safety not in HIGH_RISK_SAFETY_LEVELS
+                        or old_hr.allow_auto_write
+                        or self._high_risk_step_action_digest(old_hr) != self._high_risk_step_action_digest(new_hr)
+                    )
+                    if not action_changed:
+                        continue
+                    req_checks = self._extract_high_risk_required_checks(new_spec, new_map, new_hr)
+                    for gate_id, _ in req_checks:
+                        if gate_id in new_downstream:
+                            continue
+                        gate_sr = step_by_id.get(gate_id)
+                        if gate_sr is not None and gate_sr["status"] == "completed":
+                            raise EngineConflictError(
+                                f"刷新后的工作流变更或新增了高风险步骤 {hr_sid!r} (safety={new_hr.safety}) 的执行定义，"
+                                f"但授权门禁 {gate_id!r} 已在重开范围之外完成审批；禁止复用旧批准，请从门禁 {gate_id!r} 重新审批"
+                            )
+
+                changed_or_added_outside: Set[str] = (
+                    set(spec_drift["added_steps"])
+                    | set(spec_drift["removed_steps"])
+                    | set(modified_outside.keys())
+                )
+                if changed_or_added_outside:
+                    for live_sid in new_spec.topo_order:
+                        if live_sid in new_downstream:
+                            continue
+                        live_sr = step_by_id.get(live_sid)
+                        if not live_sr or live_sr["status"] not in ("running", "waiting_gate"):
+                            continue
+                        live_anc = new_spec.ancestors_of(live_sid)
+                        affected_anc = sorted(live_anc & changed_or_added_outside)
+                        if affected_anc:
+                            raise EngineConflictError(
+                                f"刷新后的工作流变更了重开范围之外活跃步骤 {live_sid!r} (status={live_sr['status']}) "
+                                f"的上游依赖/定义（{', '.join(affected_anc)}），请等待排空或将其纳入重开范围"
+                            )
+
+                # Pre-check all in-flight blockers across the entire reset closure BEFORE mutating/deleting any step rows
+                pre_reset_set: Set[str] = set(new_downstream) | set(old_downstream) | set(spec_drift["removed_steps"])
+                if run_row["status"] == "cancelled" or any(sr["status"] == "cancelled" for sr in step_rows):
+                    for sr in step_rows:
+                        if sr["status"] == "cancelled":
+                            pre_reset_set.add(sr["step_id"])
+                            if sr["step_id"] in new_map:
+                                pre_reset_set.update(new_spec.downstream_closure(sr["step_id"]))
+                pre_blockers = self._find_inflight_blockers_for_steps(
+                    run_row,
+                    step_by_id,
+                    None if run_row["status"] == "cancelled" else pre_reset_set,
+                    now_dt=now_dt,
+                )
+                if pre_blockers:
+                    first_b = pre_blockers[0]
+                    raise EngineConflictError(
+                        f"步骤 {first_b.get('step_id')!r} 的执行认领 ({first_b.get('worker_name') or first_b.get('blocker_type') or 'unknown'}) "
+                        "仍在运行或回收停止中（尚未确认停止），请等待排空或停止确认后再刷新重开"
+                    )
+
+                for rem_sid in spec_drift["removed_steps"]:
                     self.store.delete_step_run_tx(conn, run_id, rem_sid)
                     step_by_id.pop(rem_sid, None)
 
@@ -2731,15 +3557,17 @@ class WorkflowEngine:
                             reset_set.add(dsid)
 
             to_reset = [sid for sid in spec.topo_order if sid in reset_set]
-            reaping_blockers = self._get_reaping_entries_for_steps(
+            inflight_blockers = self._find_inflight_blockers_for_steps(
                 run_row,
+                step_by_id,
                 None if run_row["status"] == "cancelled" else set(to_reset),
+                now_dt=now_dt,
             )
-            if reaping_blockers:
-                first_b = reaping_blockers[0]
+            if inflight_blockers:
+                first_b = inflight_blockers[0]
                 raise EngineConflictError(
-                    f"步骤 {first_b.get('step_id')!r} 的旧 Worker ({first_b.get('worker_name') or 'unknown'}) "
-                    "仍在回收停止中（尚未确认停止），请等待停止确认后再重开"
+                    f"步骤 {first_b.get('step_id')!r} 的执行认领 ({first_b.get('worker_name') or first_b.get('blocker_type') or 'unknown'}) "
+                    "仍在运行或回收停止中（尚未确认停止），请等待排空或停止确认后再重开"
                 )
             spec_map = spec.step_map()
 
@@ -2781,6 +3609,7 @@ class WorkflowEngine:
 
             self._clear_reaping_claims_tx(conn, run_row, set(to_reset), now_iso)
             self._clear_pending_reopens_tx(conn, run_row, set(to_reset), now_iso)
+            self._clear_reopen_edge_counts_tx(conn, run_row, set(to_reset), now_iso)
             prev_run_status = run_row["status"]
             self.store.update_run_tx(
                 conn,
@@ -2922,7 +3751,10 @@ class WorkflowEngine:
                         clean_wname = wname.strip() if isinstance(wname, str) and wname.strip() else None
                         spawn_entry = self._get_spawn_claim_entry(run_row, sid, cid)
                         spawn_state = str(spawn_entry.get("state") or "") if spawn_entry else ""
+                        local_entry = self._get_local_exec_claim_entry(run_row, sid, cid)
+                        local_state = str(local_entry.get("state") or "") if local_entry else ""
                         aborted_before_spawn = False
+                        aborted_before_local_exec = False
                         fenced = False
                         if self._requires_fenced_timeout_reap(run_row, sr):
                             if spawn_state == "pending":
@@ -2949,6 +3781,11 @@ class WorkflowEngine:
                                     )
                                 fenced = True
                         else:
+                            if local_state == "pending" and cid:
+                                # Queued shell/HTTP step has NOT started yet; remove its pending claim
+                                # atomically so `begin_local_execution` is guaranteed to abort on dequeue.
+                                self._remove_local_exec_claim_tx(conn, run_row, sid, cid, now_iso)
+                                aborted_before_local_exec = True
                             if clean_wname and clean_wname not in seen_workers:
                                 stopped_workers.append(clean_wname)
                                 seen_workers.add(clean_wname)
@@ -2960,6 +3797,7 @@ class WorkflowEngine:
                                 "claim_id": sr.get("claim_id"),
                                 "reaping_fenced": fenced,
                                 "aborted_before_spawn": aborted_before_spawn,
+                                "aborted_before_local_exec": aborted_before_local_exec,
                                 "spawn_inflight": bool(spawn_state == "spawning"),
                             }
                         )
@@ -3387,6 +4225,290 @@ class WorkflowEngine:
                     item["step_id"] = sid
                 out.append(item)
         return out
+
+    @classmethod
+    def _get_local_exec_claim_entry(
+        cls, run_row: Mapping[str, Any], step_id: str, claim_id: Optional[str]
+    ) -> Optional[Dict[str, Any]]:
+        if not claim_id:
+            return None
+        meta = _parse_json_or_empty(run_row.get("metadata_json"))
+        if not isinstance(meta, Mapping):
+            return None
+        local_execs = meta.get("local_exec_claims")
+        if not isinstance(local_execs, Mapping):
+            return None
+        entry = local_execs.get(cls._reaping_claim_key(step_id, claim_id))
+        return dict(entry) if isinstance(entry, Mapping) else None
+
+    @classmethod
+    def _find_inflight_blockers_for_steps(
+        cls,
+        run_row: Mapping[str, Any],
+        step_by_id: Mapping[str, Mapping[str, Any]],
+        step_ids: Optional[Set[str]],
+        *,
+        now_dt: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Enumerate ALL in-flight claims/executions matching `step_ids` (or all steps if None).
+
+        Covers unconfirmed `reaping_claims`, live `spawn_claims`, live `local_exec_claims`,
+        and any `step_runs` row still in `status == 'running'`.
+        """
+        blockers: List[Dict[str, Any]] = []
+        seen: Set[Tuple[str, str]] = set()
+        eff_now = now_dt or datetime.now(timezone.utc)
+
+        # 1. Unconfirmed reaping claims (even on cancelled runs or already-removed steps)
+        for rentry in cls._get_reaping_entries_for_steps(run_row, step_ids):
+            sid = str(rentry.get("step_id") or "").strip()
+            cid = str(rentry.get("claim_id") or "").strip()
+            if not sid:
+                continue
+            key = (sid, cid)
+            if key in seen:
+                continue
+            seen.add(key)
+            item = dict(rentry)
+            item["blocker_type"] = "reaping"
+            blockers.append(item)
+
+        meta = _parse_json_or_empty(run_row.get("metadata_json"))
+        if isinstance(meta, Mapping):
+            # 2. Active spawn claims (pending / spawning) whose owning dispatcher is still alive
+            spawns = meta.get("spawn_claims")
+            if isinstance(spawns, Mapping):
+                for k, v in spawns.items():
+                    if not isinstance(v, Mapping):
+                        continue
+                    if str(v.get("state") or "") not in ("pending", "spawning"):
+                        continue
+                    if cls._is_spawn_entry_stale(v, now_dt=eff_now):
+                        continue
+                    sid = str(v.get("step_id") or "").strip()
+                    if not sid and ":" in str(k):
+                        sid = str(k).split(":", 1)[0]
+                    cid = str(v.get("claim_id") or "").strip()
+                    if not sid or (step_ids is not None and sid not in step_ids):
+                        continue
+                    key = (sid, cid)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    item = dict(v)
+                    item["step_id"] = sid
+                    item["blocker_type"] = "spawn_inflight"
+                    blockers.append(item)
+
+            # 3. Active local execution claims (shell / http) whose owning process is still alive
+            local_execs = meta.get("local_exec_claims")
+            if isinstance(local_execs, Mapping):
+                for k, v in local_execs.items():
+                    if not isinstance(v, Mapping):
+                        continue
+                    if str(v.get("state") or "") not in ("pending", "running"):
+                        continue
+                    pid = v.get("pid")
+                    if pid is not None and not _is_pid_alive(pid):
+                        continue
+                    sid = str(v.get("step_id") or "").strip()
+                    if not sid and ":" in str(k):
+                        sid = str(k).split(":", 1)[0]
+                    cid = str(v.get("claim_id") or "").strip()
+                    if not sid or (step_ids is not None and sid not in step_ids):
+                        continue
+                    key = (sid, cid)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    item = dict(v)
+                    item["step_id"] = sid
+                    item["blocker_type"] = "local_exec"
+                    blockers.append(item)
+
+        # 4. Any normal `running` step in the target closure
+        for sid, sr in step_by_id.items():
+            if step_ids is not None and sid not in step_ids:
+                continue
+            if sr.get("status") != "running":
+                continue
+            cid = str(sr.get("claim_id") or "").strip()
+            key = (sid, cid)
+            if key in seen:
+                continue
+            seen.add(key)
+            blockers.append(
+                {
+                    "step_id": sid,
+                    "claim_id": cid,
+                    "worker_name": sr.get("worker_name"),
+                    "step_type": sr.get("step_type"),
+                    "blocker_type": "running",
+                }
+            )
+
+        return blockers
+
+    def _set_local_exec_claim_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_row: Dict[str, Any],
+        *,
+        step_id: str,
+        claim_id: str,
+        step_type: str,
+        worker_name: str,
+        state: str,
+        now_iso: str,
+    ) -> Dict[str, Any]:
+        meta = _parse_json_or_empty(run_row.get("metadata_json"))
+        if not isinstance(meta, dict):
+            meta = {}
+        local_execs = meta.get("local_exec_claims")
+        if not isinstance(local_execs, dict):
+            local_execs = {}
+            meta["local_exec_claims"] = local_execs
+        lkey = self._reaping_claim_key(step_id, claim_id)
+        existing = local_execs.get(lkey)
+        started_at = (
+            str(existing.get("started_at") or now_iso)
+            if isinstance(existing, Mapping)
+            else now_iso
+        )
+        entry = {
+            "step_id": step_id,
+            "claim_id": claim_id,
+            "step_type": step_type,
+            "worker_name": worker_name,
+            "state": state,
+            "pid": os.getpid(),
+            "started_at": started_at,
+            "updated_at": now_iso,
+        }
+        local_execs[lkey] = entry
+        new_meta_json = json.dumps(meta, ensure_ascii=False, allow_nan=False)
+        self.store.update_run_tx(conn, str(run_row["run_id"]), {"metadata_json": new_meta_json}, now=now_iso)
+        run_row["metadata_json"] = new_meta_json
+        return dict(entry)
+
+    def _remove_local_exec_claim_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_row: Dict[str, Any],
+        step_id: str,
+        claim_id: str,
+        now_iso: str,
+    ) -> Optional[Dict[str, Any]]:
+        meta = _parse_json_or_empty(run_row.get("metadata_json"))
+        if not isinstance(meta, dict):
+            return None
+        local_execs = meta.get("local_exec_claims")
+        if not isinstance(local_execs, dict):
+            return None
+        lkey = self._reaping_claim_key(step_id, claim_id)
+        removed = local_execs.pop(lkey, None)
+        if not isinstance(removed, Mapping):
+            return None
+        if not local_execs:
+            meta.pop("local_exec_claims", None)
+        new_meta_json = json.dumps(meta, ensure_ascii=False, allow_nan=False)
+        self.store.update_run_tx(conn, str(run_row["run_id"]), {"metadata_json": new_meta_json}, now=now_iso)
+        run_row["metadata_json"] = new_meta_json
+        return dict(removed)
+
+    def begin_local_execution(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        claim_id: str,
+    ) -> Dict[str, Any]:
+        """Atomically gate queued shell/HTTP execution against concurrent cancel/reap before launching."""
+        if not self.store.db_path.exists():
+            return {"allowed": False, "reason": "db_missing"}
+        clean_claim = (claim_id or "").strip()
+        if not clean_claim:
+            return {"allowed": False, "reason": "missing_claim_id"}
+        now_iso = self._now_iso()
+        with self.store.transaction(readonly=False) as conn:
+            try:
+                run_row, _, step_rows = self._load_run_bundle_tx(conn, run_id)
+            except EngineError:
+                return {"allowed": False, "reason": "run_not_found"}
+            sr = next((s for s in step_rows if s["step_id"] == step_id), None)
+            local_entry = self._get_local_exec_claim_entry(run_row, step_id, clean_claim)
+            reaping_entry = self._get_reaping_claim_entry(run_row, step_id, clean_claim)
+            if (
+                run_row["status"] not in ("running", "paused")
+                or sr is None
+                or sr["status"] != "running"
+                or sr.get("claim_id") != clean_claim
+                or reaping_entry is not None
+            ):
+                if local_entry is not None:
+                    self._remove_local_exec_claim_tx(conn, run_row, step_id, clean_claim, now_iso)
+                return {
+                    "allowed": False,
+                    "reason": f"run={run_row['status']}, step={sr['status'] if sr else 'missing'}, claim_match={bool(sr and sr.get('claim_id') == clean_claim)}",
+                }
+            if local_entry is not None and local_entry.get("state") != "pending":
+                return {"allowed": False, "reason": f"unexpected_local_exec_state:{local_entry.get('state')}"}
+            self._set_local_exec_claim_tx(
+                conn,
+                run_row,
+                step_id=step_id,
+                claim_id=clean_claim,
+                step_type=str(sr.get("step_type") or "shell"),
+                worker_name=str(sr.get("worker_name") or ""),
+                state="running",
+                now_iso=now_iso,
+            )
+            return {"allowed": True}
+
+    def finish_local_execution(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        claim_id: str,
+    ) -> None:
+        """Remove a claim's local execution marker once shell/HTTP finishes or aborts."""
+        if not self.store.db_path.exists():
+            return
+        clean_claim = (claim_id or "").strip()
+        if not clean_claim:
+            return
+        now_iso = self._now_iso()
+        with self.store.transaction(readonly=False) as conn:
+            try:
+                run_row, _, _ = self._load_run_bundle_tx(conn, run_id)
+            except EngineError:
+                return
+            self._remove_local_exec_claim_tx(conn, run_row, step_id, clean_claim, now_iso)
+
+    def is_step_claim_active(
+        self,
+        run_id: str,
+        step_id: str,
+        *,
+        claim_id: str,
+    ) -> bool:
+        """Read-only check whether `(run_id, step_id, claim_id)` is still actively running and not cancelled."""
+        if not self.store.db_path.exists():
+            return False
+        clean_claim = (claim_id or "").strip()
+        if not clean_claim:
+            return False
+        with self.store.transaction(readonly=True) as conn:
+            run_row = self.store.get_run_tx(conn, run_id)
+            if run_row is None or run_row["status"] not in ("running", "paused"):
+                return False
+            sr = self.store.get_step_run_tx(conn, run_id, step_id)
+            if sr is None or sr["status"] != "running" or sr.get("claim_id") != clean_claim:
+                return False
+            if self._get_reaping_claim_entry(run_row, step_id, clean_claim) is not None:
+                return False
+            return True
 
     @classmethod
     def _get_spawn_claim_entry(
@@ -3909,6 +5031,7 @@ class WorkflowEngine:
         instance_id: Optional[str] = None,
         pane_id: Optional[str] = None,
         created: Optional[str] = None,
+        pgid: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Atomically fence `(run_id, step_id, claim_id)` as reaping before stopping its worker.
 
@@ -3928,6 +5051,7 @@ class WorkflowEngine:
         clean_instance = (instance_id or "").strip() or None
         clean_pane = (pane_id or "").strip() or None
         clean_created = (created or "").strip() or None
+        clean_pgid = int(pgid) if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0 else None
 
         with self.store.transaction(readonly=False) as conn:
             run_row, spec, step_rows = self._load_run_bundle_tx(conn, run_id)
@@ -3981,16 +5105,20 @@ class WorkflowEngine:
                     entry["session_id"] = eff_session
                 if eff_created and not entry.get("created"):
                     entry["created"] = eff_created
+                if clean_pgid is not None and not entry.get("pgid"):
+                    entry["pgid"] = clean_pgid
                 is_first = False
             else:
                 entry = {
                     "step_id": step_id,
                     "claim_id": clean_claim,
+                    "step_type": sr.get("step_type"),
                     "worker_name": sr.get("worker_name"),
                     "instance_id": eff_instance,
                     "pane_id": eff_pane,
                     "session_id": eff_session,
                     "created": eff_created,
+                    "pgid": clean_pgid,
                     "spawn_inflight": bool(
                         (self._get_spawn_claim_entry(run_row, step_id, clean_claim) or {}).get("state") == "spawning"
                     ),
@@ -4139,6 +5267,7 @@ class WorkflowEngine:
                 eff_elapsed = max(eff_elapsed, float(timeout_sec))
 
             self._clear_reaping_claims_tx(conn, run_row, {step_id}, now_iso)
+            self._remove_local_exec_claim_tx(conn, run_row, step_id, clean_claim, now_iso)
             info = self._enforce_step_timeout_tx(
                 conn, run_row, sr, elapsed=eff_elapsed, cur_iso=now_iso
             )
@@ -4158,6 +5287,44 @@ class WorkflowEngine:
             "run_status": run_row["status"],
             "error": info.get("error"),
         }
+
+    def list_reaping_shell_steps(self) -> List[Dict[str, Any]]:
+        """List fenced shell steps awaiting confirmed process-group termination across running/paused/cancelled runs."""
+        if not self.store.db_path.exists():
+            return []
+        out: List[Dict[str, Any]] = []
+        with self.store.transaction(readonly=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, status AS run_status, metadata_json
+                FROM runs
+                WHERE status IN ('running', 'paused', 'cancelled')
+                  AND metadata_json IS NOT NULL
+                  AND metadata_json LIKE '%reaping_claims%'
+                """
+            ).fetchall()
+            for row in rows:
+                rd = dict(row)
+                for rentry in self._get_reaping_entries_for_steps(rd, None):
+                    pgid = rentry.get("pgid")
+                    if not (isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0):
+                        continue
+                    sid = str(rentry.get("step_id") or "").strip()
+                    cid = str(rentry.get("claim_id") or "").strip()
+                    if not sid or not cid:
+                        continue
+                    out.append(
+                        {
+                            "run_id": str(rd["run_id"]),
+                            "run_status": str(rd["run_status"]),
+                            "step_id": sid,
+                            "claim_id": cid,
+                            "pgid": int(pgid),
+                            "kind": str(rentry.get("kind") or "timeout"),
+                            "reason": str(rentry.get("reason") or "Shell 进程组清理中"),
+                        }
+                    )
+        return out
 
     def record_step_reap_stop_error(
         self,
@@ -4570,3 +5737,42 @@ class WorkflowEngine:
             self._log(
                 f"run={run_id} hook={action} skipped reason={reason} steps={steps_label}"
             )
+
+    def record_router_notify_failed(
+        self,
+        run_id: str,
+        notify_key: str,
+        *,
+        action: str,
+        step_id: Optional[str] = None,
+        attempts: int = 1,
+        status: Optional[int] = None,
+        error: Optional[str] = None,
+        permanent: bool = False,
+    ) -> None:
+        if not self.store.db_path.exists():
+            return
+        payload: Dict[str, Any] = {
+            "notify_key": notify_key,
+            "action": action,
+            "attempts": int(attempts),
+            "permanent": bool(permanent),
+        }
+        if status is not None:
+            payload["status"] = int(status)
+        if error:
+            payload["error"] = str(error)[:400]
+        try:
+            self.store.append_event(
+                run_id,
+                "router_notify_failed",
+                step_id=step_id,
+                payload=payload,
+                now=self._now_iso(),
+            )
+            self._log(
+                f"run={run_id} hook={action} notify_failed attempts={attempts} "
+                f"status={status} permanent={permanent} error={(error or '')[:200]}"
+            )
+        except Exception:
+            pass

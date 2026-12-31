@@ -15,6 +15,7 @@ import yaml
 from .engines import FALLBACK_WORKER_KINDS, get_valid_worker_kinds, is_valid_worker_kind
 from .expressions import (
     ExpressionError,
+    extract_strict_gate_choice_requirements,
     extract_template_refs,
     extract_when_info,
 )
@@ -116,6 +117,7 @@ _ALLOWED_STEP_KEYS = frozenset(
         "when",
         "safety",
         "allow_auto_write",
+        "required_gate",
         "worker_kind",
         "effort",
         "model",
@@ -145,6 +147,7 @@ _ALLOWED_STEP_KEYS = frozenset(
 )
 _ALLOWED_REOPEN_ON_KEYS = frozenset({"when", "target", "max_loops"})
 _ALLOWED_GATE_OPTION_KEYS = frozenset({"label", "description", "value"})
+_ALLOWED_REQUIRED_GATE_KEYS = frozenset({"gate", "choice", "choices"})
 
 
 def _check_unknown_keys(
@@ -299,6 +302,17 @@ class ReopenOnSpec:
 
 
 @dataclass(frozen=True)
+class RequiredGateSpec:
+    gate: str
+    choices: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        if len(self.choices) == 1:
+            return {"gate": self.gate, "choice": self.choices[0]}
+        return {"gate": self.gate, "choices": list(self.choices)}
+
+
+@dataclass(frozen=True)
 class StepSpec:
     id: str
     title: str
@@ -331,6 +345,7 @@ class StepSpec:
     expect_status: Tuple[int, ...] = (200,)
     reopen_on: Optional[ReopenOnSpec] = None
     allow_auto_write: bool = False
+    required_gate: Optional[RequiredGateSpec] = None
     timeout_sec_explicit: bool = False
     stall_timeout_sec_explicit: bool = False
     step_timeout_sec_declared: bool = False
@@ -371,6 +386,8 @@ class StepSpec:
                 data["timeout_sec"] = self.timeout_sec
         if self.allow_auto_write:
             data["allow_auto_write"] = True
+        if self.required_gate is not None:
+            data["required_gate"] = self.required_gate.to_dict()
         if self.model:
             data["model"] = self.model
         elif is_agent_step_type(self.type) and defs.get("model") is not None:
@@ -764,9 +781,9 @@ def _compute_ancestors(steps: Sequence[StepSpec], topo_order: Tuple[str, ...]) -
 
 
 _ALLOWED_STEP_ATTRS = frozenset(
-    {"status", "artifact_path", "summary", "choice", "note", "output", "attempt", "error"}
+    {"status", "artifact_path", "summary", "choice", "choice_value", "note", "output", "attempt", "error"}
 )
-_GATE_ONLY_STEP_ATTRS = frozenset({"choice", "note"})
+_GATE_ONLY_STEP_ATTRS = frozenset({"choice", "choice_value", "note"})
 _ALLOWED_RUN_ATTRS = frozenset({"id", "workflow_id", "run_dir", "created_at", "status", "generation"})
 _ALLOWED_WORKFLOW_ATTRS = frozenset({"id", "name", "version"})
 
@@ -942,14 +959,73 @@ def _validate_static_refs(
                     allow_output=True,
                 )
 
-        # Hard safety gate check: prod_write / external_send require an upstream gate unless allow_auto_write is True.
-        if s.type != "gate" and s.safety in HIGH_RISK_SAFETY_LEVELS and not s.allow_auto_write:
-            has_upstream_gate = any(step_map[aid].type == "gate" for aid in anc)
-            if not has_upstream_gate:
+        if s.required_gate is not None:
+            rg_gate = s.required_gate.gate
+            if rg_gate not in step_map:
                 errors.append(
-                    f"步骤 {s.id!r} 声明了高危安全级别 {s.safety!r}，必须存在前置人工门禁（gate）步骤"
-                    "（或在确认风险后显式设置 allow_auto_write: true）"
+                    f"步骤 {s.id!r} 的 required_gate.gate 引用了不存在的步骤 {rg_gate!r}"
                 )
+            elif rg_gate == s.id or rg_gate not in anc:
+                errors.append(
+                    f"步骤 {s.id!r} 的 required_gate.gate {rg_gate!r} 必须是该步骤的前置上游门禁（gate）"
+                )
+            elif step_map[rg_gate].type != "gate":
+                errors.append(
+                    f"步骤 {s.id!r} 的 required_gate.gate {rg_gate!r} 不是人工门禁（gate）步骤"
+                )
+            else:
+                gate_step = step_map[rg_gate]
+                valid_choices = {o.label for o in gate_step.options} | {
+                    o.value for o in gate_step.options if o.value
+                }
+                for rc in s.required_gate.choices:
+                    if rc not in valid_choices:
+                        valid_labels = ", ".join(repr(o.label) for o in gate_step.options)
+                        errors.append(
+                            f"步骤 {s.id!r} 的 required_gate 引用了门禁 {rg_gate!r} 不存在的选项 {rc!r}"
+                            f"（有效选项: {valid_labels}）"
+                        )
+
+        # Hard safety gate check: prod_write / external_send require an explicit upstream gate + choice
+        # authorization (via required_gate or a non-bypassable positive when gate-choice condition)
+        # unless allow_auto_write is True.
+        if s.type != "gate" and s.safety in HIGH_RISK_SAFETY_LEVELS and not s.allow_auto_write:
+            has_explicit_auth = False
+            if (
+                s.required_gate is not None
+                and s.required_gate.gate in anc
+                and step_map[s.required_gate.gate].type == "gate"
+                and bool(s.required_gate.choices)
+            ):
+                has_explicit_auth = True
+            elif s.when:
+                try:
+                    strict_reqs = extract_strict_gate_choice_requirements(s.when)
+                except ExpressionError:
+                    strict_reqs = {}
+                for gid, req_choices in strict_reqs.items():
+                    if gid in anc and step_map[gid].type == "gate" and req_choices:
+                        gstep = step_map[gid]
+                        gvalid = {o.label for o in gstep.options} | {
+                            o.value for o in gstep.options if o.value
+                        }
+                        if req_choices.issubset(gvalid):
+                            has_explicit_auth = True
+                            break
+            if not has_explicit_auth:
+                has_upstream_gate = any(step_map[aid].type == "gate" for aid in anc)
+                if not has_upstream_gate:
+                    errors.append(
+                        f"步骤 {s.id!r} 声明了高危安全级别 {s.safety!r}，必须存在前置人工门禁（gate）步骤"
+                        "并通过 required_gate 或 when 显式声明授权选项"
+                        "（或在确认风险后显式设置 allow_auto_write: true）"
+                    )
+                else:
+                    errors.append(
+                        f"步骤 {s.id!r} 声明了高危安全级别 {s.safety!r}，必须通过 required_gate"
+                        "（或在 when 中使用不可绕过的门禁选项条件）显式声明由哪个前置人工门禁及哪些选项授权"
+                        "（或在确认风险后显式设置 allow_auto_write: true）"
+                    )
 
 
 def parse_workflow_dict(
@@ -1172,6 +1248,54 @@ def parse_workflow_dict(
             allow_auto_write = False
         else:
             allow_auto_write = raw_allow_auto_write
+
+        required_gate_spec: Optional[RequiredGateSpec] = None
+        if "required_gate" in item and item["required_gate"] is not None:
+            raw_rg = item["required_gate"]
+            if stype == "gate":
+                errors.append(f"门禁步骤 {sid!r} 不支持声明 required_gate")
+            elif not isinstance(raw_rg, Mapping):
+                errors.append(f"步骤 {sid!r} 的 required_gate 必须为对象（包含 gate 与 choice/choices）")
+            else:
+                _check_unknown_keys(
+                    raw_rg,
+                    _ALLOWED_REQUIRED_GATE_KEYS,
+                    f"步骤 {sid!r} 的 required_gate ",
+                    errors,
+                )
+                rg_gate = raw_rg.get("gate")
+                if not isinstance(rg_gate, str) or not rg_gate.strip():
+                    errors.append(f"步骤 {sid!r} 的 required_gate.gate 必须为非空步骤 ID 字符串")
+                    rg_gate_clean = ""
+                else:
+                    rg_gate_clean = rg_gate.strip()
+                has_choice = "choice" in raw_rg and raw_rg["choice"] is not None
+                has_choices = "choices" in raw_rg and raw_rg["choices"] is not None
+                rg_choices: List[str] = []
+                if has_choice and has_choices:
+                    errors.append(f"步骤 {sid!r} 的 required_gate 不能同时声明 choice 和 choices")
+                elif has_choice:
+                    if not isinstance(raw_rg["choice"], str) or not raw_rg["choice"].strip():
+                        errors.append(f"步骤 {sid!r} 的 required_gate.choice 必须为非空字符串")
+                    else:
+                        rg_choices.append(raw_rg["choice"].strip())
+                elif has_choices:
+                    raw_list = raw_rg["choices"]
+                    if (
+                        not isinstance(raw_list, list)
+                        or not raw_list
+                        or any(not isinstance(c, str) or not c.strip() for c in raw_list)
+                    ):
+                        errors.append(f"步骤 {sid!r} 的 required_gate.choices 必须为非空字符串列表")
+                    else:
+                        for c in raw_list:
+                            cs = c.strip()
+                            if cs not in rg_choices:
+                                rg_choices.append(cs)
+                else:
+                    errors.append(f"步骤 {sid!r} 的 required_gate 必须声明 choice 或 choices")
+                if rg_gate_clean and rg_choices:
+                    required_gate_spec = RequiredGateSpec(gate=rg_gate_clean, choices=tuple(rg_choices))
 
         is_agent = is_agent_step_type(stype)
         worker_kind = str(item.get("worker_kind") or wf_worker_kind or "claude").strip()
@@ -1488,6 +1612,7 @@ def parse_workflow_dict(
             else:
                 parsed_opts: List[GateOption] = []
                 seen_labels: Set[str] = set()
+                seen_values: Set[str] = set()
                 for opt in raw_opts:
                     opt_val: Optional[str] = None
                     if isinstance(opt, str):
@@ -1507,8 +1632,18 @@ def parse_workflow_dict(
                     if label in seen_labels:
                         errors.append(f"门禁步骤 {sid!r} 含重复选项标签: {label!r}")
                         continue
+                    if opt_val and opt_val in seen_values:
+                        errors.append(f"门禁步骤 {sid!r} 含重复选项值 value: {opt_val!r}")
+                        continue
                     seen_labels.add(label)
+                    if opt_val:
+                        seen_values.add(opt_val)
                     parsed_opts.append(GateOption(label=label, description=odesc, value=opt_val))
+                for po in parsed_opts:
+                    if po.value and po.value != po.label and po.value in seen_labels:
+                        errors.append(
+                            f"门禁步骤 {sid!r} 选项 {po.label!r} 的 value ({po.value!r}) 与另一选项标签冲突，无法唯一解析"
+                        )
                 options = tuple(parsed_opts)
 
         output_schema = item.get("output_schema")
@@ -1563,6 +1698,7 @@ def parse_workflow_dict(
                 expect_status=step_expect_status,
                 reopen_on=reopen_on_spec,
                 allow_auto_write=allow_auto_write,
+                required_gate=required_gate_spec,
                 timeout_sec_explicit=timeout_sec_explicit,
                 stall_timeout_sec_explicit=stall_timeout_sec_explicit,
                 step_timeout_sec_declared=step_timeout_sec_declared,
@@ -1697,6 +1833,8 @@ def spec_to_yaml_dict(spec: WorkflowSpec) -> Dict[str, Any]:
         sdoc["safety"] = st.safety
         if st.allow_auto_write:
             sdoc["allow_auto_write"] = True
+        if st.required_gate is not None:
+            sdoc["required_gate"] = st.required_gate.to_dict()
         if is_agent_step_type(st.type):
             sdoc["worker_kind"] = st.worker_kind
             sdoc["effort"] = st.effort
@@ -1805,7 +1943,7 @@ def _clean_draft_step(raw_step: Any) -> Any:
         return raw_step
     sdoc: Dict[str, Any] = {}
     st_type = str(raw_step.get("type") or "auto")
-    for key in ("id", "title", "type", "needs", "when", "safety", "allow_auto_write"):
+    for key in ("id", "title", "type", "needs", "when", "safety", "allow_auto_write", "required_gate"):
         if key in raw_step and raw_step[key] is not None:
             if key == "when" and not str(raw_step[key]).strip():
                 continue

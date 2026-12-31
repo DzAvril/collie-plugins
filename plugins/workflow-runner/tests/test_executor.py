@@ -290,7 +290,25 @@ steps:
             parse_workflow_yaml(unsafe_ext)
         self.assertTrue(any("前置人工门禁" in e for e in ctx.exception.errors))
 
-        # Allowed with upstream gate
+        # prod_write with upstream gate but WITHOUT explicit required_gate/when choice MUST be rejected
+        ambiguous_gate = """
+id: ambiguous-gate
+name: Ambiguous Gate
+steps:
+  - id: approve
+    type: gate
+    options: ["批准", "拒绝"]
+  - id: deploy
+    type: shell
+    needs: [approve]
+    safety: prod_write
+    command: "echo deploy"
+"""
+        with self.assertRaises(WorkflowValidationError) as ctx_amb:
+            parse_workflow_yaml(ambiguous_gate)
+        self.assertTrue(any("required_gate" in e for e in ctx_amb.exception.errors))
+
+        # Allowed with upstream gate + explicit required_gate authorization
         safe_with_gate = """
 id: safe-gate
 name: Safe Gate
@@ -302,10 +320,15 @@ steps:
     type: shell
     needs: [approve]
     safety: prod_write
+    required_gate:
+      gate: approve
+      choice: "批准"
     command: "echo deploy"
 """
         spec = parse_workflow_yaml(safe_with_gate)
         self.assertEqual(spec.step_map()["deploy"].safety, "prod_write")
+        self.assertEqual(spec.step_map()["deploy"].required_gate.gate, "approve")
+        self.assertEqual(spec.step_map()["deploy"].required_gate.choices, ("批准",))
 
         # Allowed with explicit allow_auto_write: true
         safe_override = """
@@ -507,36 +530,71 @@ steps:
   - id: prep
     type: shell
     command: "echo prep"
+  - id: unrelated_gate
+    type: gate
+    needs: [prep]
+    options: ["批准", "拒绝"]
   - id: approval
     type: gate
     needs: [prep]
     when: "{{ not inputs.skip_gate }}"
-    options: ["批准", "拒绝"]
+    options:
+      - label: 批准
+        value: approve
+      - label: 拒绝
+        value: reject
   - id: prod_push
     type: shell
-    needs: [approval]
+    needs: [unrelated_gate, approval]
     when: "{{ steps.prep.status == 'completed' }}"
     safety: prod_write
+    required_gate:
+      gate: approval
+      choice: approve
     command: "echo push"
 """,
         )
         eng = WorkflowEngine(paths=self.paths, config=load_config(self.paths))
-        # Case 1: Gate is skipped -> runtime safety gate MUST block step_start on prod_push
+        # Case 1: Required gate is skipped even though unrelated_gate was approved -> prod_push skipped & run completes
         r1 = eng.start("runtime-safety", {"skip_gate": True})
         rid1 = r1["run_id"]
         c1 = eng.step_start(rid1, "prep")["claim_id"]
         eng.step_done(rid1, "prep", claim_id=c1)
-        st1 = eng.get_status(rid1)
+        eng.gate_decide(rid1, "unrelated_gate", choice="批准")
+        st1 = eng.get_status(rid1, include_events=True)
         self.assertEqual(next(s for s in st1["steps"] if s["step_id"] == "approval")["status"], "skipped")
-        with self.assertRaises(EngineError) as ctx:
+        self.assertEqual(next(s for s in st1["steps"] if s["step_id"] == "prod_push")["status"], "skipped")
+        self.assertEqual(st1["status"], "completed")
+        self.assertTrue(
+            any(
+                ev["event_type"] == "step_skipped"
+                and ev["step_id"] == "prod_push"
+                and ev["payload"].get("reason") == "required_gate_not_approved"
+                for ev in st1["events"]
+            )
+        )
+        with self.assertRaises(EngineError):
             eng.step_start(rid1, "prod_push")
-        self.assertIn("安全门控拦截", str(ctx.exception))
 
-        # Case 2: Gate is actually completed -> step_start on prod_push succeeds
+        # Case 2: Required gate is completed with REJECT ("拒绝") while unrelated_gate is approved -> prod_push skipped & run completes
+        r_rej = eng.start("runtime-safety", {"skip_gate": False})
+        rid_rej = r_rej["run_id"]
+        c_rej = eng.step_start(rid_rej, "prep")["claim_id"]
+        eng.step_done(rid_rej, "prep", claim_id=c_rej)
+        eng.gate_decide(rid_rej, "unrelated_gate", choice="批准")
+        eng.gate_decide(rid_rej, "approval", choice="拒绝")
+        st_rej = eng.get_status(rid_rej)
+        self.assertEqual(next(s for s in st_rej["steps"] if s["step_id"] == "prod_push")["status"], "skipped")
+        self.assertEqual(st_rej["status"], "completed")
+        with self.assertRaises(EngineError):
+            eng.step_start(rid_rej, "prod_push")
+
+        # Case 3: Required gate is explicitly APPROVED -> step_start on prod_push succeeds
         r2 = eng.start("runtime-safety", {"skip_gate": False})
         rid2 = r2["run_id"]
         c2 = eng.step_start(rid2, "prep")["claim_id"]
         eng.step_done(rid2, "prep", claim_id=c2)
+        eng.gate_decide(rid2, "unrelated_gate", choice="拒绝")
         eng.gate_decide(rid2, "approval", choice="批准")
         started = eng.step_start(rid2, "prod_push")
         self.assertEqual(started["status"], "running")
@@ -784,8 +842,8 @@ steps:
         dispatcher.tick()
         self.assertEqual(len(hook_calls), 1)
 
-        # Human decides gate via HTTP facade -> suppressed intermediate hook -> dispatcher runs s3_done -> emits run_completed!
-        dec = app.gate_decide(rid, "g1", {"choice": "批准发布"})
+        # Human decides gate via HTTP facade (with pinned generation=1 after reopen_on) -> dispatcher runs s3_done -> emits run_completed!
+        dec = app.gate_decide(rid, "g1", {"choice": "批准发布", "expected_generation": 1})
         self.assertFalse(dec["hook"]["dispatched"])
         self.assertEqual(len(hook_calls), 1)
 
@@ -1700,7 +1758,7 @@ steps:
         self.assertEqual(rc, 0)
         self.assertEqual(stopped_args, [["wf-cli-cancel-worker"]])
 
-        # 3. waiting_gate hook payload includes `--no-notify` in CLI hint
+        # 3. waiting_gate hook payload includes `--expected-generation` and `--no-notify` in CLI hint + generation in meta
         _, wg_payload = build_workflow_hook_payload(
             action="waiting_gate",
             run_detail={
@@ -1710,9 +1768,18 @@ steps:
                 "status": "waiting_gate",
                 "steps": [],
             },
-            action_result={"step_id": "deliver_gate", "title": "交付拍板", "options": ["通过", "暂缓"]},
+            action_result={
+                "step_id": "deliver_gate",
+                "title": "交付拍板",
+                "generation": 2,
+                "options": ["通过", "暂缓"],
+            },
         )
-        self.assertIn("collie-wf gate-decide wf-hint-1 deliver_gate --choice ... --no-notify", wg_payload["text"])
+        self.assertEqual(wg_payload["meta"]["generation"], 2)
+        self.assertIn(
+            "collie-wf gate-decide wf-hint-1 deliver_gate --choice ... --expected-generation 2 --no-notify",
+            wg_payload["text"],
+        )
 
     # ---- Regression tests for Sol Review findings (1 P0 + 4 P1) ----
 
@@ -4468,6 +4535,717 @@ steps:
         self.assertEqual(len(hook_calls), 6)
         self.assertEqual(hook_calls[5]["action"], "run_completed")
         self.assertEqual(hook_calls[5]["run_detail"]["run_id"], rid_silent)
+
+    def test_queued_shell_and_http_aborted_when_cancelled_while_pool_full(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        http_hits: List[str] = []
+
+        class _HitHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                http_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _HitHandler)
+        port = srv.server_address[1]
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+
+        sentinel = self.tmp / "release.flag"
+        started_flag = self.tmp / "blocker_started.flag"
+        side_effect_file = self.tmp / "cancelled_shell_ran.txt"
+
+        (self.paths.workflows_dir / "pool-blocker.yaml").write_text(
+            f"""
+id: pool-blocker
+name: Pool Blocker
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: hold
+    title: Hold Pool
+    type: shell
+    safety: read_only
+    argv:
+      - {json.dumps(sys.executable)}
+      - "-c"
+      - {json.dumps(f"import pathlib, time; pathlib.Path({str(started_flag)!r}).write_text('1'); [time.sleep(0.02) for _ in range(300) if not pathlib.Path({str(sentinel)!r}).exists()]")}
+""",
+            encoding="utf-8",
+        )
+        (self.paths.workflows_dir / "queued-shell.yaml").write_text(
+            f"""
+id: queued-shell
+name: Queued Shell
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: write_local
+    title: Write Local
+    type: shell
+    safety: local_write
+    argv:
+      - {json.dumps(sys.executable)}
+      - "-c"
+      - {json.dumps(f"import pathlib; pathlib.Path({str(side_effect_file)!r}).write_text('ran')")}
+""",
+            encoding="utf-8",
+        )
+        (self.paths.workflows_dir / "queued-http.yaml").write_text(
+            f"""
+id: queued-http
+name: Queued HTTP
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: call_http
+    title: Call HTTP
+    type: http
+    safety: local_write
+    method: POST
+    url: "http://127.0.0.1:{port}/mutate"
+""",
+            encoding="utf-8",
+        )
+
+        eng = WorkflowEngine(paths=self.paths)
+        disp = WorkflowDispatcher(paths=self.paths, max_workers=1, hook_notifier=lambda *a, **kw: {"dispatched": True})
+        app = WorkflowApp(paths=self.paths, dispatcher=disp, hook_notifier=lambda *a, **kw: {"dispatched": True})
+        try:
+            rid_block = eng.start("pool-blocker", {})["run_id"]
+            rid_shell = eng.start("queued-shell", {})["run_id"]
+            rid_http = eng.start("queued-http", {})["run_id"]
+
+            # Tick claims all 3; max_workers=1 runs rid_block while rid_shell & rid_http sit queued
+            disp.tick()
+            deadline = time.monotonic() + 5.0
+            while not started_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(started_flag.exists(), "blocker shell step should occupy the single pool worker")
+
+            # Cancel rid_shell via app (HTTP path) and rid_http directly via engine (simulating CLI cancel)
+            app.cancel_run(rid_shell, {"reason": "abort queued shell"})
+            eng.cancel(rid_http, reason="abort queued http via cli")
+
+            # Release the pool thread so queued futures dequeue
+            sentinel.write_text("go", encoding="utf-8")
+            self.assertTrue(disp.wait_idle(timeout=5.0))
+
+            self.assertFalse(side_effect_file.exists(), "cancelled queued shell step MUST NOT execute on dequeue")
+            self.assertEqual(http_hits, [], "cancelled queued HTTP step MUST NOT send request on dequeue")
+            self.assertEqual(eng.get_status(rid_shell)["status"], "cancelled")
+            self.assertEqual(eng.get_status(rid_http)["status"], "cancelled")
+        finally:
+            sentinel.write_text("go", encoding="utf-8")
+            disp.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_daemon_tick_terminates_running_shell_when_cancelled_externally_via_sqlite(self) -> None:
+        started_flag = self.tmp / "long_shell_started.flag"
+        (self.paths.workflows_dir / "long-shell.yaml").write_text(
+            f"""
+id: long-shell
+name: Long Shell
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: sleep_step
+    title: Sleep Step
+    type: shell
+    safety: read_only
+    argv:
+      - {json.dumps(sys.executable)}
+      - "-c"
+      - {json.dumps(f"import pathlib, time; pathlib.Path({str(started_flag)!r}).write_text('1'); time.sleep(30)")}
+""",
+            encoding="utf-8",
+        )
+        eng = WorkflowEngine(paths=self.paths)
+        disp = WorkflowDispatcher(paths=self.paths, max_workers=2, hook_notifier=lambda *a, **kw: {"dispatched": True})
+        try:
+            rid = eng.start("long-shell", {})["run_id"]
+            disp.tick()
+            deadline = time.monotonic() + 5.0
+            while not started_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(started_flag.exists())
+
+            # Cancel directly in SQLite (simulating CLI cancel when daemon wasn't directly called)
+            eng.cancel(rid, reason="cli cancel")
+            t0 = time.monotonic()
+            disp.tick()
+            self.assertTrue(disp.wait_idle(timeout=3.0))
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertEqual(eng.get_status(rid)["status"], "cancelled")
+        finally:
+            disp.stop()
+
+    def test_claim_and_submit_rejects_stale_next_payload_after_concurrent_reopen_refresh(self) -> None:
+        marker_v1 = self.tmp / "ran_v1.txt"
+        marker_v2 = self.tmp / "ran_v2.txt"
+        wf_path = self.paths.workflows_dir / "refresh-race.yaml"
+        wf_path.write_text(
+            f"""
+id: refresh-race
+name: Refresh Race
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: run_cmd
+    title: Run Cmd
+    type: shell
+    safety: local_write
+    argv:
+      - {json.dumps(sys.executable)}
+      - "-c"
+      - {json.dumps(f"import pathlib; pathlib.Path({str(marker_v1)!r}).write_text('v1')")}
+""",
+            encoding="utf-8",
+        )
+        eng = WorkflowEngine(paths=self.paths)
+        disp = WorkflowDispatcher(paths=self.paths, max_workers=2, hook_notifier=lambda *a, **kw: {"dispatched": True})
+        try:
+            rid = eng.start("refresh-race", {})["run_id"]
+            stale_ready = eng.next(rid)["ready_steps"][0]
+            self.assertEqual(stale_ready["generation"], 0)
+
+            # Concurrent reopen with refresh_spec updates command from v1 -> v2 and bumps generation -> 1
+            wf_path.write_text(
+                f"""
+id: refresh-race
+name: Refresh Race
+version: "1.1.0"
+execution_mode: autonomous
+steps:
+  - id: run_cmd
+    title: Run Cmd
+    type: shell
+    safety: local_write
+    argv:
+      - {json.dumps(sys.executable)}
+      - "-c"
+      - {json.dumps(f"import pathlib; pathlib.Path({str(marker_v2)!r}).write_text('v2')")}
+""",
+                encoding="utf-8",
+            )
+            eng.reopen(rid, "run_cmd", reason="switch to v2", refresh_spec=True)
+
+            # Attempting to claim with stale gen=0 ready_item MUST be rejected (NOT claim gen=1 with v1 payload!)
+            rejected = disp._claim_and_submit(eng, rid, stale_ready, topic=None)
+            self.assertIsNone(rejected)
+            self.assertFalse(marker_v1.exists())
+
+            # Next normal tick claims gen=1 with transaction-consistent v2 payload
+            disp.tick()
+            self.assertTrue(disp.wait_idle(timeout=5.0))
+            self.assertFalse(marker_v1.exists())
+            self.assertTrue(marker_v2.exists())
+            self.assertEqual(eng.get_status(rid)["status"], "completed")
+        finally:
+            disp.stop()
+
+    def test_boundary_hook_retries_transient_http_failure_and_respects_retry_cap(self) -> None:
+        (self.paths.workflows_dir / "gate-notify-retry.yaml").write_text(
+            """
+id: gate-notify-retry
+name: Gate Notify Retry
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: prep
+    title: Prep
+    type: shell
+    safety: read_only
+    command: "echo ok"
+  - id: approval
+    title: Approval
+    type: gate
+    needs: [prep]
+    options:
+      - label: Approve
+      - label: Reject
+""",
+            encoding="utf-8",
+        )
+        eng = WorkflowEngine(paths=self.paths)
+        calls: List[Dict[str, Any]] = []
+        responses = [
+            {"dispatched": False, "status": 503, "error": "Service Unavailable"},
+            {"dispatched": False, "status": 502, "error": "Bad Gateway"},
+            {"dispatched": True, "status": 202},
+        ]
+
+        def flaky_hook(collie_dir: Path, **kwargs: Any) -> Dict[str, Any]:
+            calls.append(dict(kwargs))
+            idx = len(calls) - 1
+            return dict(responses[idx]) if idx < len(responses) else {"dispatched": True, "status": 202}
+
+        disp = WorkflowDispatcher(
+            paths=self.paths,
+            hook_notifier=flaky_hook,
+            max_notify_retries=4,
+        )
+        try:
+            rid = eng.start("gate-notify-retry", {})["run_id"]
+            # Tick 1 runs shell step -> reaches waiting_gate
+            disp.tick()
+            self.assertTrue(disp.wait_idle(timeout=5.0))
+            self.assertEqual(eng.get_status(rid)["status"], "waiting_gate")
+
+            # Tick 2: attempt 1 -> HTTP 503 (retryable): MUST NOT record router_notified
+            t2 = disp.tick()
+            self.assertEqual(t2["notified"], [])
+            self.assertEqual(len(calls), 1)
+            st2 = eng.get_status(rid, include_events=True)
+            self.assertFalse(any(e["event_type"] == "router_notified" for e in st2["events"]))
+
+            # Tick 3: attempt 2 -> HTTP 502 (retryable) with SAME idempotency_key
+            t3 = disp.tick()
+            self.assertEqual(t3["notified"], [])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]["idempotency_key"], calls[1]["idempotency_key"])
+            st3 = eng.get_status(rid, include_events=True)
+            self.assertFalse(any(e["event_type"] == "router_notified" for e in st3["events"]))
+
+            # Tick 4: attempt 3 -> HTTP 202 (delivered) with SAME idempotency_key -> writes router_notified
+            t4 = disp.tick()
+            self.assertEqual(len(t4["notified"]), 1)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[0]["idempotency_key"], calls[2]["idempotency_key"])
+            st4 = eng.get_status(rid, include_events=True)
+            rn_evs = [e for e in st4["events"] if e["event_type"] == "router_notified"]
+            self.assertEqual(len(rn_evs), 1)
+            self.assertTrue(rn_evs[0]["payload"]["dispatched"])
+
+            # Tick 5: no duplicate delivery
+            t5 = disp.tick()
+            self.assertEqual(t5["notified"], [])
+            self.assertEqual(len(calls), 3)
+        finally:
+            disp.stop()
+
+        # Verify bounded retry exhaustion records router_notify_failed (NOT router_notified)
+        exhaust_calls: List[str] = []
+
+        def always_503(collie_dir: Path, **kwargs: Any) -> Dict[str, Any]:
+            exhaust_calls.append(str(kwargs.get("idempotency_key") or ""))
+            return {"dispatched": False, "status": 503, "error": "down"}
+
+        disp2 = WorkflowDispatcher(paths=self.paths, hook_notifier=always_503, max_notify_retries=2)
+        try:
+            rid2 = eng.start("gate-notify-retry", {})["run_id"]
+            disp2.tick()
+            self.assertTrue(disp2.wait_idle(timeout=5.0))
+            disp2.tick()  # attempt 1 -> 503
+            disp2.tick()  # attempt 2 -> 503 -> exhausted
+            disp2.tick()  # must not keep retrying past cap
+            self.assertEqual(len(exhaust_calls), 2)
+            self.assertEqual(exhaust_calls[0], exhaust_calls[1])
+            evs2 = eng.get_status(rid2, include_events=True)["events"]
+            self.assertFalse(any(e["event_type"] == "router_notified" for e in evs2))
+            self.assertTrue(any(e["event_type"] == "router_notify_failed" for e in evs2))
+        finally:
+            disp2.stop()
+
+    def test_p0_1_collie_spawn_capabilities_probe_and_fallback_for_v0414_vs_v052(self) -> None:
+        from workflow_runner.executor import probe_collie_spawn_capabilities
+
+        # 1. Fake Collie v0.4.14 binary without --oneshot / --no-turn-end-wake
+        old_collie = self.tmp / "collie-v0414"
+        old_collie.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"spawn\" ] && [ \"$2\" = \"--help\" ]; then\n"
+            "  echo 'Usage of spawn:'\n"
+            "  echo '  -name string'\n"
+            "  echo '  -kind string'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        old_collie.chmod(0o755)
+        caps_old = probe_collie_spawn_capabilities(str(old_collie))
+        self.assertTrue(caps_old["probed"])
+        self.assertFalse(caps_old["oneshot"])
+        self.assertFalse(caps_old["no_turn_end_wake"])
+
+        # 2. Fake Collie v0.5.2 binary WITH --oneshot / --no-turn-end-wake
+        new_collie = self.tmp / "collie-v052"
+        new_collie.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"spawn\" ] && [ \"$2\" = \"--help\" ]; then\n"
+            "  echo 'Usage of spawn:'\n"
+            "  echo '  -oneshot'\n"
+            "  echo '  -no-turn-end-wake'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        new_collie.chmod(0o755)
+        caps_new = probe_collie_spawn_capabilities(str(new_collie))
+        self.assertTrue(caps_new["probed"])
+        self.assertTrue(caps_new["oneshot"])
+        self.assertTrue(caps_new["no_turn_end_wake"])
+
+        # 3. Dispatcher REFUSES to silently degrade on v0.4.14 (fails fast without spawning normal Worker)
+        #    and succeeds with --oneshot --no-turn-end-wake on Collie v0.5.1+
+        self._write_workflow(
+            "spawn-cap-wf",
+            """
+id: spawn-cap-wf
+name: Spawn Cap WF
+execution_mode: autonomous
+steps:
+  - id: a1
+    type: agent
+    max_retries: 2
+    prompt: "hello"
+""",
+        )
+        eng = WorkflowEngine(paths=self.paths, config=load_config(self.paths))
+        seen_old: List[List[str]] = []
+        d_old = WorkflowDispatcher(
+            paths=self.paths,
+            collie_bin=str(old_collie),
+            cli_runner=lambda argv, inp, to: (seen_old.append(list(argv)) or CommandResult(0, "ok", "")),
+            hook_notifier=lambda *a, **kw: {"dispatched": False},
+        )
+        try:
+            rid1 = eng.start("spawn-cap-wf", {})["run_id"]
+            d_old.tick()
+            self.assertTrue(d_old.wait_idle(timeout=5.0))
+            self.assertEqual(seen_old, [], "MUST NOT spawn a non-silent normal Worker when --no-turn-end-wake is unsupported")
+            st1 = eng.get_status(rid1)
+            self.assertEqual(st1["status"], "failed")
+            self.assertEqual(st1["steps"][0]["status"], "failed")
+            self.assertIn("--no-turn-end-wake", st1["steps"][0]["error"])
+            self.assertIn("router_managed", st1["steps"][0]["error"])
+        finally:
+            d_old.stop()
+
+        seen_new: List[List[str]] = []
+        d_new = WorkflowDispatcher(
+            paths=self.paths,
+            collie_bin=str(new_collie),
+            cli_runner=lambda argv, inp, to: (seen_new.append(list(argv)) or CommandResult(0, "ok", "")),
+            hook_notifier=lambda *a, **kw: {"dispatched": False},
+        )
+        try:
+            rid_new = eng.start("spawn-cap-wf", {})["run_id"]
+            d_new.tick()
+            self.assertTrue(d_new.wait_idle(timeout=5.0))
+            self.assertEqual(len(seen_new), 1)
+            self.assertIn("--oneshot", seen_new[0])
+            self.assertIn("--no-turn-end-wake", seen_new[0])
+            eng.cancel(rid_new)
+        finally:
+            d_new.stop()
+
+        # 4. Runtime unknown-flag rejection MUST NOT fall back to spawning a non-silent normal Worker
+        retry_calls: List[List[str]] = []
+
+        def _reject_unknown_flag(argv: Sequence[str], _inp: Optional[str], _to: float) -> CommandResult:
+            retry_calls.append(list(argv))
+            return CommandResult(2, "", "flag provided but not defined: -no-turn-end-wake")
+
+        d_fb = WorkflowDispatcher(
+            paths=self.paths,
+            collie_bin="nonexistent-mock-collie",
+            cli_runner=_reject_unknown_flag,
+            hook_notifier=lambda *a, **kw: {"dispatched": False},
+        )
+        try:
+            rid2 = eng.start("spawn-cap-wf", {})["run_id"]
+            d_fb.tick()
+            self.assertTrue(d_fb.wait_idle(timeout=5.0))
+            spawn_only = [a for a in retry_calls if len(a) >= 2 and a[1] == "spawn"]
+            self.assertEqual(len(spawn_only), 1, "MUST NOT retry spawn without --no-turn-end-wake")
+            self.assertIn("--no-turn-end-wake", spawn_only[0])
+            st2 = eng.get_status(rid2)
+            self.assertEqual(st2["status"], "failed")
+            self.assertIn("拒绝降级", st2["steps"][0]["error"])
+        finally:
+            d_fb.stop()
+
+    def test_p0_5_cancel_between_guard_and_popen_or_http_connect_blocks_side_effects(self) -> None:
+        import http.server
+        import threading
+
+        # Part A: HTTP side effect blocked when cancel lands strictly AFTER _begin_guarded_local_exec
+        # and BEFORE execute_http_step's TCP connect()
+        http_hits: List[str] = []
+
+        class _HitHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                http_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _HitHandler)
+        port = int(srv.server_address[1])
+        st = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        st.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), st.join(timeout=2)))
+
+        shell_marker = self.tmp / "shell_must_not_run.flag"
+        self._write_workflow(
+            "cancel-window-wf",
+            f"""
+id: cancel-window-wf
+name: Cancel Window WF
+execution_mode: autonomous
+steps:
+  - id: post_hook
+    type: http
+    method: POST
+    url: "http://127.0.0.1:{port}/side-effect"
+    expect_status: [200]
+  - id: run_sh
+    type: shell
+    argv:
+      - {json.dumps(sys.executable)}
+      - "-c"
+      - {json.dumps(f"import pathlib; pathlib.Path({str(shell_marker)!r}).write_text('RAN')")}
+""",
+        )
+
+        eng = WorkflowEngine(paths=self.paths, config=load_config(self.paths))
+        disp = WorkflowDispatcher(paths=self.paths, max_workers=2, hook_notifier=lambda *a, **kw: {"dispatched": False})
+        entered_window = threading.Event()
+        release_window = threading.Event()
+        orig_begin = disp._begin_guarded_local_exec
+        window_count = 0
+        win_lock = threading.Lock()
+
+        def _paused_begin(e: WorkflowEngine, r: str, s: str, c: str) -> bool:
+            nonlocal window_count
+            ok = orig_begin(e, r, s, c)
+            if ok:
+                with win_lock:
+                    window_count += 1
+                    if window_count == 2:
+                        entered_window.set()
+                release_window.wait(timeout=5.0)
+            return ok
+
+        disp._begin_guarded_local_exec = _paused_begin  # type: ignore[method-assign]
+        try:
+            rid = eng.start("cancel-window-wf", {})["run_id"]
+            disp.tick()
+            self.assertTrue(entered_window.wait(timeout=5.0), "both workers should reach post-guard window")
+            # Cancel commits terminal state AND invalidates claims BEFORE workers cross Popen / connect()
+            eng.cancel(rid, reason="cancel inside guard->exec window")
+            disp.stop_run_executions(rid)
+            release_window.set()
+            self.assertTrue(disp.wait_idle(timeout=5.0))
+            self.assertEqual(http_hits, [], "HTTP side effect MUST NOT fire after cancel in post-guard window")
+            self.assertFalse(shell_marker.exists(), "Shell Popen MUST NOT fire after cancel in post-guard window")
+        finally:
+            release_window.set()
+            disp.stop()
+
+    def test_p1_9_terminate_process_group_kills_background_child_after_leader_exits(self) -> None:
+        import signal
+        from workflow_runner.executor import _pgid_has_alive_members, _terminate_process_group
+
+        child_pid_file = self.tmp / "bg_child.pid"
+        # Session leader spawns a background child that ignores SIGTERM, writes its PID, then leader exits immediately!
+        leader_code = (
+            "import os, pathlib, signal, subprocess, sys, time; "
+            f"p = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']); "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(p.pid)); "
+            "sys.exit(0)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", leader_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while (not child_pid_file.exists() or proc.poll() is None) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(child_pid_file.exists())
+            self.assertIsNotNone(proc.poll(), "leader must have exited first")
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            self.assertTrue(_pgid_has_alive_members(proc.pid), "background child should still be alive in PGID")
+
+            cleared = _terminate_process_group(proc, grace_sec=0.15)
+            self.assertTrue(cleared)
+            self.assertFalse(_pgid_has_alive_members(proc.pid))
+            # Confirm background child PID no longer exists
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_p0_1_http_cancel_during_connect_closes_real_socket_before_first_byte(self) -> None:
+        import http.client
+        import http.server
+        import threading
+
+        http_hits: List[str] = []
+
+        class _HitHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                http_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _HitHandler)
+        port = srv.server_address[1]
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+
+        in_connect_window = threading.Event()
+        release_connect = threading.Event()
+        orig_connect = http.client.HTTPConnection.connect
+
+        def _slow_connect(conn_self: http.client.HTTPConnection) -> None:
+            # Pause strictly AFTER `_before_connect` released boundary_lock and BEFORE `conn.sock` is created!
+            if conn_self.port == port:
+                in_connect_window.set()
+                release_connect.wait(timeout=5.0)
+            orig_connect(conn_self)
+
+        self._write_workflow(
+            "http-connect-race",
+            f"""
+id: http-connect-race
+name: HTTP Connect Race
+execution_mode: autonomous
+steps:
+  - id: mutate_http
+    title: Mutate HTTP
+    type: http
+    safety: local_write
+    method: POST
+    url: "http://127.0.0.1:{port}/side-effect"
+""",
+        )
+        eng = WorkflowEngine(paths=self.paths, config=load_config(self.paths))
+        disp = WorkflowDispatcher(paths=self.paths, max_workers=2, hook_notifier=lambda *a, **kw: {"dispatched": False})
+        app = WorkflowApp(paths=self.paths, dispatcher=disp, hook_notifier=lambda *a, **kw: {"dispatched": False})
+        try:
+            with mock.patch.object(http.client.HTTPConnection, "connect", _slow_connect):
+                rid = eng.start("http-connect-race", {})["run_id"]
+                disp.tick()
+                self.assertTrue(in_connect_window.wait(timeout=5.0), "HTTP worker should enter connect() window")
+
+                # Cancel WHILE connect() is blocked and conn.sock is still None!
+                cancel_res = app.cancel_run(rid, {"reason": "cancel mid-connect"})
+                self.assertEqual(cancel_res["result"]["status"], "cancelled")
+
+                # Now let connect() complete and assign the real socket; send() MUST abort and close socket!
+                release_connect.set()
+                self.assertTrue(disp.wait_idle(timeout=5.0))
+
+            self.assertEqual(http_hits, [], "HTTP request MUST NOT send bytes after mid-connect cancel")
+            self.assertEqual(eng.get_status(rid)["status"], "cancelled")
+        finally:
+            release_connect.set()
+            disp.stop()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_p1_4_shell_timeout_with_unconfirmed_pgid_keeps_reaping_fence_and_blocks_retry_and_reopen(self) -> None:
+        from workflow_runner import executor as wf_exec
+
+        attempt_log = self.tmp / "shell_attempts.log"
+        self._write_workflow(
+            "shell-pg-reap",
+            f"""
+id: shell-pg-reap
+name: Shell PG Reap Fence
+execution_mode: autonomous
+steps:
+  - id: slow_sh
+    title: Slow Shell
+    type: shell
+    safety: local_write
+    timeout_sec: 1
+    max_retries: 2
+    argv:
+      - {json.dumps(sys.executable)}
+      - "-c"
+      - {json.dumps(f"import pathlib, time; p = pathlib.Path({str(attempt_log)!r}); n = len(p.read_text().splitlines()) + 1 if p.exists() else 1; p.write_text((p.read_text() if p.exists() else '') + f'run-{{n}}\\n'); time.sleep(5 if n == 1 else 0)")}
+""",
+        )
+        eng = WorkflowEngine(paths=self.paths, config=load_config(self.paths))
+        disp = WorkflowDispatcher(paths=self.paths, max_workers=2, hook_notifier=lambda *a, **kw: {"dispatched": False})
+        real_term = wf_exec._terminate_process_group
+        allow_clear = {"ok": False}
+
+        def _controlled_term(proc: subprocess.Popen[Any], grace_sec: float = 0.5) -> bool:
+            if not allow_clear["ok"]:
+                return False
+            return real_term(proc, grace_sec=grace_sec)
+
+        try:
+            with mock.patch.object(wf_exec, "_terminate_process_group", side_effect=_controlled_term):
+                rid = eng.start("shell-pg-reap", {})["run_id"]
+                disp.tick()
+                self.assertTrue(disp.wait_idle(timeout=6.0))
+
+                # Initial timeout failed to confirm PGID exit -> claim MUST remain fenced (running, attempt=1, NOT retried!)
+                st1 = eng.get_status(rid)
+                s1 = st1["steps"][0]
+                self.assertEqual(s1["status"], "running")
+                self.assertEqual(s1["attempt"], 1)
+                self.assertIsNotNone(s1["claim_id"])
+                reaping_list = eng.list_reaping_shell_steps()
+                self.assertEqual(len(reaping_list), 1)
+                self.assertEqual(reaping_list[0]["step_id"], "slow_sh")
+                self.assertGreater(reaping_list[0]["pgid"], 0)
+
+                # While PGID is still unconfirmed, next tick MUST NOT start attempt 2 and reopen MUST conflict!
+                disp.tick()
+                self.assertTrue(disp.wait_idle(timeout=3.0))
+                self.assertEqual(len(attempt_log.read_text(encoding="utf-8").splitlines()), 1)
+                with self.assertRaises(EngineConflictError):
+                    eng.reopen(rid, "slow_sh", reason="reopen while shell PGID alive")
+
+                # Once PGID exit IS confirmed, tick finalizes timeout -> schedules retry -> next tick completes attempt 2!
+                allow_clear["ok"] = True
+                disp.tick()
+                self.assertTrue(disp.wait_idle(timeout=5.0))
+                self.assertEqual(eng.list_reaping_shell_steps(), [])
+                disp.tick()
+                self.assertTrue(disp.wait_idle(timeout=5.0))
+                st_final = eng.get_status(rid)
+                self.assertEqual(st_final["status"], "completed")
+                self.assertEqual(st_final["steps"][0]["attempt"], 2)
+                self.assertEqual(len(attempt_log.read_text(encoding="utf-8").splitlines()), 2)
+        finally:
+            allow_clear["ok"] = True
+            disp.stop()
 
 
 if __name__ == "__main__":

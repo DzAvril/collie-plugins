@@ -1,6 +1,6 @@
 # workflow-runner — Declarative DAG Workflow Orchestration for Collie (`v0.4.0`)
 
-A Schema v2 local `service` plugin for [Collie](https://github.com/lihuanyu0w0/collie) (`v0.4.14+`, Linux & macOS) that mounts a visual **DAG Editor & Live Run Dashboard** in the left sidebar (`/plugins/workflow-runner/`), runs an **autonomous workflow dispatcher** with stall/liveness detection and bounded self-healing loops, provides a **Router-first draft & semantic diff review workbench**, and installs the `collie-wf` CLI.
+A Schema v2 local `service` plugin for [Collie](https://github.com/lihuanyu0w0/collie) (`v0.5.1+`, Linux & macOS) that mounts a visual **DAG Editor & Live Run Dashboard** in the left sidebar (`/plugins/workflow-runner/`), runs an **autonomous workflow dispatcher** with stall/liveness detection and bounded self-healing loops, provides a **Router-first draft & semantic diff review workbench**, and installs the `collie-wf` CLI.
 
 Zero modifications to Collie core or `default-web`. Zero external CDN dependencies.
 
@@ -33,7 +33,7 @@ Zero modifications to Collie core or `default-web`. Zero external CDN dependenci
 
 | Requirement | Contract |
 | --- | --- |
-| Collie | `>= 0.4.14` (Schema v2 `service` plugins) |
+| Collie | `>= 0.5.1` (Schema v2 `service` plugins with `--no-turn-end-wake` support; strict silent autonomous agent dispatch requires `--no-turn-end-wake` and fails fast rather than degrading to waking Workers — use `execution_mode: router_managed` if running on builds without `--no-turn-end-wake`) |
 | OS | `linux`, `darwin` |
 | `python3` | `>= 3.10` |
 | `PyYAML` | Required Python package (`python3 -m pip install --user pyyaml`) |

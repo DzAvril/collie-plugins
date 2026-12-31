@@ -276,6 +276,15 @@ class WorkflowStore:
         return [dict(r) for r in rows]
 
     @staticmethod
+    def get_step_run_tx(
+        conn: sqlite3.Connection, run_id: str, step_id: str
+    ) -> Optional[Dict[str, Any]]:
+        row = conn.execute(
+            "SELECT * FROM step_runs WHERE run_id = ? AND step_id = ?", (run_id, step_id)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
     def get_events_tx(
         conn: sqlite3.Connection,
         run_id: str,

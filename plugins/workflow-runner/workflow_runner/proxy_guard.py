@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import re
@@ -48,15 +49,129 @@ def _ipv6_hex(address: str) -> str:
     return "".join(f"{int.from_bytes(raw[i : i + 4], sys.byteorder):08X}" for i in range(0, 16, 4))
 
 
-def _binaries() -> list[os.stat_result]:
+def _safe_stat_binary(candidate: Path) -> Optional[os.stat_result]:
+    """Validate a candidate collie binary path (regular file or trusted symlink) owned by root or current uid."""
+    uid = os.getuid()
+    try:
+        if not candidate.is_absolute():
+            return None
+        linfo = candidate.lstat()
+        if stat.S_ISLNK(linfo.st_mode):
+            if linfo.st_uid not in (0, uid):
+                return None
+            resolved = candidate.resolve(strict=True)
+            info = resolved.lstat()
+            parent = resolved.parent
+        else:
+            info = linfo
+            parent = candidate.parent
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if info.st_uid not in (0, uid) or (info.st_mode & 0o022):
+            return None
+        pinfo = parent.stat()
+        if not stat.S_ISDIR(pinfo.st_mode) or pinfo.st_uid not in (0, uid) or (pinfo.st_mode & 0o022):
+            return None
+        return info
+    except OSError:
+        return None
+
+
+def _read_owner_private_text(path: Path, max_bytes: int = 4096) -> Optional[str]:
+    """Safely read an owner-protected regular file without following symlinks."""
+    uid = os.getuid()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            info = os.fstat(fh.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != uid
+                or info.st_nlink != 1
+                or (info.st_mode & 0o022)
+            ):
+                return None
+            raw = fh.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return None
+            return raw
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _configured_binary_candidates(collie_dir: Optional[Path]) -> list[Path]:
+    """Collect additional trusted collie binary candidates from COLLIE_BIN_DIR / owner-protected metadata."""
+    candidates: list[Path] = []
+    # 1. Official Collie installer environment overrides
+    env_bin = (os.environ.get("COLLIE_BIN") or "").strip()
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        if p.is_absolute():
+            candidates.append(p)
+    env_bin_dir = (os.environ.get("COLLIE_BIN_DIR") or "").strip()
+    if env_bin_dir:
+        d = Path(env_bin_dir).expanduser()
+        if d.is_absolute():
+            candidates.append(d / "collie")
+
+    # 2. Owner-protected install metadata or workflow-runner config under collie_dir
+    if collie_dir is not None:
+        raw_bin_path = _read_owner_private_text(collie_dir / "bin_path", max_bytes=1024)
+        if raw_bin_path:
+            line = raw_bin_path.strip().splitlines()[0].strip() if raw_bin_path.strip() else ""
+            if line:
+                p = Path(line).expanduser()
+                if p.is_absolute():
+                    candidates.append(p / "collie" if p.is_dir() else p)
+
+        for meta_file in (
+            collie_dir / "install.json",
+            collie_dir / "workflow-runner" / "config.json",
+        ):
+            raw_json = _read_owner_private_text(meta_file, max_bytes=16384)
+            if not raw_json:
+                continue
+            try:
+                data = json.loads(raw_json)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            for key in ("collie_bin", "hub_bin", "bin_path"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    p = Path(val.strip()).expanduser()
+                    if p.is_absolute():
+                        candidates.append(p / "collie" if p.is_dir() else p)
+            val_dir = data.get("collie_bin_dir") or data.get("bin_dir")
+            if isinstance(val_dir, str) and val_dir.strip():
+                d = Path(val_dir.strip()).expanduser()
+                if d.is_absolute():
+                    candidates.append(d / "collie")
+    return candidates
+
+
+def _binaries(collie_dir: Optional[Path] = None) -> list[os.stat_result]:
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     trusted: list[os.stat_result] = []
-    for directory in (home / ".local/bin", Path("/usr/local/bin"), Path("/usr/bin")):
-        try:
-            info = (directory / "collie").lstat()
-        except FileNotFoundError:
+    seen: set[tuple[int, int]] = set()
+    candidate_paths: list[Path] = [
+        home / ".local/bin/collie",
+        Path("/usr/local/bin/collie"),
+        Path("/opt/homebrew/bin/collie"),
+        Path("/usr/bin/collie"),
+    ]
+    candidate_paths.extend(_configured_binary_candidates(collie_dir))
+    for cand in candidate_paths:
+        info = _safe_stat_binary(cand)
+        if info is None:
             continue
-        if stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022:
+        key = (info.st_dev, info.st_ino)
+        if key not in seen:
+            seen.add(key)
             trusted.append(info)
     return trusted
 
@@ -207,7 +322,7 @@ def _trusted_hub_darwin(collie_dir: Path, connection: socket.socket) -> bool:
     port = hub_port(collie_dir)
     if not port:
         return False
-    binaries = _binaries()
+    binaries = _binaries(collie_dir)
     if not binaries:
         return False
 
@@ -239,7 +354,7 @@ def _trusted_hub_darwin(collie_dir: Path, connection: socket.socket) -> bool:
 
     try:
         res = subprocess.run(
-            [lsof_bin, "-nP", "-a", "-u", str(uid), "-p", str(candidate_pid), "-F", "fnt"],
+            [lsof_bin, "-nP", "-a", "-u", str(uid), "-p", str(candidate_pid), "-F", "fntT"],
             capture_output=True,
             text=True,
             timeout=1.0,
@@ -253,49 +368,85 @@ def _trusted_hub_darwin(collie_dir: Path, connection: socket.socket) -> bool:
     outbound_needle = f"127.0.0.1:{peer[1]}->127.0.0.1:{local[1]}"
     listen_needles = {
         f"127.0.0.1:{port}",
+        f"0.0.0.0:{port}",
         f"*:{port}",
         f"[::1]:{port}",
+        f"[::]:{port}",
+        f"[::ffff:127.0.0.1]:{port}",
     }
 
+    target_pid_str = str(candidate_pid)
+    matched_pid = False
     has_db = False
     has_listener = False
     has_outbound = False
     has_binary = False
+    cur_pid = ""
     cur_fd = ""
     cur_type = ""
+    cur_name = ""
+    cur_tcp_state = ""
+
+    def _flush_fd() -> None:
+        nonlocal has_binary, has_db, has_listener, has_outbound
+        if cur_pid != target_pid_str or not cur_fd or not cur_name:
+            return
+        if cur_fd == "txt" and not has_binary:
+            try:
+                st = Path(cur_name).stat()
+                if any(os.path.samestat(st, b) for b in binaries):
+                    has_binary = True
+            except OSError:
+                pass
+        elif cur_type in ("REG", "VREG") and not has_db:
+            try:
+                if os.path.samefile(cur_name, db_path):
+                    has_db = True
+            except OSError:
+                pass
+        elif cur_type in ("IPv4", "IPv6"):
+            addr_val = cur_name.strip()
+            if addr_val == outbound_needle and cur_tcp_state == "ESTABLISHED":
+                has_outbound = True
+            elif addr_val in listen_needles and cur_tcp_state == "LISTEN":
+                has_listener = True
 
     for line in res.stdout.splitlines():
         if not line:
             continue
         tag, val = line[0], line[1:]
-        if tag == "f":
+        if tag == "p":
+            _flush_fd()
+            cur_pid = val.strip()
+            if cur_pid == target_pid_str:
+                matched_pid = True
+            cur_fd = ""
+            cur_type = ""
+            cur_name = ""
+            cur_tcp_state = ""
+        elif tag == "f":
+            _flush_fd()
             cur_fd = val
             cur_type = ""
+            cur_name = ""
+            cur_tcp_state = ""
         elif tag == "t":
             cur_type = val
         elif tag == "n":
-            if cur_fd == "txt" and not has_binary:
-                try:
-                    st = Path(val).stat()
-                    if any(os.path.samestat(st, b) for b in binaries):
-                        has_binary = True
-                except OSError:
-                    pass
-            elif cur_type in ("REG", "VREG") and not has_db:
-                try:
-                    if os.path.samefile(val, db_path):
-                        has_db = True
-                except OSError:
-                    pass
-            elif cur_type in ("IPv4", "IPv6"):
-                if outbound_needle in val:
-                    has_outbound = True
-                elif "(LISTEN)" in val:
-                    addr_part = val.split()[0]
-                    if addr_part in listen_needles:
-                        has_listener = True
+            cur_name = val
+        elif tag == "T":
+            if val.startswith("ST="):
+                cur_tcp_state = val[3:].strip()
+    _flush_fd()
 
-    return has_binary and has_db and has_listener and has_outbound and hub_port(collie_dir) == port
+    return (
+        matched_pid
+        and has_binary
+        and has_db
+        and has_listener
+        and has_outbound
+        and hub_port(collie_dir) == port
+    )
 
 
 def trusted_hub(collie_dir: Path, connection: socket.socket) -> bool:
@@ -313,7 +464,7 @@ def trusted_hub(collie_dir: Path, connection: socket.socket) -> bool:
         sockets = _sockets(connection, port)
         if not sockets:
             return False
-        binaries = _binaries()
+        binaries = _binaries(collie_dir)
         if not binaries:
             return False
         for proc in _candidates(collie_dir):

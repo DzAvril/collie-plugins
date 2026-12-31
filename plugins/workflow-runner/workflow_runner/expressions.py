@@ -13,6 +13,50 @@ class ExpressionError(ValueError):
     """Raised on invalid template or `when:` expression syntax / evaluation."""
 
 
+class GateChoice(str):
+    """Canonical gate choice string that matches either its option `label` or stable `value`."""
+
+    __slots__ = ("aliases", "choice_value")
+    aliases: FrozenSet[str]
+    choice_value: Optional[str]
+
+    def __new__(cls, label: str, value: Optional[str] = None) -> "GateChoice":
+        obj = super().__new__(cls, label)
+        clean_val = value.strip() if isinstance(value, str) and value.strip() else None
+        vals = {label}
+        if clean_val:
+            vals.add(clean_val)
+        obj.aliases = frozenset(vals)
+        obj.choice_value = clean_val
+        return obj
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, GateChoice) and isinstance(right, GateChoice):
+        return bool(left.aliases & right.aliases)
+    if isinstance(left, GateChoice) and isinstance(right, str):
+        return right in left.aliases
+    if isinstance(right, GateChoice) and isinstance(left, str):
+        return left in right.aliases
+    return bool(left == right)
+
+
+def _value_in_container(needle: Any, container: Any) -> bool:
+    if isinstance(container, (list, tuple, set)):
+        if isinstance(needle, GateChoice):
+            return any(_values_equal(needle, item) for item in container)
+        return any(_values_equal(item, needle) for item in container)
+    if isinstance(container, str):
+        if isinstance(needle, GateChoice):
+            return any(alias in container for alias in needle.aliases)
+        return needle in container
+    if isinstance(container, Mapping):
+        if isinstance(needle, GateChoice):
+            return any(alias in container for alias in needle.aliases)
+        return needle in container
+    return False
+
+
 _SENTINEL = object()
 _ALLOWED_ROOTS: FrozenSet[str] = frozenset({"inputs", "steps", "run", "workflow"})
 _WHEN_OUTPUT_ROOTS: FrozenSet[str] = frozenset({"inputs", "steps", "run", "workflow", "output"})
@@ -331,6 +375,7 @@ class _WhenParser:
         refs_out: Optional[List[List[Any]]] = None,
         choice_checks_out: Optional[List[Tuple[str, str, str]]] = None,
         allowed_roots: FrozenSet[str] = _ALLOWED_ROOTS,
+        strict_gate_reqs: bool = False,
     ):
         self.tokens = tokens
         self.pos = 0
@@ -339,6 +384,7 @@ class _WhenParser:
         self.refs_out = refs_out
         self.choice_checks_out = choice_checks_out
         self.allowed_roots = allowed_roots
+        self.strict_gate_reqs = strict_gate_reqs
 
     def _peek(self, offset: int = 0) -> _Token:
         idx = self.pos + offset
@@ -362,21 +408,70 @@ class _WhenParser:
             raise ExpressionError(f"表达式末尾有多余符号 {tok.value!r} (位置 {tok.pos})")
         return val
 
+    @staticmethod
+    def _merge_or_reqs(
+        left: Dict[str, FrozenSet[str]], right: Dict[str, FrozenSet[str]]
+    ) -> Dict[str, FrozenSet[str]]:
+        out: Dict[str, FrozenSet[str]] = {}
+        for gid in left.keys() & right.keys():
+            out[gid] = left[gid] | right[gid]
+        return out
+
+    @staticmethod
+    def _merge_and_reqs(
+        left: Dict[str, FrozenSet[str]], right: Dict[str, FrozenSet[str]]
+    ) -> Dict[str, FrozenSet[str]]:
+        out: Dict[str, FrozenSet[str]] = dict(left)
+        for gid, vals in right.items():
+            if gid in out:
+                out[gid] = out[gid] & vals
+            else:
+                out[gid] = vals
+        return out
+
+    @staticmethod
+    def _gate_choice_ref_step_id(val: Any) -> Optional[str]:
+        if not isinstance(val, _DryPathRef):
+            return None
+        segs = val.segments
+        if len(segs) == 3 and segs[0] == "steps" and segs[2] in ("choice", "choice_value"):
+            return str(segs[1])
+        if (
+            len(segs) == 4
+            and segs[0] == "steps"
+            and segs[2] == "output"
+            and segs[3] in ("choice", "choice_value")
+        ):
+            return str(segs[1])
+        return None
+
     def _parse_or(self) -> Any:
         left = self._parse_and()
+        if self.strict_gate_reqs and not isinstance(left, dict):
+            left = {}
         while self._peek().kind == "OR":
             self._consume("OR")
             right = self._parse_and()
-            if not self.dry_run:
+            if self.strict_gate_reqs:
+                if not isinstance(right, dict):
+                    right = {}
+                left = self._merge_or_reqs(left, right)
+            elif not self.dry_run:
                 left = _is_truthy(left) or _is_truthy(right)
         return left
 
     def _parse_and(self) -> Any:
         left = self._parse_not()
+        if self.strict_gate_reqs and not isinstance(left, dict):
+            left = {}
         while self._peek().kind == "AND":
             self._consume("AND")
             right = self._parse_not()
-            if not self.dry_run:
+            if self.strict_gate_reqs:
+                if not isinstance(right, dict):
+                    right = {}
+                left = self._merge_and_reqs(left, right)
+            elif not self.dry_run:
                 left = _is_truthy(left) and _is_truthy(right)
         return left
 
@@ -384,6 +479,8 @@ class _WhenParser:
         if self._peek().kind == "NOT":
             self._consume("NOT")
             val = self._parse_not()
+            if self.strict_gate_reqs:
+                return {}
             return False if self.dry_run else (not _is_truthy(val))
         return self._parse_comparison()
 
@@ -411,6 +508,18 @@ class _WhenParser:
         if self.dry_run:
             if self.choice_checks_out is not None:
                 self._record_choice_checks(op, left, right)
+            if self.strict_gate_reqs:
+                gid_l = self._gate_choice_ref_step_id(left)
+                gid_r = self._gate_choice_ref_step_id(right)
+                if gid_l is not None:
+                    if op == "==" and isinstance(right, str):
+                        return {gid_l: frozenset({right})}
+                    if op == "in" and isinstance(right, list) and right and all(isinstance(x, str) for x in right):
+                        return {gid_l: frozenset(right)}
+                elif gid_r is not None:
+                    if op == "==" and isinstance(left, str):
+                        return {gid_r: frozenset({left})}
+                return {}
             return True
         return self._apply_cmp(op, left, right)
 
@@ -447,9 +556,9 @@ class _WhenParser:
             # Missing paths must never evaluate to True on !=, not in, ordering, or contains
             return False
         if op == "==":
-            return left == right
+            return _values_equal(left, right)
         if op == "!=":
-            return left != right
+            return not _values_equal(left, right)
         if op in ("<", "<=", ">", ">="):
             if left is None or right is None:
                 return False
@@ -466,21 +575,21 @@ class _WhenParser:
         if op == "in":
             if isinstance(right, (list, tuple, set, str, Mapping)):
                 try:
-                    return left in right
+                    return _value_in_container(left, right)
                 except TypeError:
                     return False
             return False
         if op == "not in":
             if isinstance(right, (list, tuple, set, str, Mapping)):
                 try:
-                    return left not in right
+                    return not _value_in_container(left, right)
                 except TypeError:
                     return True
             return True
         if op == "contains":
             if isinstance(left, (list, tuple, set, str, Mapping)):
                 try:
-                    return right in left
+                    return _value_in_container(right, left)
                 except TypeError:
                     return False
             return False
@@ -598,6 +707,27 @@ def extract_when_info(
         allowed_roots=roots,
     ).parse()
     return refs, choice_checks
+
+
+def extract_strict_gate_choice_requirements(expr: str) -> Dict[str, FrozenSet[str]]:
+    """Return `{gate_step_id: frozenset(allowed_choices)}` guaranteed to hold whenever `expr` is truthy.
+
+    Only non-bypassable positive equality/membership checks (`==` / `in`) on
+    `steps.<gate>.choice`, `steps.<gate>.choice_value`, `steps.<gate>.output.choice`, or
+    `steps.<gate>.output.choice_value` are included. Any check inside `not`, `!=`, `not in`,
+    or an `or` branch whose sibling does not also require the same gate is excluded.
+    """
+    tokens = _tokenize_when(expr)
+    res = _WhenParser(
+        tokens,
+        context=None,
+        dry_run=True,
+        allowed_roots=_ALLOWED_ROOTS,
+        strict_gate_reqs=True,
+    ).parse()
+    if not isinstance(res, dict):
+        return {}
+    return {gid: vals for gid, vals in res.items() if vals}
 
 
 def eval_when(expr: str, context: Mapping[str, Any], *, allow_output: bool = False) -> bool:

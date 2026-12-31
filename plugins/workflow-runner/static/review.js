@@ -351,6 +351,33 @@
     return changes;
   }
 
+  function cloneGateOptionsForEditor(rawOptions) {
+    return (Array.isArray(rawOptions) ? rawOptions : []).map((o) => {
+      if (typeof o === "string") {
+        return { label: o, description: "", value: "" };
+      }
+      return {
+        label: String((o && o.label) || ""),
+        description: String((o && o.description) || ""),
+        value: o && o.value !== undefined && o.value !== null ? String(o.value) : "",
+      };
+    });
+  }
+
+  function serializeGateOptionsForPatch(localOpts) {
+    return (Array.isArray(localOpts) ? localOpts : []).map((o) => {
+      const entry = {
+        label: String((o && o.label) || ""),
+        description: String((o && o.description) || ""),
+      };
+      const cleanVal = o && o.value !== undefined && o.value !== null ? String(o.value).trim() : "";
+      if (cleanVal) {
+        entry.value = cleanVal;
+      }
+      return entry;
+    });
+  }
+
   function buildTuningPatchOp(stepId, originalStep, changes) {
     const orig = originalStep && typeof originalStep === "object" ? originalStep : {};
     const raw = changes && typeof changes === "object" ? changes : {};
@@ -1534,10 +1561,7 @@
 
     // Group 3: Gate Options & Prompt (gate)
     if (isGate) {
-      const localOpts = (Array.isArray(step.options) ? step.options : []).map((o) => ({
-        label: String((o && o.label) || ""),
-        description: String((o && o.description) || ""),
-      }));
+      const localOpts = cloneGateOptionsForEditor(step.options);
       const optListHost = el("div", { className: "field" });
 
       const renderLocalOpts = () => {
@@ -1549,6 +1573,15 @@
             placeholder: "选项标签（必填）",
             onInput: (ev) => {
               opt.label = ev.target.value;
+            },
+          });
+          const valIn = el("input", {
+            className: "input mono",
+            value: opt.value,
+            disabled: saving,
+            placeholder: "稳定值 value（可选，供 CLI/API 与 when 条件引用）",
+            onInput: (ev) => {
+              opt.value = ev.target.value;
             },
           });
           const descIn = el("input", {
@@ -1579,6 +1612,7 @@
               })
             ),
             lblIn,
+            valIn,
             descIn
           );
         });
@@ -1603,7 +1637,7 @@
                 text: "+ 选项",
                 disabled: saving,
                 onClick: () => {
-                  localOpts.push({ label: `选项 ${localOpts.length + 1}`, description: "" });
+                  localOpts.push({ label: `选项 ${localOpts.length + 1}`, value: "", description: "" });
                   renderLocalOpts();
                 },
               }),
@@ -1612,7 +1646,8 @@
                 className: "btn btn-xs btn-primary",
                 text: "应用选项",
                 disabled: saving,
-                onClick: () => submitPatch({ options: localOpts }, `更新门禁选项 ${step.id}`),
+                onClick: () =>
+                  submitPatch({ options: serializeGateOptionsForPatch(localOpts) }, `更新门禁选项 ${step.id}`),
               })
             )
           ),
@@ -1963,6 +1998,8 @@
     describeReviewTimeoutInput,
     getReviewTimeoutInputValue,
     buildReviewBudgetChanges,
+    cloneGateOptionsForEditor,
+    serializeGateOptionsForPatch,
     buildTuningPatchOp,
     formatDiffFieldChange,
     buildRouterPromptTemplate,

@@ -241,7 +241,7 @@ class TestWorkflowEngine(unittest.TestCase):
         # Re-complete topo & synth, then reopen delivery_gate directly -> immediately waiting_gate
         self._run_step(run_id, "topo_audit", summary="topo-v2")
         self._run_step(run_id, "risk_synthesis", summary="synth-v2")
-        self.engine.gate_decide(run_id, "delivery_gate", choice="中止不归档")
+        self.engine.gate_decide(run_id, "delivery_gate", choice="中止不归档", expected_generation=1)
         self.assertEqual(self.engine.get_status(run_id)["status"], "completed")
 
         ro_gate = self.engine.reopen(run_id, "delivery_gate", reason="改主意要归档")
@@ -455,7 +455,7 @@ steps:
         self._run_step(run_id, "topo_audit", summary="ok")
         self._run_step(run_id, "traffic_host_audit", summary="ok")
         self._run_step(run_id, "risk_synthesis", summary="ok")
-        self.engine.gate_decide(run_id, "delivery_gate", choice="中止不归档")
+        self.engine.gate_decide(run_id, "delivery_gate", choice="中止不归档", expected_generation=1)
         self.assertEqual(self.engine.get_status(run_id)["status"], "completed")
 
     def test_readonly_status_computes_live_timeout_without_db_write(self) -> None:
@@ -518,7 +518,10 @@ steps:
         with self.assertRaises(EngineConflictError):
             self.engine.step_fail(run_id, "topo_audit", error="no-claim")
 
-        # 3. After reopen: late worker1 fails BOTH with stale c1 AND with claim_id=None
+        # 3. Manual reopen rejects while step is actively running; after settling & reopen, late c1 fails
+        with self.assertRaises(EngineConflictError):
+            self.engine.reopen(run_id, "topo_audit", reason="rework-while-running")
+        self.engine.step_done(run_id, "topo_audit", summary="w1-first", claim_id=c1)
         self.engine.reopen(run_id, "topo_audit", reason="rework")
         with self.assertRaises(EngineConflictError):
             self.engine.step_done(run_id, "topo_audit", summary="late-w1", claim_id=c1)
@@ -1021,6 +1024,864 @@ steps:
             drift["modified_steps"],
             [{"step_id": "s1", "changed_fields": ["stall_timeout_sec"]}],
         )
+
+    def test_auto_reopen_defers_while_parallel_worker_is_running_and_manual_reopen_blocks(self) -> None:
+        wf_path = self.paths.workflows_dir / "parallel-reopen-guard.yaml"
+        wf_path.write_text(
+            """
+id: parallel-reopen-guard
+name: Parallel Reopen Guard
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: fix
+    title: Fix
+    type: agent
+    prompt: "fix"
+  - id: rev_a
+    title: Review A
+    type: agent
+    needs: [fix]
+    prompt: "rev a"
+    reopen_on:
+      when: "{{ output.need_fix }}"
+      target: fix
+      max_loops: 2
+  - id: rev_b
+    title: Review B
+    type: agent
+    needs: [fix]
+    prompt: "rev b"
+  - id: done_gate
+    title: Done Gate
+    type: gate
+    needs: [rev_a, rev_b]
+    options:
+      - label: OK
+      - label: Hold
+""",
+            encoding="utf-8",
+        )
+        rid = self.engine.start("parallel-reopen-guard", {})["run_id"]
+        c_fix = self.engine.step_start(rid, "fix", worker="w-fix")["claim_id"]
+        self.engine.step_done(rid, "fix", summary="fixed", claim_id=c_fix)
+
+        # Claim BOTH parallel workers rev_a and rev_b (normal running, NOT in reaping)
+        c_a = self.engine.step_start(rid, "rev_a", worker="w-rev-a")["claim_id"]
+        c_b = self.engine.step_start(rid, "rev_b", worker="w-rev-b")["claim_id"]
+
+        # rev_a hits reopen_on while rev_b is still normally running -> MUST defer, NOT clear rev_b claim!
+        res_a = self.engine.step_done(
+            rid, "rev_a", summary="need fix", output_data={"need_fix": True}, claim_id=c_a
+        )
+        self.assertTrue(res_a["reopen_deferred"])
+        self.assertFalse(res_a["reopen_triggered"])
+        self.assertEqual(res_a["reopen_blocking_steps"], ["rev_b"])
+
+        st_mid = {s["step_id"]: s for s in self.engine.get_status(rid)["steps"]}
+        self.assertEqual(st_mid["rev_b"]["status"], "running")
+        self.assertEqual(st_mid["rev_b"]["claim_id"], c_b)
+        self.assertEqual(st_mid["rev_b"]["worker_name"], "w-rev-b")
+        self.assertEqual(st_mid["fix"]["generation"], 0)
+
+        # Manual reopen while rev_b is running MUST reject conflict (both with and without refresh_spec)
+        with self.assertRaises(EngineConflictError):
+            self.engine.reopen(rid, "fix", reason="manual conflict")
+
+        # Update YAML removing rev_b; refresh_spec=True MUST STILL reject while rev_b is running & keep rev_b intact
+        wf_path.write_text(
+            """
+id: parallel-reopen-guard
+name: Parallel Reopen Guard
+version: "1.1.0"
+execution_mode: autonomous
+steps:
+  - id: fix
+    title: Fix
+    type: agent
+    prompt: "fix v2"
+  - id: rev_a
+    title: Review A
+    type: agent
+    needs: [fix]
+    prompt: "rev a"
+  - id: done_gate
+    title: Done Gate
+    type: gate
+    needs: [rev_a]
+    options:
+      - label: OK
+      - label: Hold
+""",
+            encoding="utf-8",
+        )
+        with self.assertRaises(EngineConflictError):
+            self.engine.reopen(rid, "fix", reason="refresh while running", refresh_spec=True)
+        st_still = {s["step_id"]: s for s in self.engine.get_status(rid)["steps"]}
+        self.assertIn("rev_b", st_still)
+        self.assertEqual(st_still["rev_b"]["claim_id"], c_b)
+
+        # Once rev_b drains with its original claim_id, the deferred reopen applies cleanly!
+        res_b = self.engine.step_done(rid, "rev_b", summary="done b", claim_id=c_b)
+        self.assertEqual(res_b["ready_steps"], ["fix"])
+        st_after = {s["step_id"]: s for s in self.engine.get_status(rid)["steps"]}
+        self.assertEqual(st_after["fix"]["generation"], 1)
+        self.assertEqual(st_after["fix"]["status"], "pending")
+        self.assertEqual(st_after["rev_a"]["loop_count"], 1)
+
+    def test_gate_decide_expected_generation_blocks_stale_modal_and_delayed_retry(self) -> None:
+        rid = self.engine.start("service-health-audit", {"service_name": "gen-gate.svc"})["run_id"]
+        for sid in ("topo_audit", "traffic_host_audit", "risk_synthesis"):
+            self._run_step(rid, sid, summary="ok")
+
+        nxt0 = self.engine.next(rid)
+        self.assertEqual(nxt0["waiting_gates"][0]["step_id"], "delivery_gate")
+        self.assertEqual(nxt0["waiting_gates"][0]["generation"], 0)
+
+        # Reopen upstream & advance back to delivery_gate at generation=1
+        self.engine.reopen(rid, "risk_synthesis", reason="new evidence")
+        self._run_step(rid, "risk_synthesis", summary="ok gen1")
+        nxt1 = self.engine.next(rid)
+        self.assertEqual(nxt1["waiting_gates"][0]["generation"], 1)
+
+        # Stale confirm modal / delayed retry pinned to gen=0 MUST be rejected with conflict
+        with self.assertRaises(EngineConflictError):
+            self.engine.gate_decide(
+                rid,
+                "delivery_gate",
+                choice="仅本地归档报告",
+                request_id="req-stale-0",
+                expected_generation=0,
+            )
+        # Gate remains waiting_gate at gen=1
+        g_row = next(s for s in self.engine.get_status(rid)["steps"] if s["step_id"] == "delivery_gate")
+        self.assertEqual(g_row["status"], "waiting_gate")
+        self.assertEqual(g_row["generation"], 1)
+
+        # Matching expected_generation=1 succeeds, and idempotent replay at gen=1 works
+        dec1 = self.engine.gate_decide(
+            rid,
+            "delivery_gate",
+            choice="中止不归档",
+            request_id="req-gen-1",
+            expected_generation=1,
+        )
+        self.assertFalse(dec1["idempotent_replay"])
+        self.assertEqual(dec1["generation"], 1)
+        rep1 = self.engine.gate_decide(
+            rid,
+            "delivery_gate",
+            choice="中止不归档",
+            request_id="req-gen-1",
+            expected_generation=1,
+        )
+        self.assertTrue(rep1["idempotent_replay"])
+
+        # Reopen again to gen=2: delayed retry with req-gen-1 + expected_generation=1 MUST fail!
+        self.engine.reopen(rid, "delivery_gate", reason="second review")
+        with self.assertRaises(EngineConflictError):
+            self.engine.gate_decide(
+                rid,
+                "delivery_gate",
+                choice="中止不归档",
+                request_id="req-gen-1",
+                expected_generation=1,
+            )
+
+    def test_shared_target_reopen_on_preserves_independent_edge_budgets(self) -> None:
+        wf_path = self.paths.workflows_dir / "shared-target-loop.yaml"
+        wf_path.write_text(
+            """
+id: shared-target-loop
+name: Shared Target Loop Bound
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: fix
+    title: Fix
+    type: agent
+    prompt: "fix"
+  - id: rev_a
+    title: Review A
+    type: agent
+    needs: [fix]
+    prompt: "rev a"
+    reopen_on:
+      when: "{{ output.fail }}"
+      target: fix
+      max_loops: 1
+  - id: rev_b
+    title: Review B
+    type: agent
+    needs: [fix]
+    prompt: "rev b"
+    reopen_on:
+      when: "{{ output.fail }}"
+      target: fix
+      max_loops: 1
+  - id: final_gate
+    title: Final Gate
+    type: gate
+    needs: [rev_a, rev_b]
+    options:
+      - label: Ship
+      - label: Stop
+""",
+            encoding="utf-8",
+        )
+        rid = self.engine.start("shared-target-loop", {})["run_id"]
+
+        # Round 0: rev_a triggers reopen (consumes rev_a->fix budget 1/1)
+        self._run_step(rid, "fix", summary="fix 0")
+        c_a0 = self.engine.step_start(rid, "rev_a", worker="wa0")["claim_id"]
+        d_a0 = self.engine.step_done(rid, "rev_a", summary="fail a0", output_data={"fail": True}, claim_id=c_a0)
+        self.assertTrue(d_a0["reopen_triggered"])
+        self.assertEqual(d_a0["loop_count"], 1)
+
+        # Round 1: rev_a budget exhausted (1/1 -> NO reopen), rev_b triggers reopen (consumes rev_b->fix 1/1)
+        self._run_step(rid, "fix", summary="fix 1")
+        c_a1 = self.engine.step_start(rid, "rev_a", worker="wa1")["claim_id"]
+        d_a1 = self.engine.step_done(rid, "rev_a", summary="fail a1", output_data={"fail": True}, claim_id=c_a1)
+        self.assertFalse(d_a1["reopen_triggered"])
+        c_b1 = self.engine.step_start(rid, "rev_b", worker="wb1")["claim_id"]
+        d_b1 = self.engine.step_done(rid, "rev_b", summary="fail b1", output_data={"fail": True}, claim_id=c_b1)
+        self.assertTrue(d_b1["reopen_triggered"])
+        self.assertEqual(d_b1["loop_count"], 1)
+
+        # CRITICAL: rev_b reopening `fix` MUST NOT clear rev_a's consumed loop_count!
+        st_r2 = {s["step_id"]: s for s in self.engine.get_status(rid)["steps"]}
+        self.assertEqual(st_r2["rev_a"]["loop_count"], 1)
+        self.assertEqual(st_r2["rev_b"]["loop_count"], 1)
+
+        # Round 2: BOTH rev_a and rev_b budgets are exhausted -> converges cleanly to final_gate!
+        self._run_step(rid, "fix", summary="fix 2")
+        c_a2 = self.engine.step_start(rid, "rev_a", worker="wa2")["claim_id"]
+        d_a2 = self.engine.step_done(rid, "rev_a", summary="fail a2", output_data={"fail": True}, claim_id=c_a2)
+        self.assertFalse(d_a2["reopen_triggered"])
+        c_b2 = self.engine.step_start(rid, "rev_b", worker="wb2")["claim_id"]
+        d_b2 = self.engine.step_done(rid, "rev_b", summary="fail b2", output_data={"fail": True}, claim_id=c_b2)
+        self.assertFalse(d_b2["reopen_triggered"])
+        self.assertEqual(d_b2["run_status"], "waiting_gate")
+        self.assertEqual(d_b2["waiting_gates"], ["final_gate"])
+
+    def test_reopen_on_evaluated_during_pause_drain_and_applied_on_resume(self) -> None:
+        wf_path = self.paths.workflows_dir / "pause-drain-reopen.yaml"
+        wf_path.write_text(
+            """
+id: pause-drain-reopen
+name: Pause Drain Reopen
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: fix
+    title: Fix
+    type: agent
+    prompt: "fix"
+  - id: review
+    title: Review
+    type: agent
+    needs: [fix]
+    prompt: "review"
+    reopen_on:
+      when: "{{ output.p0_count > 0 }}"
+      target: fix
+      max_loops: 1
+  - id: deliver_gate
+    title: Deliver Gate
+    type: gate
+    needs: [review]
+    options:
+      - label: Ship
+      - label: Hold
+""",
+            encoding="utf-8",
+        )
+        rid = self.engine.start("pause-drain-reopen", {})["run_id"]
+        self._run_step(rid, "fix", summary="fix 0")
+        c_rev = self.engine.step_start(rid, "review", worker="w-rev")["claim_id"]
+
+        # Pause while review is running, then settle review with p0_count=1
+        self.engine.pause(rid, reason="hold before delivery")
+        d_rev = self.engine.step_done(
+            rid,
+            "review",
+            summary="found P0 while paused",
+            output_data={"p0_count": 1},
+            claim_id=c_rev,
+        )
+        self.assertTrue(d_rev["reopen_deferred"])
+        self.assertFalse(d_rev["reopen_triggered"])
+        self.assertEqual(d_rev["run_status"], "paused")
+
+        # Resume MUST consume deferred reopen FIRST so fix re-runs and deliver_gate does NOT open prematurely
+        resumed = self.engine.resume(rid)
+        self.assertEqual(resumed["status"], "running")
+        self.assertEqual(resumed["ready_steps"], ["fix"])
+        self.assertEqual(resumed["waiting_gates"], [])
+
+        st = {s["step_id"]: s for s in self.engine.get_status(rid)["steps"]}
+        self.assertEqual(st["fix"]["generation"], 1)
+        self.assertEqual(st["review"]["loop_count"], 1)
+        self.assertEqual(st["deliver_gate"]["status"], "pending")
+
+    def test_gate_choice_label_and_value_evaluate_when_branches_identically(self) -> None:
+        wf_path = self.paths.workflows_dir / "gate-value-when.yaml"
+        wf_path.write_text(
+            """
+id: gate-value-when
+name: Gate Value Consistency
+version: "1.0.0"
+execution_mode: router_managed
+steps:
+  - id: g
+    title: Approval Gate
+    type: gate
+    options:
+      - label: 批准交付
+        value: approve
+      - label: 暂缓搁置
+        value: defer
+  - id: by_value_eq
+    title: By Value Eq
+    type: agent
+    needs: [g]
+    when: "{{ steps.g.choice == 'approve' }}"
+    prompt: "chosen={{ steps.g.choice }}"
+  - id: by_label_eq
+    title: By Label Eq
+    type: agent
+    needs: [g]
+    when: "{{ steps.g.choice == '批准交付' }}"
+    prompt: "chosen={{ steps.g.choice }}"
+  - id: by_value_ne_defer
+    title: Not Defer Value
+    type: agent
+    needs: [g]
+    when: "{{ steps.g.choice != 'defer' }}"
+    prompt: "not defer"
+  - id: by_value_ne_approve
+    title: Not Approve Value
+    type: agent
+    needs: [g]
+    when: "{{ steps.g.choice != 'approve' }}"
+    prompt: "rejected branch"
+""",
+            encoding="utf-8",
+        )
+
+        # Submitting by UI label ("批准交付") vs CLI/API value ("approve") MUST produce identical branches
+        for submitted in ("批准交付", "approve"):
+            rid = self.engine.start("gate-value-when", {})["run_id"]
+            dec = self.engine.gate_decide(rid, "g", choice=submitted)
+            self.assertEqual(dec["choice"], "批准交付")
+            self.assertEqual(dec["choice_value"], "approve")
+            self.assertEqual(set(dec["ready_steps"]), {"by_value_eq", "by_label_eq", "by_value_ne_defer"})
+            st = {s["step_id"]: s["status"] for s in self.engine.get_status(rid)["steps"]}
+            self.assertEqual(st["by_value_ne_approve"], "skipped")
+
+        # Rejecting by UI label ("暂缓搁置") vs CLI/API value ("defer") MUST also match identically
+        for submitted in ("暂缓搁置", "defer"):
+            rid = self.engine.start("gate-value-when", {})["run_id"]
+            dec = self.engine.gate_decide(rid, "g", choice=submitted)
+            self.assertEqual(dec["choice"], "暂缓搁置")
+            self.assertEqual(dec["choice_value"], "defer")
+            self.assertEqual(dec["ready_steps"], ["by_value_ne_approve"])
+            st = {s["step_id"]: s["status"] for s in self.engine.get_status(rid)["steps"]}
+            self.assertEqual(st["by_value_eq"], "skipped")
+            self.assertEqual(st["by_label_eq"], "skipped")
+            self.assertEqual(st["by_value_ne_defer"], "skipped")
+
+    def test_p0_4_reopened_gate_rejects_omitted_generation_and_stale_card(self) -> None:
+        from workflow_runner.hook import build_workflow_hook_payload
+
+        wf_path = self.paths.workflows_dir / "reopened-gate-gen.yaml"
+        wf_path.write_text(
+            """
+id: reopened-gate-gen
+name: Reopened Gate Gen
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: prep
+    type: agent
+    prompt: "prep"
+  - id: g
+    type: gate
+    needs: [prep]
+    options:
+      - label: 批准
+        value: approve
+      - label: 拒绝
+        value: reject
+""",
+            encoding="utf-8",
+        )
+        rid = self.engine.start("reopened-gate-gen", {})["run_id"]
+        c1 = self.engine.step_start(rid, "prep", worker="w1")["claim_id"]
+        self.engine.step_done(rid, "prep", claim_id=c1, summary="v1")
+
+        # Initial waiting_gate card captures generation=0 in meta and CLI command
+        detail0 = self.engine.get_status(rid)
+        g0 = next(s for s in detail0["steps"] if s["step_id"] == "g")
+        _, payload0 = build_workflow_hook_payload(action="waiting_gate", run_detail=detail0, action_result=g0)
+        self.assertEqual(payload0["meta"]["generation"], 0)
+        self.assertIn("--expected-generation 0", payload0["text"])
+
+        # Reopen prep and re-open gate at generation=1
+        self.engine.reopen(rid, "prep", reason="rework")
+        c2 = self.engine.step_start(rid, "prep", worker="w2")["claim_id"]
+        self.engine.step_done(rid, "prep", claim_id=c2, summary="v2")
+
+        # Delayed reply from old card (gen=0) OR omitted expected_generation MUST be rejected on reopened gate!
+        with self.assertRaises(EngineConflictError):
+            self.engine.gate_decide(rid, "g", choice="approve", expected_generation=0)
+        with self.assertRaises(EngineConflictError):
+            self.engine.gate_decide(rid, "g", choice="approve")
+
+        # New card at gen=1 succeeds
+        dec = self.engine.gate_decide(rid, "g", choice="approve", expected_generation=1)
+        self.assertEqual(dec["generation"], 1)
+        self.assertEqual(dec["run_status"], "completed")
+
+    def test_p1_7_parallel_review_smaller_reopen_preserves_deferred_shared_reopen(self) -> None:
+        wf_path = self.paths.workflows_dir / "parallel-reopen-preserve.yaml"
+        wf_path.write_text(
+            """
+id: parallel-reopen-preserve
+name: Parallel Reopen Preserve
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: shared_fix
+    type: agent
+    prompt: "shared fix"
+  - id: branch_b_prep
+    type: agent
+    needs: [shared_fix]
+    prompt: "branch b prep"
+  - id: rev_a
+    type: agent
+    needs: [shared_fix]
+    output_schema:
+      p0_count: "integer"
+    reopen_on:
+      when: "{{ output.p0_count > 0 }}"
+      target: shared_fix
+      max_loops: 2
+    prompt: "review a"
+  - id: rev_b
+    type: agent
+    needs: [branch_b_prep]
+    output_schema:
+      retry_b: "boolean"
+    reopen_on:
+      when: "{{ output.retry_b }}"
+      target: branch_b_prep
+      max_loops: 1
+    prompt: "review b"
+  - id: merge
+    type: agent
+    needs: [rev_a, rev_b]
+    prompt: "merge"
+""",
+            encoding="utf-8",
+        )
+        rid = self.engine.start("parallel-reopen-preserve", {})["run_id"]
+        c_sf = self.engine.step_start(rid, "shared_fix", worker="w-sf")["claim_id"]
+        self.engine.step_done(rid, "shared_fix", claim_id=c_sf, summary="ok")
+        c_bp = self.engine.step_start(rid, "branch_b_prep", worker="w-bp")["claim_id"]
+        self.engine.step_done(rid, "branch_b_prep", claim_id=c_bp, summary="ok")
+
+        # Both parallel reviews start concurrently
+        c_ra = self.engine.step_start(rid, "rev_a", worker="w-ra")["claim_id"]
+        c_rb = self.engine.step_start(rid, "rev_b", worker="w-rb")["claim_id"]
+
+        # rev_a settles first requesting reopen of shared_fix -> deferred because rev_b is still running
+        res_a = self.engine.step_done(rid, "rev_a", claim_id=c_ra, output_data={"p0_count": 1})
+        self.assertTrue(res_a["reopen_deferred"])
+
+        # rev_b settles triggering a smaller reopen of ONLY branch_b_prep (+ rev_b + merge).
+        # Because rev_a itself was NOT reset, rev_a's deferred reopen of shared_fix MUST NOT be dropped!
+        res_b = self.engine.step_done(rid, "rev_b", claim_id=c_rb, output_data={"retry_b": True})
+        self.assertTrue(res_b["reopen_triggered"])
+        self.assertEqual(res_b["reopen_target"], "branch_b_prep")
+
+        # Immediately after rev_b's smaller reopen cleared the running blocker (rev_b), the preserved
+        # deferred reopen of shared_fix fires (on advance/next) and resets shared_fix!
+        st_after = self.engine.get_status(rid)
+        by_id = {s["step_id"]: s for s in st_after["steps"]}
+        self.assertEqual(by_id["shared_fix"]["status"], "pending")
+        self.assertGreaterEqual(by_id["shared_fix"]["generation"], 1)
+
+    def test_p1_8_reopen_refresh_spec_rejects_outside_running_or_waiting_gate_changes(self) -> None:
+        wf_path = self.paths.workflows_dir / "refresh-outside-guard.yaml"
+        base_yaml = """
+id: refresh-outside-guard
+name: Refresh Outside Guard
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: branch_a
+    type: agent
+    prompt: "branch a"
+  - id: branch_b
+    type: agent
+    prompt: "branch b"
+  - id: gate_b
+    type: gate
+    needs: [branch_b]
+    options: ["通过", "拒绝"]
+"""
+        wf_path.write_text(base_yaml, encoding="utf-8")
+        rid = self.engine.start("refresh-outside-guard", {})["run_id"]
+        c_a = self.engine.step_start(rid, "branch_a", worker="w-a")["claim_id"]
+        self.engine.step_done(rid, "branch_a", claim_id=c_a, summary="a-done")
+        c_b = self.engine.step_start(rid, "branch_b", worker="w-b")["claim_id"]
+
+        # Case 1: Mutate running parallel branch_b into a gate, then reopen branch_a with refresh_spec=True -> MUST reject!
+        wf_path.write_text(
+            """
+id: refresh-outside-guard
+name: Refresh Outside Guard
+version: "1.0.1"
+execution_mode: autonomous
+steps:
+  - id: branch_a
+    type: agent
+    prompt: "branch a v2"
+  - id: branch_b
+    type: gate
+    options: ["通过", "拒绝"]
+  - id: gate_b
+    type: gate
+    needs: [branch_b]
+    options: ["通过", "拒绝"]
+""",
+            encoding="utf-8",
+        )
+        with self.assertRaises(EngineConflictError):
+            self.engine.reopen(rid, "branch_a", reason="refresh", refresh_spec=True)
+
+        # branch_b can still settle normally under intact snapshot!
+        self.engine.step_done(rid, "branch_b", claim_id=c_b, summary="b-done")
+        self.assertEqual(
+            next(s for s in self.engine.get_status(rid)["steps"] if s["step_id"] == "gate_b")["status"],
+            "waiting_gate",
+        )
+
+        # Case 2: Mutate waiting_gate gate_b outside reset closure -> reopen branch_a with refresh_spec=True MUST reject!
+        wf_path.write_text(
+            """
+id: refresh-outside-guard
+name: Refresh Outside Guard
+version: "1.0.2"
+execution_mode: autonomous
+steps:
+  - id: branch_a
+    type: agent
+    prompt: "branch a v3"
+  - id: branch_b
+    type: agent
+    prompt: "branch b"
+  - id: gate_b
+    type: gate
+    needs: [branch_b]
+    prompt: "changed evidence prompt"
+    options: ["通过", "拒绝"]
+""",
+            encoding="utf-8",
+        )
+        with self.assertRaises(EngineConflictError):
+            self.engine.reopen(rid, "branch_a", reason="refresh", refresh_spec=True)
+
+    def test_p1_17_gate_output_choice_preserves_value_semantics_and_legacy_compat(self) -> None:
+        wf_path = self.paths.workflows_dir / "gate-output-choice.yaml"
+        wf_path.write_text(
+            """
+id: gate-output-choice
+name: Gate Output Choice
+version: "1.0.0"
+execution_mode: router_managed
+steps:
+  - id: g
+    type: gate
+    options:
+      - label: 批准交付
+        value: approve
+      - label: 暂缓搁置
+        value: defer
+  - id: by_out_val
+    type: agent
+    needs: [g]
+    when: "{{ steps.g.output.choice == 'approve' }}"
+    prompt: "out_choice={{ steps.g.output.choice }} val={{ steps.g.choice_value }}"
+  - id: by_out_lbl
+    type: agent
+    needs: [g]
+    when: "{{ steps.g.output.choice == '批准交付' }}"
+    prompt: "ok"
+  - id: by_choice_val
+    type: agent
+    needs: [g]
+    when: "{{ steps.g.choice_value == 'approve' }}"
+    prompt: "ok"
+""",
+            encoding="utf-8",
+        )
+        for submitted in ("approve", "批准交付"):
+            rid = self.engine.start("gate-output-choice", {})["run_id"]
+            dec = self.engine.gate_decide(rid, "g", choice=submitted)
+            self.assertEqual(set(dec["ready_steps"]), {"by_out_val", "by_out_lbl", "by_choice_val"})
+            g_step = next(s for s in self.engine.get_status(rid)["steps"] if s["step_id"] == "g")
+            self.assertEqual(g_step["output"]["choice"], "approve")
+            self.assertEqual(g_step["output"]["choice_value"], "approve")
+            self.assertEqual(g_step["output"]["choice_label"], "批准交付")
+            nxt = self.engine.next(rid)
+            out_step = next(s for s in nxt["ready_steps"] if s["step_id"] == "by_out_val")
+            self.assertEqual(out_step["rendered_prompt"], "out_choice=approve val=approve")
+
+    def test_p1_14_preview_gate_decision_handles_dsl_escapes_generation_and_uncertain_branches(self) -> None:
+        wf_path = self.paths.workflows_dir / "gate-preview-dsl.yaml"
+        wf_path.write_text(
+            r"""
+id: gate-preview-dsl
+name: Gate Preview DSL
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: g
+    type: gate
+    options:
+      - label: "It's OK \\ ship"
+        value: ship_now
+      - label: "Hold"
+        value: hold
+  - id: escaped_write
+    type: shell
+    needs: [g]
+    safety: local_write
+    when: >-
+      {{ steps.g.choice == 'It\'s OK \\ ship' }}
+    command: "echo ship"
+  - id: dynamic_after
+    type: shell
+    needs: [escaped_write]
+    safety: local_write
+    when: "{{ steps.escaped_write.output.ok }}"
+    command: "echo dynamic"
+""",
+            encoding="utf-8",
+        )
+        rid = self.engine.start("gate-preview-dsl", {})["run_id"]
+        pv_ship = self.engine.preview_gate_decision(
+            rid, "g", choice="It's OK \\ ship", expected_generation=0
+        )
+        self.assertEqual([s["id"] for s in pv_ship["will_run"]], ["escaped_write"])
+        self.assertEqual([s["id"] for s in pv_ship["uncertain"]], ["dynamic_after"])
+        self.assertTrue(pv_ship["has_write"])
+        self.assertTrue(pv_ship["has_uncertain"])
+
+        pv_hold = self.engine.preview_gate_decision(rid, "g", choice="Hold", expected_generation=0)
+        self.assertEqual(pv_hold["will_run"], [])
+        self.assertEqual(pv_hold["uncertain"], [])
+        self.assertEqual([s["id"] for s in pv_hold["will_skip"]], ["escaped_write", "dynamic_after"])
+        self.assertFalse(pv_hold["has_write"])
+
+        # Wrong expected_generation rejected with conflict
+        with self.assertRaises(EngineConflictError):
+            self.engine.preview_gate_decision(rid, "g", choice="Hold", expected_generation=1)
+
+    def test_p0_2_reopen_refresh_spec_blocks_mutated_high_risk_action_and_settled_gate_options(self) -> None:
+        wf_path = self.paths.workflows_dir / "hr-approval-binding.yaml"
+        base_yaml = """
+id: hr-approval-binding
+name: High Risk Approval Binding
+version: "1.0.0"
+execution_mode: router_managed
+steps:
+  - id: prep
+    type: shell
+    safety: read_only
+    command: "echo prep"
+  - id: approve_gate
+    type: gate
+    needs: [prep]
+    prompt: "Approve Action A?"
+    options:
+      - label: 批准发布
+        value: approve
+      - label: 拒绝发布
+        value: reject
+  - id: prod_action
+    type: shell
+    needs: [approve_gate]
+    safety: prod_write
+    required_gate:
+      gate: approve_gate
+      choices: [approve]
+    command: "echo action-A"
+"""
+        wf_path.write_text(base_yaml, encoding="utf-8")
+        rid = self.engine.start("hr-approval-binding", {})["run_id"]
+        c_p = self.engine.step_start(rid, "prep", worker="w-p")["claim_id"]
+        self.engine.step_done(rid, "prep", claim_id=c_p, summary="ok")
+        self.engine.gate_decide(rid, "approve_gate", choice="approve", expected_generation=0)
+        c_a = self.engine.step_start(rid, "prod_action", worker="w-a")["claim_id"]
+        self.engine.step_done(rid, "prod_action", claim_id=c_a, summary="ran A")
+
+        # 1. Verify approval digests were persisted in gate output
+        g_row = next(s for s in self.engine.get_status(rid)["steps"] if s["step_id"] == "approve_gate")
+        self.assertIn("approval_gate_digest", g_row["output"])
+        self.assertIn("prod_action", g_row["output"]["approved_high_risk_digests"])
+
+        # 2. Mutating high-risk command from Action A -> Action B while keeping settled approve_gate outside reopen closure MUST conflict!
+        action_b_yaml = base_yaml.replace('version: "1.0.0"', 'version: "1.0.1"').replace("echo action-A", "echo action-B")
+        wf_path.write_text(action_b_yaml, encoding="utf-8")
+        with self.assertRaises(EngineConflictError) as cm_b:
+            self.engine.reopen(rid, "prod_action", reason="switch to B", refresh_spec=True)
+        self.assertIn("approve_gate", str(cm_b.exception))
+
+        # 3. Mutating settled gate options outside reopen closure MUST conflict!
+        mutated_gate_yaml = base_yaml.replace('version: "1.0.0"', 'version: "1.0.2"').replace("拒绝发布", "暂缓发布")
+        wf_path.write_text(mutated_gate_yaml, encoding="utf-8")
+        with self.assertRaises(EngineConflictError) as cm_g:
+            self.engine.reopen(rid, "prod_action", reason="mutate gate options", refresh_spec=True)
+        self.assertIn("approve_gate", str(cm_g.exception))
+
+        # 4. Defense-in-depth at step_start: even if snapshot were tampered in DB after reopen, claim transaction rejects stale approval digest!
+        wf_path.write_text(base_yaml, encoding="utf-8")
+        self.engine.reopen(rid, "prod_action", reason="re-run same A", refresh_spec=False)
+        with self.engine.store.transaction(readonly=False) as conn:
+            row = self.engine.store.get_run_tx(conn, rid)
+            snap = json.loads(row["workflow_snapshot_json"])
+            for st in snap["steps"]:
+                if st["id"] == "prod_action":
+                    st["command"] = "echo tampered-B"
+            self.engine.store.update_run_tx(
+                conn,
+                rid,
+                {"workflow_snapshot_json": json.dumps(snap, ensure_ascii=False)},
+                now=self.engine._now_iso(),
+            )
+        with self.assertRaises(EngineError) as cm_claim:
+            self.engine.step_start(rid, "prod_action", worker="w-tampered")
+        self.assertIn("安全门控拦截", str(cm_claim.exception))
+
+        # 5. Reopening FROM approve_gate with refresh_spec=True succeeds, resets gate, and fresh approval allows Action B!
+        wf_path.write_text(action_b_yaml, encoding="utf-8")
+        ro = self.engine.reopen(rid, "approve_gate", reason="re-approve Action B", refresh_spec=True)
+        self.assertEqual(ro["waiting_gates"], ["approve_gate"])
+        g_gen = next(s for s in self.engine.get_status(rid)["steps"] if s["step_id"] == "approve_gate")["generation"]
+        self.engine.gate_decide(rid, "approve_gate", choice="approve", expected_generation=g_gen)
+        started_b = self.engine.step_start(rid, "prod_action", worker="w-b")
+        self.assertEqual(started_b["status"], "running")
+
+    def test_p1_1_required_gate_without_when_skips_cleanly_on_reject_and_advances_reject_branch(self) -> None:
+        wf_path = self.paths.workflows_dir / "req-gate-only.yaml"
+        wf_path.write_text(
+            """
+id: req-gate-only
+name: Required Gate Without When
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: approve_gate
+    type: gate
+    options:
+      - label: 批准部署
+        value: approve
+      - label: 拒绝部署
+        value: reject
+  - id: prod_deploy
+    type: shell
+    needs: [approve_gate]
+    safety: prod_write
+    required_gate:
+      gate: approve_gate
+      choices: [approve]
+    command: "echo deploy"
+  - id: post_deploy
+    type: shell
+    needs: [prod_deploy]
+    safety: read_only
+    command: "echo verify"
+  - id: reject_cleanup
+    type: shell
+    needs: [approve_gate, prod_deploy]
+    when: "{{ steps.prod_deploy.status == 'skipped' }}"
+    safety: read_only
+    command: "echo rejected-cleanly"
+""",
+            encoding="utf-8",
+        )
+        rid = self.engine.start("req-gate-only", {})["run_id"]
+
+        # Gate preview for reject MUST mark prod_deploy & post_deploy as will_skip (NOT will_run)
+        pv_rej = self.engine.preview_gate_decision(rid, "approve_gate", choice="reject", expected_generation=0)
+        self.assertEqual([s["id"] for s in pv_rej["will_skip"]], ["prod_deploy", "post_deploy"])
+        self.assertFalse(pv_rej["has_write"])
+
+        # Deciding reject MUST skip prod_deploy (reason=required_gate_not_approved), cascade-skip post_deploy,
+        # and make reject_cleanup ready instead of deadlocking in running!
+        dec = self.engine.gate_decide(rid, "approve_gate", choice="reject", expected_generation=0)
+        self.assertEqual(dec["ready_steps"], ["reject_cleanup"])
+        st_mid = {s["step_id"]: s["status"] for s in self.engine.get_status(rid)["steps"]}
+        self.assertEqual(st_mid["prod_deploy"], "skipped")
+        self.assertEqual(st_mid["post_deploy"], "skipped")
+        self.assertEqual(st_mid["reject_cleanup"], "pending")
+
+        c_rc = self.engine.step_start(rid, "reject_cleanup", worker="shell-executor")["claim_id"]
+        done = self.engine.step_done(rid, "reject_cleanup", claim_id=c_rc, summary="cleaned")
+        self.assertEqual(done["run_status"], "completed")
+
+    def test_p1_2_gate_preview_uses_submitted_note_for_note_dependent_write_steps(self) -> None:
+        wf_path = self.paths.workflows_dir / "gate-note-preview.yaml"
+        wf_path.write_text(
+            """
+id: gate-note-preview
+name: Gate Note Preview
+version: "1.0.0"
+execution_mode: router_managed
+steps:
+  - id: g
+    type: gate
+    options:
+      - label: 批准
+        value: approve
+      - label: 拒绝
+        value: reject
+  - id: write_with_note
+    type: shell
+    needs: [g]
+    safety: local_write
+    when: "{{ steps.g.choice == 'approve' and steps.g.note != '' }}"
+    command: "echo write-note"
+  - id: hotfix_by_output_note
+    type: shell
+    needs: [g]
+    safety: local_write
+    when: "{{ steps.g.output.note == 'urgent-hotfix' }}"
+    command: "echo hotfix"
+""",
+            encoding="utf-8",
+        )
+        rid = self.engine.start("gate-note-preview", {})["run_id"]
+
+        pv_empty = self.engine.preview_gate_decision(rid, "g", choice="approve", note="", expected_generation=0)
+        self.assertEqual(pv_empty["will_run"], [])
+        self.assertEqual([s["id"] for s in pv_empty["will_skip"]], ["write_with_note", "hotfix_by_output_note"])
+        self.assertFalse(pv_empty["has_write"])
+
+        pv_note = self.engine.preview_gate_decision(
+            rid, "g", choice="approve", note="urgent-hotfix", expected_generation=0
+        )
+        self.assertEqual([s["id"] for s in pv_note["will_run"]], ["write_with_note", "hotfix_by_output_note"])
+        self.assertEqual(pv_note["will_skip"], [])
+        self.assertTrue(pv_note["has_write"])
+
+        # Actual gate_decide with the same note produces the exact same ready_steps
+        dec = self.engine.gate_decide(rid, "g", choice="approve", note="urgent-hotfix", expected_generation=0)
+        self.assertEqual(dec["ready_steps"], ["write_with_note", "hotfix_by_output_note"])
 
 
 if __name__ == "__main__":

@@ -653,3 +653,21 @@ test("v0.4 static & security invariants: zero innerHTML, ?v=0.4.0 cache busting,
     assert.ok(css.includes(selector), `expected CSS rule for ${selector}`);
   }
 });
+
+test("P1-15: draft gate editor preserves stable option value when only editing description", () => {
+  const original = [
+    { label: "批准交付", value: "approve_deliver", description: "原说明" },
+    { label: "暂缓搁置", value: "defer", description: "原暂缓说明" },
+    { label: "无值选项", description: "仅标签" },
+  ];
+  const cloned = review.cloneGateOptionsForEditor(original);
+  // Simulate editing ONLY description of first option
+  cloned[0].description = "修改后的说明";
+  const serialized = review.serializeGateOptionsForPatch(cloned);
+  assert.deepEqual(serialized, [
+    { label: "批准交付", value: "approve_deliver", description: "修改后的说明" },
+    { label: "暂缓搁置", value: "defer", description: "原暂缓说明" },
+    { label: "无值选项", description: "仅标签" },
+  ]);
+  assert.equal("value" in serialized[2], false);
+});

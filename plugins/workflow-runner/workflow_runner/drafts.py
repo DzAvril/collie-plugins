@@ -37,12 +37,14 @@ from .hook import HookConfigError, resolve_hub_url
 from .paths import RuntimePaths
 from .schema import (
     ID_RE,
+    InputValidationError,
     WorkflowSpec,
     WorkflowValidationError,
     _BlockDumper,
     _strict_yaml_load,
     compute_dag_layout,
     discover_workflows,
+    validate_inputs,
     parse_workflow_dict,
 )
 
@@ -888,11 +890,12 @@ def _step_semantic_view(step_dict: Mapping[str, Any], raw_step: Optional[Mapping
             "expect_status",
             "reopen_on",
             "allow_auto_write",
+            "required_gate",
         ):
             if extra_k in raw_step and extra_k not in view:
                 view[extra_k] = raw_step[extra_k]
     # Normalize defaults so null vs absent don't produce noisy diffs
-    for opt_k in ("model", "cwd", "machine", "when", "output_schema", "reopen_on"):
+    for opt_k in ("model", "cwd", "machine", "when", "output_schema", "reopen_on", "required_gate"):
         view.setdefault(opt_k, None)
     view.setdefault("skills", [])
     view.setdefault("options", [])
@@ -1524,6 +1527,7 @@ def approve_draft(
     bump: Optional[str] = None,
     expected_etag: Optional[str] = None,
     force: bool = False,
+    validate_start_inputs: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Validate and atomically promote `drafts/<id>.yaml` -> `workflows/<id>.yaml`, backing up prior active."""
     wid = _validate_wf_id(wf_id)
@@ -1561,6 +1565,11 @@ def approve_draft(
             promoted_doc.pop("status", None)
 
         spec, validated_doc = _validate_workflow_dict(promoted_doc, cfg)
+        if validate_start_inputs is not None:
+            try:
+                validate_inputs(spec, validate_start_inputs)
+            except InputValidationError as exc:
+                raise DraftError(str(exc), code="invalid_inputs") from exc
         sem_diff, unified = compute_semantic_diff(
             spec,
             validated_doc,
@@ -1600,6 +1609,7 @@ def approve_draft(
         "revision_backup": revision_backup,
         "source_path": str(target_path),
         "etag": _content_etag(promoted_yaml),
+        "yaml": promoted_yaml,
         "review_url": build_review_url(paths.collie_dir, spec.id),
         "spec": spec.to_dict(),
         "semantic_diff": sem_diff,

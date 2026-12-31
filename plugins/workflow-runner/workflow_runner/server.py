@@ -831,27 +831,20 @@ class WorkflowApp:
 
     def get_workflow(self, wf_id: str) -> Dict[str, Any]:
         cfg = self._config()
-        fpath, valid_spec, _ = _resolve_managed_workflow(cfg.workflows_dir, wf_id, cfg)
+        ref = wf_id.strip() if isinstance(wf_id, str) else ""
+        fpath, _, _ = _resolve_managed_workflow(cfg.workflows_dir, wf_id, cfg)
         if fpath is None:
             raise RequestError(404, f"未找到工作流: {wf_id}")
+        if fpath.is_symlink():
+            raise RequestError(400, "拒绝访问符号链接工作流文件")
         try:
             raw_yaml = fpath.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise RequestError(404, f"未找到工作流: {wf_id}") from None
         except (OSError, UnicodeDecodeError) as exc:
             raise RequestError(500, f"读取工作流失败: {exc}") from exc
 
         etag = _content_etag(raw_yaml)
-        if valid_spec is not None:
-            return {
-                "id": valid_spec.id,
-                "valid": True,
-                "etag": etag,
-                "source_path": str(fpath),
-                "spec": valid_spec.to_edit_dict(),
-                "yaml": raw_yaml,
-                "dag": compute_dag_layout(valid_spec),
-                "errors": [],
-            }
-
         try:
             spec = parse_workflow_yaml(
                 raw_yaml,
@@ -861,6 +854,10 @@ class WorkflowApp:
                 default_timeout_sec=cfg.default_timeout_sec,
                 default_stall_timeout_sec=cfg.default_stall_timeout_sec,
             )
+            # Verify parsed workflow ID still matches the requested workflow ID (guards against
+            # concurrent ID replacement between discovery and file read).
+            if ID_RE.fullmatch(ref) and ref != fpath.name and spec.id != ref:
+                raise RequestError(404, f"未找到工作流: {wf_id}")
             return {
                 "id": spec.id,
                 "valid": True,
@@ -1149,6 +1146,11 @@ class WorkflowApp:
             doc = spec.to_edit_dict()
             doc.pop("source_path", None)
             doc.pop("topo_order", None)
+            if isinstance(doc.get("inputs"), dict):
+                doc["inputs"] = {
+                    k: {ik: iv for ik, iv in v.items() if ik != "name"} if isinstance(v, Mapping) else v
+                    for k, v in doc["inputs"].items()
+                }
             return doc
         return None
 
@@ -1278,6 +1280,7 @@ class WorkflowApp:
                 bump=bump,
                 expected_etag=expected_etag,
                 force=force,
+                validate_start_inputs=dict(raw_inputs) if start_after else None,
             )
         except DraftError as exc:
             self._raise_draft_error(exc)
@@ -1291,7 +1294,26 @@ class WorkflowApp:
             }
             if inherited_topic:
                 start_body["topic"] = inherited_topic
-            run_res = self.start_run(start_body)
+            approved_spec: Optional[WorkflowSpec] = None
+            approved_yaml = res.get("yaml")
+            if isinstance(approved_yaml, str) and approved_yaml.strip():
+                approved_spec = parse_workflow_yaml(
+                    approved_yaml,
+                    source_path=str(res.get("source_path") or ""),
+                    default_worker_kind=cfg.default_worker_kind,
+                    default_effort=cfg.default_effort,
+                    default_timeout_sec=cfg.default_timeout_sec,
+                    default_stall_timeout_sec=cfg.default_stall_timeout_sec,
+                )
+            try:
+                run_res = self.start_run(start_body, spec_override=approved_spec)
+            except Exception as start_exc:
+                res["approved"] = True
+                res["start_failed"] = True
+                res["start_error"] = str(start_exc)
+                return res
+            res["approved"] = True
+            res["start_failed"] = False
             res["started"] = run_res["started"]
             res["run"] = run_res["run"]
             res["run_url"] = build_run_url(self.paths.collie_dir, run_res["started"]["run_id"])
@@ -1484,7 +1506,12 @@ class WorkflowApp:
             max_bytes=MAX_DOWNLOAD_BYTES,
         )
 
-    def start_run(self, body: Mapping[str, Any]) -> Dict[str, Any]:
+    def start_run(
+        self,
+        body: Mapping[str, Any],
+        *,
+        spec_override: Optional[WorkflowSpec] = None,
+    ) -> Dict[str, Any]:
         wf_id = str(body.get("workflow_id") or "").strip()
         if not ID_RE.fullmatch(wf_id):
             raise RequestError(400, f"workflow_id 非法: {wf_id!r}")
@@ -1506,7 +1533,49 @@ class WorkflowApp:
         execution_mode = body.get("execution_mode")
         if execution_mode is not None and not isinstance(execution_mode, str):
             raise RequestError(400, "`execution_mode` 必须为字符串")
-        engine = self._engine()
+        expected_etag = body.get("expected_etag")
+        if expected_etag is not None and (not isinstance(expected_etag, str) or not expected_etag.strip()):
+            raise RequestError(400, "`expected_etag` 必须为非空字符串")
+        cfg = self._config()
+        resolved_spec_override = spec_override
+        if expected_etag is not None and resolved_spec_override is None:
+            with _workflows_lock(self.paths.state_dir):
+                fpath, _, _ = _resolve_managed_workflow(cfg.workflows_dir, wf_id, cfg)
+                if fpath is None:
+                    raise RequestError(404, f"未找到工作流: {wf_id}")
+                if fpath.is_symlink():
+                    raise RequestError(400, "拒绝访问符号链接工作流文件")
+                try:
+                    raw_yaml = fpath.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    raise RequestError(404, f"未找到工作流: {wf_id}") from None
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise RequestError(500, f"读取工作流失败: {exc}") from exc
+                cur_etag = _content_etag(raw_yaml)
+                if cur_etag != expected_etag.strip():
+                    raise RequestError(
+                        409,
+                        f"工作流 {wf_id!r} 在保存与启动之间已被其他会话修改（ETag 不匹配），请刷新确认最新定义后再启动",
+                        code="etag_mismatch",
+                    )
+                try:
+                    resolved_spec_override = parse_workflow_yaml(
+                        raw_yaml,
+                        source_path=str(fpath),
+                        default_worker_kind=cfg.default_worker_kind,
+                        default_effort=cfg.default_effort,
+                        default_timeout_sec=cfg.default_timeout_sec,
+                        default_stall_timeout_sec=cfg.default_stall_timeout_sec,
+                    )
+                except (WorkflowValidationError, ExpressionError) as exc:
+                    raise RequestError(400, str(exc)) from exc
+                if resolved_spec_override.id != wf_id:
+                    raise RequestError(
+                        409,
+                        f"工作流 {wf_id!r} 文件内定义 ID 已变更为 {resolved_spec_override.id!r}，请刷新后再启动",
+                        code="etag_mismatch",
+                    )
+        engine = self._engine(cfg)
         ensure_runtime_dirs(self.paths)
         try:
             started = engine.start(
@@ -1516,6 +1585,7 @@ class WorkflowApp:
                 topic=topic,
                 execution_mode=execution_mode,
                 allow_file_path=False,
+                spec_override=resolved_spec_override,
             )
         except EngineConflictError as exc:
             raise RequestError(409, str(exc), code="conflict") from exc
@@ -1529,6 +1599,41 @@ class WorkflowApp:
             enabled=notify,
         )
         return {"ok": True, "started": started, "run": detail, "hook": hook}
+
+    def gate_preview(self, run_id: str, step_id: str, body: Mapping[str, Any]) -> Dict[str, Any]:
+        try:
+            rid = validate_run_id(run_id)
+        except ValueError as exc:
+            raise RequestError(400, str(exc)) from exc
+        if not STEP_ID_RE.fullmatch(step_id):
+            raise RequestError(400, "step_id 非法")
+        choice = str(body.get("choice") or "").strip()
+        if not choice:
+            raise RequestError(400, "请选择拍板选项 `choice`")
+        note = body.get("note")
+        if note is not None and not isinstance(note, str):
+            raise RequestError(400, "`note` 必须为字符串")
+        expected_generation = body.get("expected_generation")
+        if expected_generation is not None and (
+            isinstance(expected_generation, bool)
+            or not isinstance(expected_generation, int)
+            or expected_generation < 0
+        ):
+            raise RequestError(400, "`expected_generation` 必须为非负整数")
+        engine = self._engine()
+        try:
+            preview = engine.preview_gate_decision(
+                rid,
+                step_id,
+                choice=choice,
+                note=note,
+                expected_generation=expected_generation,
+            )
+        except EngineConflictError as exc:
+            raise RequestError(409, str(exc), code="conflict") from exc
+        except EngineError as exc:
+            raise RequestError(400, str(exc)) from exc
+        return {"ok": True, "preview": preview}
 
     def gate_decide(self, run_id: str, step_id: str, body: Mapping[str, Any]) -> Dict[str, Any]:
         try:
@@ -1546,13 +1651,25 @@ class WorkflowApp:
         request_id = body.get("request_id")
         if request_id is not None and not isinstance(request_id, str):
             raise RequestError(400, "`request_id` 必须为字符串")
+        expected_generation = body.get("expected_generation")
+        if expected_generation is not None and (
+            isinstance(expected_generation, bool)
+            or not isinstance(expected_generation, int)
+            or expected_generation < 0
+        ):
+            raise RequestError(400, "`expected_generation` 必须为非负整数")
         notify = body.get("notify_router", True)
         if not isinstance(notify, bool):
             raise RequestError(400, "`notify_router` 必须为布尔值")
         engine = self._engine()
         try:
             result = engine.gate_decide(
-                rid, step_id, choice=choice, note=note, request_id=request_id
+                rid,
+                step_id,
+                choice=choice,
+                note=note,
+                request_id=request_id,
+                expected_generation=expected_generation,
             )
         except EngineConflictError as exc:
             raise RequestError(409, str(exc), code="conflict") from exc
@@ -1679,10 +1796,17 @@ class WorkflowApp:
                 pending_reap_workers=pending_reap,
                 paths=self.paths,
             )
+        compact = bool(body.get("compact", False))
         if pending_reap:
             result["worker_stop_reconciliation"] = reconcile_cancelled_worker_stops(
                 engine, rid, result, stop_results
             )
+        if stop_results:
+            draining = [r for r in stop_results if r.get("draining")]
+            if draining:
+                result["draining_local_executions"] = draining
+        if compact:
+            return {"ok": True, "result": result}
         return {"ok": True, "result": result, "run": self.get_run(rid)}
 
     def delete_run(self, run_id: str, *, force: bool = False) -> Dict[str, Any]:
@@ -2162,6 +2286,10 @@ class WorkflowRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             force = bool(body.get("force", False)) or query.get("force") in ("1", "true")
             self._send_json(app.delete_run(m.group(1), force=force))
+            return
+        m = re.fullmatch(r"/api/runs/([^/]+)/gates/([^/]+)/preview", path)
+        if m and method == "POST":
+            self._send_json(app.gate_preview(m.group(1), m.group(2), self._read_json_body()))
             return
         m = re.fullmatch(r"/api/runs/([^/]+)/gates/([^/]+)/decide", path)
         if m and method == "POST":

@@ -221,6 +221,7 @@ def _summarize_waiting_gates(run_detail: Mapping[str, Any]) -> List[Dict[str, An
                 {
                     "step_id": str(sr.get("step_id") or ""),
                     "title": str(sr.get("title") or sr.get("step_id") or ""),
+                    "generation": int(sr.get("generation") or 0),
                     "options": list(sr.get("options") or []),
                 }
             )
@@ -249,7 +250,10 @@ def _format_step_summary_lines(
     else:
         lines.append("- ready_steps (0): 无")
     if waiting_gates:
-        gdesc = ", ".join(f"{g['step_id']}({g['title']})" for g in waiting_gates)
+        gdesc = ", ".join(
+            f"{g['step_id']}({g['title']}, gen={int(g.get('generation') or 0)})"
+            for g in waiting_gates
+        )
         lines.append(f"- waiting_gates ({len(waiting_gates)}): {gdesc}")
     return lines
 
@@ -475,8 +479,23 @@ def build_workflow_hook_payload(
         gate_step = str(res.get("step_id") or (waiting_gates[0]["step_id"] if waiting_gates else ""))
         gate_title = str(res.get("title") or (waiting_gates[0]["title"] if waiting_gates else gate_step))
         gate_options = list(res.get("options") or (waiting_gates[0]["options"] if waiting_gates else []))
+        raw_gate_gen = res.get("generation")
+        if raw_gate_gen is None:
+            matched_wg = next((g for g in waiting_gates if g.get("step_id") == gate_step), None)
+            if matched_wg is not None:
+                raw_gate_gen = matched_wg.get("generation")
+            elif waiting_gates:
+                raw_gate_gen = waiting_gates[0].get("generation")
+        gate_gen = int(raw_gate_gen or 0)
         gate_prompt = str(res.get("rendered_prompt") or res.get("prompt") or "").strip()
-        meta.update({"step_id": gate_step, "gate_title": gate_title, "options": gate_options})
+        meta.update(
+            {
+                "step_id": gate_step,
+                "gate_title": gate_title,
+                "generation": gate_gen,
+                "options": gate_options,
+            }
+        )
         lines.extend(
             [
                 f"[Workflow Runner · 等待人工门禁拍板] {workflow_name} (`{workflow_id}`) · `{run_id}`",
@@ -484,6 +503,7 @@ def build_workflow_hook_payload(
                 f"- run_id: `{run_id}`",
                 f"- workflow_id: `{workflow_id}`",
                 f"- gate_step: `{gate_step}` ({gate_title})",
+                f"- generation: {gate_gen}",
                 f"- options: {', '.join(str(o) for o in gate_options)}",
                 f"- run_status: `{run_status}`",
             ]
@@ -496,8 +516,8 @@ def build_workflow_hook_payload(
             [
                 "",
                 "【自治边界通知】",
-                f"1. 前置步骤已由 Daemon 自治执行完毕，当前停在人工门禁 `{gate_step}`。",
-                f"2. 请结合 `collie-wf render-steps {run_id}` 向用户发送拍板确认卡；用户拍板后执行 `collie-wf gate-decide {run_id} {gate_step} --choice ... --no-notify` 即可交回 Daemon 继续自治推进。",
+                f"1. 前置步骤已由 Daemon 自治执行完毕，当前停在人工门禁 `{gate_step}`（gen={gate_gen}）。",
+                f"2. 请结合 `collie-wf render-steps {run_id}` 向用户发送拍板确认卡；用户拍板后执行 `collie-wf gate-decide {run_id} {gate_step} --choice ... --expected-generation {gate_gen} --no-notify` 即可交回 Daemon 继续自治推进。",
             ]
         )
     elif action == "step_failed":

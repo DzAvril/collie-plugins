@@ -1193,20 +1193,54 @@ class TestWorkflowHttpServer(unittest.TestCase):
                 f"n{db_file}",
                 "f6",
                 "tIPv4",
+                "n127.0.0.1:7788",
+                "TST=LISTEN",
+                "TQR=0",
+                "TQS=0",
+                "f7",
+                "tIPv4",
+                "n127.0.0.1:54321->127.0.0.1:17810",
+                "TST=ESTABLISHED",
+                "TQR=0",
+                "TQS=0",
+            ]
+        )
+        # Missing TST=LISTEN (e.g. only old non-field '(LISTEN)' text without T state) MUST fail closed
+        fake_n_only_lsof_out = "\n".join(
+            [
+                "p4242",
+                "ftxt",
+                "tREG",
+                f"n{fake_collie_bin}",
+                "f5",
+                "tREG",
+                f"n{db_file}",
+                "f6",
+                "tIPv4",
                 "n127.0.0.1:7788 (LISTEN)",
                 "f7",
                 "tIPv4",
                 "n127.0.0.1:54321->127.0.0.1:17810",
             ]
         )
-        bad_lsof_out = "p4242\nf7\ntIPv4\nn127.0.0.1:99999->127.0.0.1:17810\n"
+        bad_lsof_out = "p4242\nf7\ntIPv4\nn127.0.0.1:99999->127.0.0.1:17810\nTST=ESTABLISHED\n"
 
         with mock.patch.object(proxy_guard, "_binaries", return_value=[fake_collie_bin.stat()]), mock.patch.object(
             _subprocess,
             "run",
             return_value=_subprocess.CompletedProcess(["lsof"], 0, stdout=good_lsof_out, stderr=""),
-        ):
+        ) as run_mock:
             self.assertTrue(proxy_guard._trusted_hub_darwin(self.paths.collie_dir, fake_conn))
+            called_argv = run_mock.call_args[0][0]
+            self.assertIn("-F", called_argv)
+            self.assertIn("fntT", called_argv)
+
+        with mock.patch.object(proxy_guard, "_binaries", return_value=[fake_collie_bin.stat()]), mock.patch.object(
+            _subprocess,
+            "run",
+            return_value=_subprocess.CompletedProcess(["lsof"], 0, stdout=fake_n_only_lsof_out, stderr=""),
+        ):
+            self.assertFalse(proxy_guard._trusted_hub_darwin(self.paths.collie_dir, fake_conn))
 
         with mock.patch.object(proxy_guard, "_binaries", return_value=[fake_collie_bin.stat()]), mock.patch.object(
             _subprocess,
@@ -1641,6 +1675,242 @@ class TestDaemonServiceLifecycle(unittest.TestCase):
         self.assertEqual(rc2, 3)
         self.assertEqual(payload2["state"], "stopped")
         self.assertNotIn("web_url", payload2)
+
+    def test_http_gate_decide_rejects_stale_expected_generation_with_409(self) -> None:
+        from workflow_runner.server import RequestError
+
+        app = WorkflowApp(paths=self.paths, hook_notifier=lambda *a, **kw: {"dispatched": True})
+        eng = WorkflowEngine(paths=self.paths, config=load_config(self.paths))
+        rid = eng.start("service-health-audit", {"service_name": "http-gen.svc"})["run_id"]
+        for sid in ("topo_audit", "traffic_host_audit", "risk_synthesis"):
+            cid = eng.step_start(rid, sid, worker="w")["claim_id"]
+            eng.step_done(rid, sid, summary="ok", claim_id=cid)
+
+        # Reopen upstream -> delivery_gate moves to generation=1
+        eng.reopen(rid, "risk_synthesis", reason="new evidence")
+        cid2 = eng.step_start(rid, "risk_synthesis", worker="w2")["claim_id"]
+        eng.step_done(rid, "risk_synthesis", summary="ok2", claim_id=cid2)
+
+        with self.assertRaises(RequestError) as cm:
+            app.gate_decide(
+                rid,
+                "delivery_gate",
+                {"choice": "中止不归档", "expected_generation": 0, "request_id": "stale-req"},
+            )
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(cm.exception.code, "conflict")
+
+        ok = app.gate_decide(
+            rid,
+            "delivery_gate",
+            {"choice": "中止不归档", "expected_generation": 1, "request_id": "fresh-req"},
+        )
+        self.assertTrue(ok["ok"])
+        self.assertEqual(ok["result"]["generation"], 1)
+
+    def test_p1_11_get_workflow_single_read_etag_spec_consistency_and_id_check(self) -> None:
+        from workflow_runner import server as server_mod
+        from workflow_runner.server import RequestError
+
+        app = WorkflowApp(paths=self.paths)
+        wf_path = self.paths.workflows_dir / "race-wf.yaml"
+        v1_yaml = (
+            "id: race-wf\n"
+            "name: Version One\n"
+            "version: '1.0.0'\n"
+            "steps:\n"
+            "  - id: s1\n"
+            "    type: agent\n"
+            "    prompt: 'v1'\n"
+        )
+        v2_yaml = (
+            "id: race-wf\n"
+            "name: Version Two\n"
+            "version: '2.0.0'\n"
+            "steps:\n"
+            "  - id: s1\n"
+            "    type: agent\n"
+            "    prompt: 'v2'\n"
+        )
+        wf_path.write_text(v1_yaml, encoding="utf-8")
+
+        orig_resolve = server_mod._resolve_managed_workflow
+
+        def _swap_during_resolve(wf_dir, wf_ref, cfg):
+            res = orig_resolve(wf_dir, wf_ref, cfg)
+            # Simulate concurrent write replacing file content right after discovery
+            wf_path.write_text(v2_yaml, encoding="utf-8")
+            return res
+
+        with mock.patch.object(server_mod, "_resolve_managed_workflow", side_effect=_swap_during_resolve):
+            got = app.get_workflow("race-wf")
+        # YAML, ETag, spec, and DAG MUST all come from v2 (never old v1 spec + new v2 ETag!)
+        self.assertEqual(got["spec"]["name"], "Version Two")
+        self.assertEqual(got["spec"]["version"], "2.0.0")
+        self.assertEqual(got["yaml"], v2_yaml)
+        self.assertEqual(got["etag"], server_mod._content_etag(v2_yaml))
+
+        # Concurrent ID replacement inside the file MUST NOT return another workflow under requested ID
+        def _rename_during_resolve(wf_dir, wf_ref, cfg):
+            res = orig_resolve(wf_dir, wf_ref, cfg)
+            wf_path.write_text(v2_yaml.replace("id: race-wf", "id: other-wf"), encoding="utf-8")
+            return res
+
+        with mock.patch.object(server_mod, "_resolve_managed_workflow", side_effect=_rename_during_resolve):
+            with self.assertRaises(RequestError) as cm:
+                app.get_workflow("race-wf")
+            self.assertEqual(cm.exception.status, 404)
+
+    def test_p1_12_approve_draft_validates_inputs_before_promote_and_reports_start_failure(self) -> None:
+        from workflow_runner.server import RequestError
+
+        app = WorkflowApp(paths=self.paths, hook_notifier=lambda *a, **kw: {"dispatched": False})
+        draft_yaml = (
+            "id: int-input-wf\n"
+            "name: Int Input WF\n"
+            "version: '1.0.0'\n"
+            "inputs:\n"
+            "  count:\n"
+            "    type: integer\n"
+            "    required: true\n"
+            "steps:\n"
+            "  - id: s1\n"
+            "    type: agent\n"
+            "    prompt: 'count={{ inputs.count }}'\n"
+        )
+        app.create_draft({"id": "int-input-wf", "yaml": draft_yaml})
+        draft_file = self.paths.drafts_dir / "int-input-wf.yaml"
+        active_file = self.paths.workflows_dir / "int-input-wf.yaml"
+        self.assertTrue(draft_file.exists())
+        self.assertFalse(active_file.exists())
+
+        # Missing required integer input -> 400 BEFORE promoting or deleting draft!
+        with self.assertRaises(RequestError) as cm:
+            app.approve_draft("int-input-wf", {"start_after": True, "inputs": {}})
+        self.assertEqual(cm.exception.status, 400)
+        self.assertTrue(draft_file.exists(), "draft MUST remain intact when input pre-validation fails")
+        self.assertFalse(active_file.exists(), "active workflow MUST NOT be promoted on invalid start inputs")
+
+        # Post-promotion start failure MUST report explicit approved=True & start_failed=True
+        with mock.patch.object(app, "start_run", side_effect=RuntimeError("simulated sqlite disk full")):
+            res = app.approve_draft("int-input-wf", {"start_after": True, "inputs": {"count": 3}})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["approved"])
+        self.assertTrue(res["start_failed"])
+        self.assertIn("simulated sqlite disk full", res["start_error"])
+        self.assertTrue(active_file.exists())
+        self.assertFalse(draft_file.exists())
+
+    def test_p1_14_http_gate_preview_endpoint_and_generation_conflict(self) -> None:
+        from workflow_runner.server import RequestError
+
+        app = WorkflowApp(paths=self.paths, hook_notifier=lambda *a, **kw: {"dispatched": False})
+        eng = WorkflowEngine(paths=self.paths, config=load_config(self.paths))
+        rid = eng.start("service-health-audit", {"service_name": "pv.svc"})["run_id"]
+        for sid in ("topo_audit", "traffic_host_audit", "risk_synthesis"):
+            cid = eng.step_start(rid, sid, worker="w")["claim_id"]
+            eng.step_done(rid, sid, summary="ok", claim_id=cid)
+
+        data = app.gate_preview(
+            rid,
+            "delivery_gate",
+            {"choice": "仅本地归档报告", "expected_generation": 0},
+        )
+        self.assertTrue(data["ok"])
+        self.assertEqual([s["id"] for s in data["preview"]["will_run"]], ["archive_deliver"])
+        self.assertEqual(data["preview"]["generation"], 0)
+
+        with self.assertRaises(RequestError) as cm:
+            app.gate_preview(
+                rid,
+                "delivery_gate",
+                {"choice": "仅本地归档报告", "expected_generation": 9},
+            )
+        self.assertEqual(cm.exception.status, 409)
+
+    def test_p1_18_proxy_guard_accepts_collie_bin_dir_and_rejects_writable(self) -> None:
+        custom_dir = self.tmp / "custom-collie-bin"
+        custom_dir.mkdir(mode=0o755)
+        custom_bin = custom_dir / "collie"
+        custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        custom_bin.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {"COLLIE_BIN_DIR": str(custom_dir)}):
+            bins = proxy_guard._binaries(self.paths.collie_dir)
+        self.assertTrue(any(os.path.samestat(b, custom_bin.stat()) for b in bins))
+
+        # World-writable binary MUST be rejected even when pointed to by COLLIE_BIN_DIR
+        custom_bin.chmod(0o777)
+        with mock.patch.dict(os.environ, {"COLLIE_BIN_DIR": str(custom_dir)}):
+            bins_unsafe = proxy_guard._binaries(self.paths.collie_dir)
+        self.assertFalse(any(os.path.samestat(b, custom_bin.stat()) for b in bins_unsafe))
+
+    def test_p1_2_http_gate_preview_forwards_note_and_p1_3_start_run_expected_etag_prevents_overwrite_race(self) -> None:
+        from workflow_runner.server import RequestError
+
+        app = WorkflowApp(paths=self.paths, hook_notifier=lambda *a, **kw: {"dispatched": False})
+
+        # Part A (P1-3): Client A saves v1 -> gets etag_v1; Client B concurrently overwrites to v2;
+        # Client A's start_run carrying expected_etag=etag_v1 MUST fail with 409 etag_mismatch!
+        v1_yaml = (
+            "id: etag-launch-wf\n"
+            "name: ETag Launch v1\n"
+            "version: '1.0.0'\n"
+            "execution_mode: router_managed\n"
+            "steps:\n"
+            "  - id: s1\n"
+            "    type: shell\n"
+            "    safety: read_only\n"
+            "    command: 'echo from-v1'\n"
+        )
+        v2_yaml = v1_yaml.replace("ETag Launch v1", "ETag Launch v2").replace("echo from-v1", "echo from-v2")
+        created = app.create_workflow({"yaml": v1_yaml})
+        etag_v1 = created["etag"]
+
+        # Simulate Client B saving v2 between Client A's PUT and POST /api/runs
+        saved_v2 = app.save_workflow("etag-launch-wf", {"yaml": v2_yaml, "expected_etag": etag_v1})
+        etag_v2 = saved_v2["etag"]
+        self.assertNotEqual(etag_v1, etag_v2)
+
+        with self.assertRaises(RequestError) as cm_etag:
+            app.start_run({"workflow_id": "etag-launch-wf", "inputs": {}, "expected_etag": etag_v1})
+        self.assertEqual(cm_etag.exception.status, 409)
+        self.assertEqual(cm_etag.exception.code, "etag_mismatch")
+
+        # Starting with the matching etag_v2 succeeds and snapshots v2
+        started_v2 = app.start_run({"workflow_id": "etag-launch-wf", "inputs": {}, "expected_etag": etag_v2})
+        self.assertEqual(started_v2["run"]["workflow_snapshot"]["steps"][0]["command"], "echo from-v2")
+
+        # Part B (P1-2): HTTP gate_preview forwards `note` so note-dependent write steps are accurately reported
+        note_yaml = (
+            "id: http-note-preview\n"
+            "name: HTTP Note Preview\n"
+            "version: '1.0.0'\n"
+            "execution_mode: router_managed\n"
+            "steps:\n"
+            "  - id: g\n"
+            "    type: gate\n"
+            "    options:\n"
+            "      - label: 批准\n"
+            "        value: approve\n"
+            "      - label: 拒绝\n"
+            "        value: reject\n"
+            "  - id: note_write\n"
+            "    type: shell\n"
+            "    needs: [g]\n"
+            "    safety: local_write\n"
+            "    when: \"{{ steps.g.note != '' }}\"\n"
+            "    command: 'echo write'\n"
+        )
+        app.create_workflow({"yaml": note_yaml})
+        rid = app.start_run({"workflow_id": "http-note-preview", "inputs": {}})["started"]["run_id"]
+        pv_no_note = app.gate_preview(rid, "g", {"choice": "approve", "note": "", "expected_generation": 0})
+        self.assertEqual(pv_no_note["preview"]["will_run"], [])
+        self.assertFalse(pv_no_note["preview"]["has_write"])
+
+        pv_with_note = app.gate_preview(rid, "g", {"choice": "approve", "note": "approved-reason", "expected_generation": 0})
+        self.assertEqual([s["id"] for s in pv_with_note["preview"]["will_run"]], ["note_write"])
+        self.assertTrue(pv_with_note["preview"]["has_write"])
 
 
 if __name__ == "__main__":

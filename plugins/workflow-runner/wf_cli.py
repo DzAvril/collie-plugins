@@ -42,7 +42,7 @@ from workflow_runner.drafts import (
     patch_draft,
     reject_draft,
 )
-from workflow_runner.engine import EngineError, WorkflowEngine
+from workflow_runner.engine import EngineConflictError, EngineError, WorkflowEngine
 from workflow_runner.engines import discover_engines
 from workflow_runner.executor import reconcile_cancelled_worker_stops, stop_cancelled_workers, stop_workers
 from workflow_runner.expressions import ExpressionError
@@ -640,6 +640,7 @@ def _cmd_gate_decide(args: argparse.Namespace) -> int:
         choice=args.choice,
         note=args.note,
         request_id=args.request_id,
+        expected_generation=args.expected_generation,
     )
     if result.get("idempotent_replay"):
         hook: Dict[str, Any] = {
@@ -756,6 +757,61 @@ def _cmd_resume(args: argparse.Namespace) -> int:
 
 def _cmd_cancel(args: argparse.Namespace) -> int:
     engine = _build_cli_engine(args)
+    daemon_resp = None
+    try:
+        import service as _service
+
+        daemon_resp = _service.request_daemon_cancel(
+            engine.paths, args.run_id, reason=args.reason
+        )
+    except Exception:
+        daemon_resp = None
+
+    if daemon_resp is not None:
+        status_code, data = daemon_resp
+        if status_code == 200 and data.get("ok") and isinstance(data.get("result"), dict):
+            result = dict(data["result"])
+            workers_to_stop = list(result.get("stopped_workers") or [])
+            if args.json:
+                _emit_json(result)
+            else:
+                print(f"Run cancelled: {result['run_id']}")
+                if workers_to_stop:
+                    print(f"Stopped workers: {', '.join(workers_to_stop)}")
+            return 0
+        if data.get("outcome") == "unknown" or status_code >= 500:
+            # Request was already transmitted to a live daemon, but receipt was lost/timed out.
+            # Read-only inspect the Run status first before deciding whether local fallback is needed.
+            try:
+                cur_status = engine.get_status(args.run_id, readonly=True)
+            except EngineError:
+                cur_status = None
+            if cur_status is not None:
+                st_val = str(cur_status.get("status") or "")
+                if st_val == "cancelled":
+                    reconciled = {
+                        "run_id": args.run_id,
+                        "status": "cancelled",
+                        "stopped_workers": [],
+                        "reconciled_after_lost_receipt": True,
+                        "daemon_notice": str(data.get("error") or ""),
+                    }
+                    if args.json:
+                        _emit_json(reconciled)
+                    else:
+                        print(f"Run cancelled: {args.run_id} (reconciled after daemon receipt loss)")
+                    return 0
+                if st_val in ("completed", "failed"):
+                    raise EngineConflictError(
+                        f"Run {args.run_id} 已处于终态 {st_val}，无法取消"
+                    )
+        else:
+            err_msg = str(data.get("error") or f"daemon cancel failed (HTTP {status_code})")
+            if status_code == 409:
+                raise EngineConflictError(err_msg)
+            if 400 <= status_code < 500:
+                raise EngineError(err_msg)
+
     result = engine.cancel(args.run_id, reason=args.reason)
     workers_to_stop = list(result.get("stopped_workers") or [])
     pending_reap = list(result.get("pending_reap_workers") or [])
@@ -1168,6 +1224,32 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if not cli_ok:
         ok = False
 
+    from workflow_runner.executor import probe_collie_spawn_capabilities, resolve_collie_bin
+
+    collie_bin_path = resolve_collie_bin(paths)
+    spawn_caps = probe_collie_spawn_capabilities(collie_bin_path)
+    no_wake_supported = bool(spawn_caps.get("no_turn_end_wake"))
+    silent_supported = bool(spawn_caps.get("oneshot") and no_wake_supported)
+    probed_missing_no_wake = bool(spawn_caps.get("probed") and not no_wake_supported)
+    checks.append(
+        {
+            "name": "collie_spawn_silent_flags",
+            "ok": not probed_missing_no_wake,
+            "supported": silent_supported,
+            "probed": bool(spawn_caps.get("probed")),
+            "detail": (
+                f"silent autonomous dispatch supported (--oneshot --no-turn-end-wake via {collie_bin_path})"
+                if silent_supported
+                else (
+                    f"silent autonomous agent dispatch requires --no-turn-end-wake (missing in {collie_bin_path}; "
+                    "upgrade to Collie >= 0.5.1 or use execution_mode: router_managed)"
+                )
+            ),
+        }
+    )
+    if probed_missing_no_wake:
+        ok = False
+
     payload = {"ok": ok, "version": __version__, "checks": checks}
     if args.json:
         _emit_json(payload)
@@ -1276,6 +1358,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_gd.add_argument("--choice", required=True, help="选中的门禁选项")
     p_gd.add_argument("--note", help="补充说明")
     p_gd.add_argument("--request-id", help="可选：幂等请求 ID")
+    p_gd.add_argument(
+        "--expected-generation",
+        "--generation",
+        dest="expected_generation",
+        type=int,
+        default=None,
+        help="可选：期望门禁代际号（不匹配时返回冲突，防止旧上下文误批新证据）",
+    )
     p_gd.add_argument("--no-notify", action="store_true", help="不唤醒 Collie Router（仅写本地状态库）")
     p_gd.add_argument("--json", action="store_true", help="输出 JSON")
     p_gd.set_defaults(func=_cmd_gate_decide)

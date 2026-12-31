@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -333,32 +334,90 @@ def parse_stdout_json(stdout: str) -> Any:
     raise ValueError("无法从 stdout 解析合法 JSON")
 
 
-def _terminate_process_group(proc: subprocess.Popen[Any], grace_sec: float = 0.5) -> None:
-    if proc.poll() is not None:
-        return
+class _LocalExecCancelledError(RuntimeError):
+    """Raised when a local shell/HTTP step is cancelled at the launch/connect boundary."""
+
+
+def _pgid_has_alive_members(pgid: int) -> bool:
+    """Return True if any process still belongs to POSIX process group `pgid`."""
+    if pgid <= 0:
+        return False
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.terminate()
-        except OSError:
-            return
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any], grace_sec: float = 0.5) -> bool:
+    """Terminate an entire `start_new_session=True` process group and confirm all members exit.
+
+    Unlike checking only `proc.poll()` / `proc.wait()`, this keeps signalling and polling the
+    process group even after the session leader exits so backgrounded child jobs in the same
+    PGID cannot survive cancellation or timeout.
+    """
+    pgid = int(proc.pid)
+    # Reap leader if it already exited so zombies do not falsely appear as live PGID members.
+    proc.poll()
+    if proc.returncode is not None and not _pgid_has_alive_members(pgid):
+        return True
+
     try:
-        proc.wait(timeout=grace_sec)
-        return
-    except subprocess.TimeoutExpired:
-        pass
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    except (PermissionError, OSError):
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    grace_deadline = time.monotonic() + max(0.05, float(grace_sec))
+    while True:
+        proc.poll()
+        if proc.returncode is not None and not _pgid_has_alive_members(pgid):
+            return True
+        remaining = grace_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
+
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:
-        pass
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    except (PermissionError, OSError):
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    kill_deadline = time.monotonic() + 1.0
+    while True:
+        proc.poll()
+        if proc.returncode is not None and not _pgid_has_alive_members(pgid):
+            return True
+        remaining = kill_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.02, remaining))
+
+    proc.poll()
+    return proc.returncode is not None and not _pgid_has_alive_members(pgid)
 
 
 @dataclass
@@ -369,6 +428,8 @@ class StepExecOutcome:
     error: str = ""
     exit_code: Optional[int] = None
     timed_out: bool = False
+    process_group_cleared: bool = True
+    pgid: Optional[int] = None
 
 
 _PLUGIN_INTERNAL_ENV_KEYS = (
@@ -500,6 +561,9 @@ def execute_shell_step(
     env: Optional[Mapping[str, str]] = None,
     on_spawn: Optional[Callable[[subprocess.Popen[Any]], None]] = None,
     on_exit: Optional[Callable[[], None]] = None,
+    launch_guard: Optional[
+        Callable[[Callable[[], subprocess.Popen[bytes]]], Optional[subprocess.Popen[bytes]]]
+    ] = None,
 ) -> StepExecOutcome:
     """Execute a deterministic zero-Token shell step and persist stdout/stderr logs."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -526,10 +590,8 @@ def execute_shell_step(
     stderr_log = artifact_dir / "stderr.log"
     sub_env = build_shell_env(env)
 
-    proc: Optional[subprocess.Popen[bytes]] = None
-    timed_out = False
-    try:
-        proc = subprocess.Popen(
+    def _spawn() -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
             popen_target,
             shell=use_shell,
             cwd=run_cwd,
@@ -538,13 +600,24 @@ def execute_shell_step(
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+
+    proc: Optional[subprocess.Popen[bytes]] = None
+    timed_out = False
+    pg_cleared = True
+    try:
+        if launch_guard is not None:
+            proc = launch_guard(_spawn)
+            if proc is None:
+                return StepExecOutcome(ok=False, error="Shell 步骤在启动前已取消")
+        else:
+            proc = _spawn()
         if on_spawn is not None:
             on_spawn(proc)
         try:
             raw_out, raw_err = proc.communicate(timeout=eff_timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            _terminate_process_group(proc)
+            pg_cleared = _terminate_process_group(proc)
             try:
                 raw_out, raw_err = proc.communicate(timeout=1.0)
             except subprocess.TimeoutExpired:
@@ -565,11 +638,14 @@ def execute_shell_step(
 
     rc = int(proc.returncode) if proc is not None and proc.returncode is not None else -1
     if timed_out:
+        pg_note = "已终止进程组" if pg_cleared else "进程组仍在清理中"
         return StepExecOutcome(
             ok=False,
             exit_code=rc,
             timed_out=True,
-            error=f"Shell 执行超时 ({int(eff_timeout)}s)，已终止进程组",
+            process_group_cleared=bool(pg_cleared),
+            pgid=int(proc.pid) if proc is not None else None,
+            error=f"Shell 执行超时 ({int(eff_timeout)}s)，{pg_note}",
         )
 
     if rc not in allowed:
@@ -630,6 +706,8 @@ def execute_http_step(
     parse_json: bool = True,
     timeout_sec: Optional[int] = None,
     artifact_dir: Path,
+    before_connect: Optional[Callable[[Any], None]] = None,
+    before_send: Optional[Callable[[Any, bool], None]] = None,
 ) -> StepExecOutcome:
     """Execute a zero-Token HTTP step with no-redirect enforcement and secret header redaction."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -653,6 +731,51 @@ def execute_http_step(
             data_bytes = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
     handlers: List[Any] = [_HttpNoRedirectHandler()]
+    if before_connect is not None or before_send is not None:
+        _connect_cb = before_connect
+        _send_cb = before_send
+
+        class _GuardedHTTPConnection(http.client.HTTPConnection):
+            def connect(self) -> None:
+                self._send_boundary_crossed = False
+                if _connect_cb is not None:
+                    _connect_cb(self)
+                super().connect()
+                if _send_cb is not None:
+                    _send_cb(self, False)
+
+            def send(self, data: Any) -> None:
+                if not getattr(self, "_send_boundary_crossed", False):
+                    if _send_cb is not None:
+                        _send_cb(self, True)
+                    self._send_boundary_crossed = True
+                super().send(data)
+
+        class _GuardedHTTPSConnection(http.client.HTTPSConnection):
+            def connect(self) -> None:
+                self._send_boundary_crossed = False
+                if _connect_cb is not None:
+                    _connect_cb(self)
+                super().connect()
+                if _send_cb is not None:
+                    _send_cb(self, False)
+
+            def send(self, data: Any) -> None:
+                if not getattr(self, "_send_boundary_crossed", False):
+                    if _send_cb is not None:
+                        _send_cb(self, True)
+                    self._send_boundary_crossed = True
+                super().send(data)
+
+        class _GuardedHTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, req_obj: Any) -> Any:
+                return self.do_open(_GuardedHTTPConnection, req_obj)
+
+        class _GuardedHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, req_obj: Any) -> Any:
+                return self.do_open(_GuardedHTTPSConnection, req_obj, context=self._context)
+
+        handlers.extend([_GuardedHTTPHandler(), _GuardedHTTPSHandler()])
     if _is_loopback_url(url):
         handlers.insert(0, urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
@@ -676,6 +799,8 @@ def execute_http_step(
             status_code = int(resp.status)
             resp_headers = {k: v for k, v in resp.headers.items()}
             resp_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)[:_MAX_HTTP_RESPONSE_BYTES]
+    except _LocalExecCancelledError as exc:
+        return StepExecOutcome(ok=False, error=str(exc))
     except _HttpRedirectBlockedError as exc:
         req_err = str(exc)
     except urllib.error.HTTPError as exc:
@@ -786,6 +911,70 @@ def build_agent_settlement_prompt(
     return "\n".join(lines) + "\n"
 
 
+_SPAWN_CAPS_CACHE: Dict[Tuple[str, int, int, int], Dict[str, bool]] = {}
+_SPAWN_CAPS_LOCK = threading.Lock()
+_UNKNOWN_SPAWN_FLAG_RE = re.compile(
+    r"(?:flag provided but not defined|unknown flag|unrecognized option)[^\n]*?(oneshot|no-turn-end-wake)",
+    re.I,
+)
+
+
+def probe_collie_spawn_capabilities(collie_bin: str) -> Dict[str, bool]:
+    """Detect whether the installed `collie spawn` supports `--oneshot` and `--no-turn-end-wake`.
+
+    Caches per resolved binary identity `(path, st_dev, st_ino, st_mtime_ns)` so `collie spawn --help`
+    is inspected at most once per installed Collie build.
+    """
+    raw = str(collie_bin or "").strip()
+    if not raw:
+        return {"probed": False, "oneshot": True, "no_turn_end_wake": True}
+    resolved: Optional[str] = None
+    if os.path.sep in raw or (os.path.altsep and os.path.altsep in raw):
+        p = Path(raw).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            resolved = str(p.resolve())
+    else:
+        found = shutil.which(raw)
+        if found:
+            resolved = str(Path(found).resolve())
+    if not resolved:
+        return {"probed": False, "oneshot": True, "no_turn_end_wake": True}
+
+    try:
+        st = os.stat(resolved)
+        cache_key = (resolved, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns))
+    except OSError:
+        return {"probed": False, "oneshot": True, "no_turn_end_wake": True}
+
+    with _SPAWN_CAPS_LOCK:
+        cached = _SPAWN_CAPS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+    try:
+        proc = subprocess.run(
+            [resolved, "spawn", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        has_oneshot = bool(re.search(r"(?:^|[\s,])--?oneshot(?:\b|$)", help_text, re.M))
+        has_no_wake = bool(re.search(r"(?:^|[\s,])--?no-turn-end-wake(?:\b|$)", help_text, re.M))
+        caps = {
+            "probed": True,
+            "oneshot": has_oneshot,
+            "no_turn_end_wake": has_no_wake,
+        }
+    except (OSError, subprocess.SubprocessError):
+        caps = {"probed": False, "oneshot": True, "no_turn_end_wake": True}
+
+    with _SPAWN_CAPS_LOCK:
+        _SPAWN_CAPS_CACHE[cache_key] = dict(caps)
+    return caps
+
+
 def build_collie_spawn_argv(
     *,
     collie_bin: str,
@@ -796,8 +985,10 @@ def build_collie_spawn_argv(
     cwd: Optional[str] = None,
     machine: Optional[str] = None,
     topic: Optional[str] = None,
+    oneshot: bool = True,
+    no_turn_end_wake: bool = True,
 ) -> List[str]:
-    """Construct `collie spawn` CLI arguments with `--oneshot --no-turn-end-wake` enforced."""
+    """Construct `collie spawn` CLI arguments with optional `--oneshot` / `--no-turn-end-wake` flags."""
     argv: List[str] = [collie_bin, "spawn", "--name", worker_name]
     if worker_kind and str(worker_kind).strip():
         argv.extend(["--kind", str(worker_kind).strip()])
@@ -811,7 +1002,10 @@ def build_collie_spawn_argv(
         argv.extend(["--machine", str(machine).strip()])
     if topic and str(topic).strip():
         argv.extend(["--topic", str(topic).strip()])
-    argv.extend(["--oneshot", "--no-turn-end-wake"])
+    if oneshot:
+        argv.append("--oneshot")
+    if no_turn_end_wake:
+        argv.append("--no-turn-end-wake")
     return argv
 
 
@@ -1849,12 +2043,15 @@ class WorkflowDispatcher:
         collie_wf_bin: Optional[str] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
         monotonic_fn: Optional[Callable[[], float]] = None,
+        max_notify_retries: int = 5,
+        spawn_capabilities_fn: Optional[Callable[[str], Mapping[str, bool]]] = None,
     ):
         self.paths = paths or resolve_paths()
         self.tick_interval_sec = max(0.05, float(tick_interval_sec))
         self.reap_interval_sec = max(0.0, float(reap_interval_sec))
         self.reap_min_age_sec = max(0.0, float(reap_min_age_sec))
         self.max_workers = max(1, int(max_workers))
+        self.max_notify_retries = max(1, int(max_notify_retries))
         self.enable_dispatch = bool(enable_dispatch)
         self.cli_runner: CliRunner = cli_runner or _default_cli_runner
         self.hook_notifier = hook_notifier or notify_router
@@ -1862,6 +2059,7 @@ class WorkflowDispatcher:
         self.collie_wf_bin = collie_wf_bin or resolve_collie_wf_bin(self.paths)
         self._now_fn = now_fn
         self._monotonic_fn: Callable[[], float] = monotonic_fn or time.monotonic
+        self._spawn_capabilities_fn = spawn_capabilities_fn or probe_collie_spawn_capabilities
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1869,10 +2067,14 @@ class WorkflowDispatcher:
         self._thread: Optional[threading.Thread] = None
         self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="wf-exec")
         self._inflight: Dict[Tuple[str, str], Future[Any]] = {}
-        self._active_procs: Dict[Tuple[str, str], subprocess.Popen[Any]] = {}
+        self._active_procs: Dict[Tuple[str, str, str], subprocess.Popen[Any]] = {}
+        self._reaping_shell_procs: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._local_exec_claims: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self._liveness: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self._recorded_identities: Set[Tuple[str, str, str]] = set()
         self._notified_keys: Set[str] = set()
+        self._exhausted_notify_keys: Set[str] = set()
+        self._pending_notifications: Dict[str, Dict[str, Any]] = {}
         self._last_reap_monotonic: float = 0.0
         # High-water mark on run_events.event_id at dispatcher startup so pre-existing
         # historical runs (completed / failed / cancelled / waiting_gate) NEVER replay webhooks.
@@ -1913,10 +2115,22 @@ class WorkflowDispatcher:
     def stop(self, timeout: float = 3.0) -> None:
         self._stop_event.set()
         self._wake_event.set()
-        # Terminate any active shell subprocesses cleanly on shutdown
+        # Cancel queued local executions and terminate any active shell subprocesses cleanly on shutdown
+        futs_to_cancel: List[Future[Any]] = []
         with self._lock:
+            for entry in self._local_exec_claims.values():
+                entry["cancel_requested"] = True
+                fut = entry.get("future")
+                if fut is not None:
+                    futs_to_cancel.append(fut)
             procs = list(self._active_procs.values())
+            for entry in self._local_exec_claims.values():
+                proc = entry.get("proc")
+                if proc is not None and proc not in procs:
+                    procs.append(proc)
             t = self._thread
+        for fut in futs_to_cancel:
+            fut.cancel()
         for p in procs:
             _terminate_process_group(p)
         if t is not None and t.is_alive():
@@ -1943,25 +2157,227 @@ class WorkflowDispatcher:
             self._wake_event.wait(timeout=self.tick_interval_sec)
             self._wake_event.clear()
 
+    @staticmethod
+    def _close_http_conn_safely(conn: Any) -> None:
+        if conn is None:
+            return
+        try:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(2)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
     def stop_run_executions(
         self,
         run_id: str,
         worker_names: Sequence[str] = (),
         *,
         pending_reap_workers: Sequence[Mapping[str, Any]] = (),
+        drain_timeout_sec: float = 1.0,
     ) -> List[Dict[str, Any]]:
-        """Terminate in-flight shell subprocesses and safely stop agent workers of `run_id`."""
+        """Invalidate queued shell/HTTP tasks, terminate active subprocesses, and stop agent workers of `run_id`.
+
+        Coordinates via per-claim `boundary_lock` so:
+        - if cancel arrives before `Popen` / HTTP `connect()`, the side effect is blocked completely;
+        - if execution already crossed the launch boundary, cancel kills/closes it, waits briefly for
+          drain, and returns explicit `draining` status while DB `local_exec_claims` remains tracked
+          until the worker thread's `finally` confirms stop.
+        """
+        procs: List[subprocess.Popen[Any]] = []
+        http_conns: List[Any] = []
+        futs_to_cancel: List[Future[Any]] = []
+        in_flight_entries: List[Tuple[Tuple[str, str, str], Dict[str, Any]]] = []
         with self._lock:
-            procs = [p for (rid, _sid), p in self._active_procs.items() if rid == run_id]
+            matched_entries = [
+                (ck, entry)
+                for ck, entry in self._local_exec_claims.items()
+                if ck[0] == run_id
+            ]
+            for (rid, _sid), fut in list(self._inflight.items()):
+                if rid == run_id and fut not in futs_to_cancel:
+                    futs_to_cancel.append(fut)
+            for (rid, _sid, _cid), proc in self._active_procs.items():
+                if rid == run_id and proc not in procs:
+                    procs.append(proc)
+            for (rid, _sid, _cid), rinfo in self._reaping_shell_procs.items():
+                rproc = rinfo.get("proc")
+                if rid == run_id and rproc is not None and rproc not in procs:
+                    procs.append(rproc)
+
+        for ck, entry in matched_entries:
+            b_lock = entry.get("boundary_lock")
+            if b_lock is not None:
+                b_lock.acquire()
+            try:
+                with self._lock:
+                    entry["cancel_requested"] = True
+                    fut = entry.get("future")
+                    if fut is not None and fut not in futs_to_cancel:
+                        futs_to_cancel.append(fut)
+                    proc = entry.get("proc")
+                    if proc is not None and proc not in procs:
+                        procs.append(proc)
+                    hconn = entry.get("http_conn")
+                    if hconn is not None:
+                        http_conns.append(hconn)
+                    if entry.get("state") in ("connecting", "running", "sending") or proc is not None or hconn is not None:
+                        in_flight_entries.append((ck, entry))
+            finally:
+                if b_lock is not None:
+                    b_lock.release()
+
+        for fut in futs_to_cancel:
+            fut.cancel()
+        for hconn in http_conns:
+            self._close_http_conn_safely(hconn)
         for proc in procs:
             _terminate_process_group(proc)
-        return stop_cancelled_workers(
+
+        local_results: List[Dict[str, Any]] = []
+        wait_sec = max(0.0, float(drain_timeout_sec))
+        for (_rid, sid, cid), entry in in_flight_entries:
+            done_ev = entry.get("done_event")
+            drained = bool(done_ev.wait(timeout=wait_sec)) if isinstance(done_ev, threading.Event) else True
+            local_results.append(
+                {
+                    "worker": str(entry.get("worker_name") or f"{entry.get('step_type') or 'local'}-executor"),
+                    "step_id": sid,
+                    "claim_id": cid,
+                    "step_type": str(entry.get("step_type") or "local"),
+                    "stopped": drained,
+                    "draining": not drained,
+                    "status": "stopped" if drained else "draining",
+                }
+            )
+
+        worker_results = stop_cancelled_workers(
             worker_names,
             pending_reap_workers=pending_reap_workers,
             cli_runner=self.cli_runner,
             collie_bin=self.collie_bin,
             paths=self.paths,
         )
+        return worker_results + local_results
+
+    def _reconcile_cancelled_local_executions(self, engine: WorkflowEngine) -> int:
+        """Stop any daemon-hosted local shell/HTTP task whose DB claim was cancelled externally (e.g. via CLI)."""
+        with self._lock:
+            tracked_keys = [
+                ck
+                for ck in (set(self._local_exec_claims.keys()) | set(self._active_procs.keys()))
+                if ck not in self._reaping_shell_procs
+            ]
+        if not tracked_keys:
+            return 0
+        stopped = 0
+        for claim_key in tracked_keys:
+            rid, sid, cid = claim_key
+            if engine.is_step_claim_active(rid, sid, claim_id=cid):
+                continue
+            with self._lock:
+                entry = self._local_exec_claims.get(claim_key)
+            b_lock = entry.get("boundary_lock") if entry is not None else None
+            proc: Optional[subprocess.Popen[Any]] = None
+            hconn: Any = None
+            fut_to_cancel: Optional[Future[Any]] = None
+            if b_lock is not None:
+                b_lock.acquire()
+            try:
+                with self._lock:
+                    entry = self._local_exec_claims.get(claim_key)
+                    if entry is not None:
+                        entry["cancel_requested"] = True
+                        fut_to_cancel = entry.get("future")
+                        proc = entry.get("proc")
+                        hconn = entry.get("http_conn")
+                    if proc is None:
+                        proc = self._active_procs.get(claim_key)
+            finally:
+                if b_lock is not None:
+                    b_lock.release()
+            if fut_to_cancel is not None:
+                fut_to_cancel.cancel()
+            if hconn is not None:
+                self._close_http_conn_safely(hconn)
+                stopped += 1
+            if proc is not None:
+                _terminate_process_group(proc)
+                stopped += 1
+        return stopped
+
+    def _reap_lingering_shell_pgs(self, engine: WorkflowEngine) -> List[Dict[str, Any]]:
+        """Poll and finalize fenced shell process groups whose initial timeout cleanup was unconfirmed."""
+        finalized: List[Dict[str, Any]] = []
+        candidates = engine.list_reaping_shell_steps()
+        if not candidates:
+            return finalized
+        for cand in candidates:
+            rid = str(cand["run_id"])
+            sid = str(cand["step_id"])
+            cid = str(cand["claim_id"])
+            pgid = int(cand["pgid"])
+            run_status = str(cand.get("run_status") or "running")
+            claim_key = (rid, sid, cid)
+
+            with self._lock:
+                rinfo = self._reaping_shell_procs.get(claim_key)
+                proc = rinfo.get("proc") if isinstance(rinfo, Mapping) else self._active_procs.get(claim_key)
+
+            if proc is not None:
+                cleared = _terminate_process_group(proc, grace_sec=0.1)
+            else:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except (PermissionError, OSError):
+                    pass
+                cleared = not _pgid_has_alive_members(pgid)
+
+            if not cleared:
+                engine.record_step_reap_stop_error(
+                    rid,
+                    sid,
+                    claim_id=cid,
+                    error=f"Shell 进程组 pgid={pgid} 尚未确认退出，继续保留认领阻断重试/重开",
+                )
+                continue
+
+            with self._lock:
+                self._reaping_shell_procs.pop(claim_key, None)
+                self._active_procs.pop(claim_key, None)
+                self._local_exec_claims.pop(claim_key, None)
+            engine.finish_local_execution(rid, sid, claim_id=cid)
+            try:
+                if run_status == "cancelled":
+                    if engine.confirm_cancelled_worker_stopped(rid, sid, claim_id=cid):
+                        finalized.append(
+                            {
+                                "run_id": rid,
+                                "step_id": sid,
+                                "step_type": "shell",
+                                "pgid": pgid,
+                                "run_status": "cancelled",
+                            }
+                        )
+                else:
+                    res = engine.complete_reaped_step_timeout(rid, sid, claim_id=cid)
+                    finalized.append(res)
+            except (EngineConflictError, EngineError):
+                continue
+        return finalized
 
     def tick(
         self,
@@ -1970,13 +2386,18 @@ class WorkflowDispatcher:
         dispatch: Optional[bool] = None,
         notify_boundaries: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Run a single autonomous orchestration tick: timeouts, crash reap, optional dispatch & hooks."""
+        """Run a single autonomous orchestration tick: cancel sync, timeouts, crash reap, dispatch & hooks."""
         engine = self._engine()
         do_dispatch = self.enable_dispatch if dispatch is None else bool(dispatch)
         do_notify = self.enable_dispatch if notify_boundaries is None else bool(notify_boundaries)
 
+        # 0. Reconcile any local shell/HTTP tasks whose claim was cancelled externally (e.g. via CLI)
+        self._reconcile_cancelled_local_executions(engine)
+
+        # 0b. Reap any lingering shell process groups whose initial timeout cleanup was unconfirmed
+        enforced: List[Dict[str, Any]] = self._reap_lingering_shell_pgs(engine)
+
         # 1a. Overdue autonomous agent steps MUST be fenced & confirmed stopped before releasing claim
-        enforced: List[Dict[str, Any]] = []
         stopped_on_timeout: List[str] = []
         for ov in engine.list_overdue_autonomous_agent_steps():
             rid = str(ov["run_id"])
@@ -2112,9 +2533,24 @@ class WorkflowDispatcher:
             rid = str(item["run_id"])
             sid = str(item["step_id"])
             wname = item.get("worker_name")
+            procs_to_kill: List[subprocess.Popen[Any]] = []
+            futs_to_cancel: List[Future[Any]] = []
             with self._lock:
-                proc = self._active_procs.get((rid, sid))
-            if proc is not None:
+                for (prid, psid, _pcid), entry in self._local_exec_claims.items():
+                    if prid == rid and psid == sid:
+                        entry["cancel_requested"] = True
+                        fut = entry.get("future")
+                        if fut is not None:
+                            futs_to_cancel.append(fut)
+                        proc = entry.get("proc")
+                        if proc is not None:
+                            procs_to_kill.append(proc)
+                for (prid, psid, _pcid), proc in self._active_procs.items():
+                    if prid == rid and psid == sid and proc not in procs_to_kill:
+                        procs_to_kill.append(proc)
+            for fut in futs_to_cancel:
+                fut.cancel()
+            for proc in procs_to_kill:
                 _terminate_process_group(proc)
             if isinstance(wname, str) and wname.strip() and wname not in _INTERNAL_EXECUTOR_NAMES:
                 stop_workers(
@@ -2574,13 +3010,17 @@ class WorkflowDispatcher:
         step_id = str(ready_item["step_id"])
         step_type = str(ready_item.get("type") or "auto")
         gen = int(ready_item.get("generation") or 0)
-        next_att = int(ready_item.get("next_attempt") or (int(ready_item.get("attempt") or 0) + 1))
+        cur_attempt = int(ready_item.get("attempt") or 0)
+        next_att = int(ready_item.get("next_attempt") or (cur_attempt + 1))
 
         is_agent = False
+        is_local = False
         if step_type == "shell":
             worker_name = "shell-executor"
+            is_local = True
         elif step_type == "http":
             worker_name = "http-executor"
+            is_local = True
         elif is_agent_step_type(step_type):
             is_agent = True
             worker_name = build_worker_name(
@@ -2594,37 +3034,67 @@ class WorkflowDispatcher:
             return None
 
         try:
-            claimed = engine.step_start(run_id, step_id, worker=worker_name, track_spawn=is_agent)
+            claimed = engine.step_start(
+                run_id,
+                step_id,
+                worker=worker_name,
+                track_spawn=is_agent,
+                track_local_exec=is_local,
+                expected_generation=gen,
+                expected_attempt=cur_attempt,
+                include_execution_payload=True,
+            )
         except (EngineConflictError, EngineError):
             return None
 
         claim_id = str(claimed["claim_id"])
         artifact_path = str(claimed["artifact_path"])
+        exec_item = dict(claimed.get("execution_payload") or ready_item)
+        exec_step_type = str(exec_item.get("type") or step_type)
+        exec_topic = claimed.get("topic") if "topic" in claimed else topic
         key = (run_id, step_id)
+        claim_key = (run_id, step_id, claim_id)
 
         def _cleanup(_fut: Future[Any]) -> None:
             with self._lock:
                 if self._inflight.get(key) is _fut:
                     self._inflight.pop(key, None)
+                if _fut.cancelled():
+                    self._local_exec_claims.pop(claim_key, None)
             self.wakeup()
 
-        if step_type == "shell":
+        if is_local:
+            local_entry: Dict[str, Any] = {
+                "state": "queued",
+                "step_type": exec_step_type,
+                "worker_name": worker_name,
+                "cancel_requested": False,
+                "proc": None,
+                "http_conn": None,
+                "future": None,
+                "boundary_lock": threading.Lock(),
+                "done_event": threading.Event(),
+            }
+            with self._lock:
+                self._local_exec_claims[claim_key] = local_entry
+
+        if exec_step_type == "shell":
             fut = self._pool.submit(
                 self._run_shell_step,
                 run_id,
                 step_id,
                 claim_id,
                 artifact_path,
-                dict(ready_item),
+                exec_item,
             )
-        elif step_type == "http":
+        elif exec_step_type == "http":
             fut = self._pool.submit(
                 self._run_http_step,
                 run_id,
                 step_id,
                 claim_id,
                 artifact_path,
-                dict(ready_item),
+                exec_item,
             )
         else:
             fut = self._pool.submit(
@@ -2634,20 +3104,56 @@ class WorkflowDispatcher:
                 claim_id,
                 worker_name,
                 artifact_path,
-                dict(ready_item),
-                topic,
+                exec_item,
+                exec_topic,
             )
 
+        cancel_now = False
         with self._lock:
             self._inflight[key] = fut
+            if is_local and claim_key in self._local_exec_claims:
+                self._local_exec_claims[claim_key]["future"] = fut
+                if self._local_exec_claims[claim_key].get("cancel_requested"):
+                    cancel_now = True
+        if cancel_now:
+            fut.cancel()
         fut.add_done_callback(_cleanup)
         return {
             "run_id": run_id,
             "step_id": step_id,
-            "step_type": step_type,
+            "step_type": exec_step_type,
             "worker_name": worker_name,
             "claim_id": claim_id,
         }
+
+    def _begin_guarded_local_exec(
+        self,
+        eng: WorkflowEngine,
+        run_id: str,
+        step_id: str,
+        claim_id: str,
+    ) -> bool:
+        """Atomically verify claim & in-memory cancellation state before launching queued shell/HTTP work."""
+        claim_key = (run_id, step_id, claim_id)
+        with self._lock:
+            entry = self._local_exec_claims.get(claim_key)
+            if self._stop_event.is_set() or (entry is not None and entry.get("cancel_requested")):
+                return False
+        gate = eng.begin_local_execution(run_id, step_id, claim_id=claim_id)
+        if not gate.get("allowed"):
+            return False
+        with self._lock:
+            entry = self._local_exec_claims.get(claim_key)
+            if self._stop_event.is_set() or (entry is not None and entry.get("cancel_requested")):
+                aborted = True
+            else:
+                aborted = False
+                if entry is not None:
+                    entry["state"] = "guarded"
+        if aborted:
+            eng.finish_local_execution(run_id, step_id, claim_id=claim_id)
+            return False
+        return True
 
     def _run_shell_step(
         self,
@@ -2657,28 +3163,105 @@ class WorkflowDispatcher:
         artifact_path: str,
         item: Dict[str, Any],
     ) -> None:
-        key = (run_id, step_id)
+        claim_key = (run_id, step_id, claim_id)
+        eng = self._engine()
+        with self._lock:
+            entry = self._local_exec_claims.get(claim_key)
+        b_lock: Optional[threading.Lock] = entry.get("boundary_lock") if entry is not None else None
+        done_ev: Optional[threading.Event] = entry.get("done_event") if entry is not None else None
 
-        def _on_spawn(proc: subprocess.Popen[Any]) -> None:
+        if not self._begin_guarded_local_exec(eng, run_id, step_id, claim_id):
             with self._lock:
-                self._active_procs[key] = proc
+                self._local_exec_claims.pop(claim_key, None)
+            eng.finish_local_execution(run_id, step_id, claim_id=claim_id)
+            if done_ev is not None:
+                done_ev.set()
+            return
+
+        spawned_proc: Optional[subprocess.Popen[bytes]] = None
+        reap_pending = False
+
+        def _launch_guard(
+            popen_factory: Callable[[], subprocess.Popen[bytes]]
+        ) -> Optional[subprocess.Popen[bytes]]:
+            nonlocal spawned_proc
+            if b_lock is not None:
+                b_lock.acquire()
+            try:
+                with self._lock:
+                    cur_entry = self._local_exec_claims.get(claim_key)
+                    if self._stop_event.is_set() or (
+                        cur_entry is not None and cur_entry.get("cancel_requested")
+                    ):
+                        return None
+                if not eng.is_step_claim_active(run_id, step_id, claim_id=claim_id):
+                    return None
+                proc = popen_factory()
+                spawned_proc = proc
+                with self._lock:
+                    self._active_procs[claim_key] = proc
+                    cur_entry = self._local_exec_claims.get(claim_key)
+                    if cur_entry is not None:
+                        cur_entry["proc"] = proc
+                        cur_entry["state"] = "running"
+                return proc
+            finally:
+                if b_lock is not None:
+                    b_lock.release()
 
         def _on_exit() -> None:
             with self._lock:
-                self._active_procs.pop(key, None)
+                self._active_procs.pop(claim_key, None)
+                cur_entry = self._local_exec_claims.get(claim_key)
+                if cur_entry is not None:
+                    cur_entry["proc"] = None
 
-        outcome = execute_shell_step(
-            argv=item.get("argv"),
-            command=item.get("command"),
-            cwd=item.get("cwd"),
-            timeout_sec=item.get("timeout_sec"),
-            parse_json=bool(item.get("parse_json", False)),
-            allow_exit_codes=item.get("allow_exit_codes") or (0,),
-            artifact_dir=Path(artifact_path),
-            on_spawn=_on_spawn,
-            on_exit=_on_exit,
-        )
-        self._settle_local_step(run_id, step_id, claim_id, outcome)
+        try:
+            outcome = execute_shell_step(
+                argv=item.get("argv"),
+                command=item.get("command"),
+                cwd=item.get("cwd"),
+                timeout_sec=item.get("timeout_sec"),
+                parse_json=bool(item.get("parse_json", False)),
+                allow_exit_codes=item.get("allow_exit_codes") or (0,),
+                artifact_dir=Path(artifact_path),
+                on_exit=_on_exit,
+                launch_guard=_launch_guard,
+            )
+            if outcome.timed_out and not outcome.process_group_cleared and outcome.pgid:
+                try:
+                    eng.begin_step_reap(
+                        run_id,
+                        step_id,
+                        claim_id=claim_id,
+                        reason=outcome.error or f"Shell 执行超时，进程组 pgid={outcome.pgid} 仍在清理中",
+                        kind="timeout",
+                        pgid=outcome.pgid,
+                    )
+                    with self._lock:
+                        if spawned_proc is not None:
+                            self._active_procs[claim_key] = spawned_proc
+                        self._reaping_shell_procs[claim_key] = {
+                            "proc": spawned_proc,
+                            "pgid": int(outcome.pgid),
+                            "error": outcome.error,
+                        }
+                    reap_pending = True
+                    return
+                except (EngineConflictError, EngineError):
+                    pass
+            self._settle_local_step(run_id, step_id, claim_id, outcome)
+        finally:
+            if not reap_pending:
+                with self._lock:
+                    self._active_procs.pop(claim_key, None)
+                    self._local_exec_claims.pop(claim_key, None)
+                eng.finish_local_execution(run_id, step_id, claim_id=claim_id)
+            else:
+                with self._lock:
+                    self._local_exec_claims.pop(claim_key, None)
+            if done_ev is not None:
+                done_ev.set()
 
     def _run_http_step(
         self,
@@ -2688,17 +3271,91 @@ class WorkflowDispatcher:
         artifact_path: str,
         item: Dict[str, Any],
     ) -> None:
-        outcome = execute_http_step(
-            method=str(item.get("method") or "GET"),
-            url=str(item.get("url") or ""),
-            headers=item.get("headers") if isinstance(item.get("headers"), Mapping) else None,
-            body=item.get("body"),
-            expect_status=item.get("expect_status") or (200,),
-            parse_json=bool(item.get("parse_json", True)),
-            timeout_sec=item.get("timeout_sec"),
-            artifact_dir=Path(artifact_path),
-        )
-        self._settle_local_step(run_id, step_id, claim_id, outcome)
+        claim_key = (run_id, step_id, claim_id)
+        eng = self._engine()
+        with self._lock:
+            entry = self._local_exec_claims.get(claim_key)
+        b_lock: Optional[threading.Lock] = entry.get("boundary_lock") if entry is not None else None
+        done_ev: Optional[threading.Event] = entry.get("done_event") if entry is not None else None
+
+        if not self._begin_guarded_local_exec(eng, run_id, step_id, claim_id):
+            with self._lock:
+                self._local_exec_claims.pop(claim_key, None)
+            eng.finish_local_execution(run_id, step_id, claim_id=claim_id)
+            if done_ev is not None:
+                done_ev.set()
+            return
+
+        def _before_connect(conn: Any) -> None:
+            if b_lock is not None:
+                b_lock.acquire()
+            try:
+                with self._lock:
+                    cur_entry = self._local_exec_claims.get(claim_key)
+                    if self._stop_event.is_set() or (
+                        cur_entry is not None and cur_entry.get("cancel_requested")
+                    ):
+                        raise _LocalExecCancelledError("HTTP 步骤在连接前已取消")
+                if not eng.is_step_claim_active(run_id, step_id, claim_id=claim_id):
+                    raise _LocalExecCancelledError("HTTP 步骤认领已失效，取消连接")
+                with self._lock:
+                    cur_entry = self._local_exec_claims.get(claim_key)
+                    if cur_entry is not None:
+                        cur_entry["http_conn"] = conn
+                        cur_entry["state"] = "connecting"
+            finally:
+                if b_lock is not None:
+                    b_lock.release()
+
+        def _before_send(conn: Any, mark_sending: bool) -> None:
+            """Re-verify cancel & DB claim after socket connect and before transmitting the first HTTP byte."""
+            if b_lock is not None:
+                b_lock.acquire()
+            try:
+                cancelled = False
+                with self._lock:
+                    cur_entry = self._local_exec_claims.get(claim_key)
+                    if self._stop_event.is_set() or (
+                        cur_entry is not None and cur_entry.get("cancel_requested")
+                    ):
+                        cancelled = True
+                if not cancelled and not eng.is_step_claim_active(run_id, step_id, claim_id=claim_id):
+                    cancelled = True
+                if cancelled:
+                    self._close_http_conn_safely(conn)
+                    raise _LocalExecCancelledError("HTTP 步骤在建立连接后发送首字节前已取消")
+                with self._lock:
+                    cur_entry = self._local_exec_claims.get(claim_key)
+                    if cur_entry is not None:
+                        cur_entry["http_conn"] = conn
+                        if mark_sending:
+                            cur_entry["state"] = "sending"
+            finally:
+                if b_lock is not None:
+                    b_lock.release()
+
+        try:
+            outcome = execute_http_step(
+                method=str(item.get("method") or "GET"),
+                url=str(item.get("url") or ""),
+                headers=item.get("headers") if isinstance(item.get("headers"), Mapping) else None,
+                body=item.get("body"),
+                expect_status=item.get("expect_status") or (200,),
+                parse_json=bool(item.get("parse_json", True)),
+                timeout_sec=item.get("timeout_sec"),
+                artifact_dir=Path(artifact_path),
+                before_connect=_before_connect,
+                before_send=_before_send,
+            )
+            self._settle_local_step(run_id, step_id, claim_id, outcome)
+        finally:
+            with self._lock:
+                cur_entry = self._local_exec_claims.pop(claim_key, None)
+                if cur_entry is not None:
+                    cur_entry["http_conn"] = None
+            eng.finish_local_execution(run_id, step_id, claim_id=claim_id)
+            if done_ev is not None:
+                done_ev.set()
 
     def _settle_local_step(
         self,
@@ -2757,6 +3414,27 @@ class WorkflowDispatcher:
             output_schema=item.get("output_schema") if isinstance(item.get("output_schema"), Mapping) else None,
             collie_wf_bin=self.collie_wf_bin,
         )
+        spawn_caps = dict(self._spawn_capabilities_fn(self.collie_bin))
+        if spawn_caps.get("probed") and not spawn_caps.get("no_turn_end_wake"):
+            cap_err = (
+                f"自治静默派发要求 Collie ({self.collie_bin}) 支持 --no-turn-end-wake 能力；"
+                "拒绝降级派发会唤醒 Router 的普通 Worker，请升级 Collie (>= 0.5.1) 或切换为 execution_mode: router_managed"
+            )
+            eng.finish_agent_spawn(run_id, step_id, claim_id=claim_id, returncode=-1)
+            try:
+                eng.step_fail(
+                    run_id,
+                    step_id,
+                    error=cap_err,
+                    no_retry=True,
+                    claim_id=claim_id,
+                )
+            except (EngineConflictError, EngineError):
+                pass
+            return
+
+        use_oneshot = bool(spawn_caps.get("oneshot", True))
+        use_no_wake = True
         argv = build_collie_spawn_argv(
             collie_bin=self.collie_bin,
             worker_name=worker_name,
@@ -2766,6 +3444,8 @@ class WorkflowDispatcher:
             cwd=item.get("cwd"),
             machine=item.get("machine"),
             topic=topic,
+            oneshot=use_oneshot,
+            no_turn_end_wake=use_no_wake,
         )
         art_dir = Path(artifact_path)
         try:
@@ -2782,6 +3462,12 @@ class WorkflowDispatcher:
             res = CommandResult(returncode=-1, stderr=f"collie spawn timed out: {exc}")
         except Exception as exc:
             res = CommandResult(returncode=-1, stderr=str(exc))
+
+        unsupported_silent_flag = bool(
+            not spawn_timed_out
+            and res.returncode != 0
+            and _UNKNOWN_SPAWN_FLAG_RE.search(f"{res.stderr or ''}\n{res.stdout or ''}")
+        )
 
         try:
             (art_dir / "spawn.log").write_text(
@@ -2866,31 +3552,71 @@ class WorkflowDispatcher:
 
         if res.returncode != 0:
             err_tail = (res.stderr.strip() or res.stdout.strip())[:400]
+            if unsupported_silent_flag:
+                err_msg = (
+                    f"自治静默派发失败：Collie 不支持严格静默参数 (--no-turn-end-wake / --oneshot)，"
+                    f"拒绝降级为普通 Worker（exit={res.returncode}: {err_tail}）；"
+                    "请升级 Collie (>= 0.5.1) 或切换为 execution_mode: router_managed"
+                )
+            else:
+                err_msg = f"collie spawn 失败 (exit={res.returncode}): {err_tail}"
             try:
                 eng.step_fail(
                     run_id,
                     step_id,
-                    error=f"collie spawn 失败 (exit={res.returncode}): {err_tail}",
+                    error=err_msg,
+                    no_retry=unsupported_silent_flag,
                     claim_id=claim_id,
                 )
             except (EngineConflictError, EngineError):
                 pass
+
+    @staticmethod
+    def _classify_hook_delivery(result: Mapping[str, Any]) -> str:
+        """Classify a hook delivery response into delivered, suppressed, retryable, or permanent_error."""
+        if result.get("dispatched") is True or result.get("duplicate") is True or result.get("ignored") is True:
+            return "delivered"
+        if result.get("skipped") is True:
+            return "suppressed"
+        raw_status = result.get("status")
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+            if 400 <= raw_status < 500 and raw_status not in (408, 429):
+                return "permanent_error"
+            if raw_status >= 500 or raw_status in (408, 429):
+                return "retryable"
+        return "retryable"
 
     def _notify_boundaries(self, engine: WorkflowEngine) -> List[Dict[str, Any]]:
         """Emit deduped Router hooks ONLY for new autonomous boundary transition events after startup.
 
         Historical runs already in terminal or waiting states prior to dispatcher startup
         have `event_id <= _last_event_id` and are strictly skipped (zero replay on restart).
+        Retryable transient HTTP failures are retained in `_pending_notifications` and retried
+        with the exact same idempotency key up to `max_notify_retries` attempts without
+        prematurely recording `router_notified`.
         """
         notified: List[Dict[str, Any]] = []
-        events, next_cursor = engine.list_boundary_events_since(self._last_event_id)
+        new_events, next_cursor = engine.list_boundary_events_since(self._last_event_id)
+        if new_events:
+            for ev in new_events:
+                pkey = f"ev:{int(ev['event_id'])}"
+                if pkey not in self._pending_notifications:
+                    self._pending_notifications[pkey] = {
+                        "event": dict(ev),
+                        "attempts": 0,
+                    }
         if next_cursor > self._last_event_id:
             self._last_event_id = next_cursor
-        if not events:
+
+        if not self._pending_notifications:
             return notified
 
         detail_cache: Dict[str, Optional[Dict[str, Any]]] = {}
-        for ev in events:
+        for pkey in list(self._pending_notifications.keys()):
+            pending = self._pending_notifications.get(pkey)
+            if pending is None:
+                continue
+            ev = pending["event"]
             rid = str(ev["run_id"])
             ev_type = str(ev["event_type"])
             topic = ev.get("topic")
@@ -2904,93 +3630,137 @@ class WorkflowDispatcher:
                     detail_cache[rid] = None
             detail = detail_cache[rid]
             if detail is None:
+                self._pending_notifications.pop(pkey, None)
                 continue
+
+            action: Optional[str] = None
+            sid: Optional[str] = None
+            nkey: Optional[str] = None
+            action_result: Optional[Dict[str, Any]] = None
+            pre_suppressed_res: Optional[Dict[str, Any]] = None
 
             if ev_type == "gate_waiting":
                 sid = str(ev.get("step_id") or "")
                 st = next((s for s in (detail.get("steps") or []) if s.get("step_id") == sid), None)
-                if st is None or st.get("status") != "waiting_gate":
-                    continue
-                if detail.get("status") not in ("waiting_gate", "running"):
+                if st is None or st.get("status") != "waiting_gate" or detail.get("status") not in ("waiting_gate", "running"):
+                    self._pending_notifications.pop(pkey, None)
                     continue
                 gen = int(st.get("generation") or 0)
                 nkey = f"waiting_gate:{rid}:{sid}:g{gen}"
-                if self._already_notified(engine, rid, nkey):
-                    continue
-                res = self.hook_notifier(
-                    self.paths.collie_dir,
-                    action="waiting_gate",
-                    run_detail=detail,
-                    action_result=st,
-                    idempotency_key=f"workflow-runner:{nkey}",
-                    topic=topic,
-                    execution_mode="autonomous",
-                    dispatcher_active=True,
-                )
-                self._mark_notified(engine, rid, nkey, action="waiting_gate", step_id=sid, result=res)
-                notified.append({"run_id": rid, "action": "waiting_gate", "step_id": sid, "hook": res})
+                action = "waiting_gate"
+                action_result = st
 
             elif ev_type == "step_failed_terminal":
                 sid = str(ev.get("step_id") or "")
                 st = next((s for s in (detail.get("steps") or []) if s.get("step_id") == sid), None)
                 if st is None or st.get("status") != "failed":
+                    self._pending_notifications.pop(pkey, None)
                     continue
                 gen = int(st.get("generation") or 0)
                 att = int(st.get("attempt") or 0)
                 nkey = f"step_failed:{rid}:{sid}:g{gen}:a{att}"
-                if self._already_notified(engine, rid, nkey):
-                    continue
-                res = self.hook_notifier(
-                    self.paths.collie_dir,
-                    action="step_failed",
-                    run_detail=detail,
-                    action_result=st,
-                    idempotency_key=f"workflow-runner:{nkey}",
-                    topic=topic,
-                    execution_mode="autonomous",
-                    dispatcher_active=True,
-                )
-                self._mark_notified(engine, rid, nkey, action="step_failed", step_id=sid, result=res)
-                notified.append({"run_id": rid, "action": "step_failed", "step_id": sid, "hook": res})
+                action = "step_failed"
+                action_result = st
 
             elif ev_type == "run_completed":
                 if detail.get("status") != "completed":
+                    self._pending_notifications.pop(pkey, None)
                     continue
                 fin = str(detail.get("finished_at") or "")
                 nkey = f"run_completed:{rid}:{fin}"
-                if self._already_notified(engine, rid, nkey):
-                    continue
+                action = "run_completed"
+                action_result = {"status": "completed"}
                 suppress_steps = find_suppress_router_wake_steps(detail)
                 if suppress_steps:
-                    res = {
+                    sid = suppress_steps[0] if len(suppress_steps) == 1 else None
+                    pre_suppressed_res = {
                         "dispatched": False,
                         "skipped": True,
                         "action": "run_completed",
                         "reason": "suppress_router_wake",
                         "suppressed_by_steps": suppress_steps,
                     }
-                    self._mark_notified(
-                        engine,
-                        rid,
-                        nkey,
-                        action="run_completed",
-                        step_id=suppress_steps[0] if len(suppress_steps) == 1 else None,
-                        result=res,
-                    )
-                    notified.append({"run_id": rid, "action": "run_completed", "hook": res})
+            else:
+                self._pending_notifications.pop(pkey, None)
+                continue
+
+            assert action is not None and nkey is not None
+            if self._already_notified(engine, rid, nkey):
+                self._pending_notifications.pop(pkey, None)
+                continue
+            with self._lock:
+                if nkey in self._exhausted_notify_keys:
+                    self._pending_notifications.pop(pkey, None)
                     continue
+
+            if pre_suppressed_res is not None:
+                self._mark_notified(engine, rid, nkey, action=action, step_id=sid, result=pre_suppressed_res)
+                self._pending_notifications.pop(pkey, None)
+                entry_out: Dict[str, Any] = {"run_id": rid, "action": action, "hook": pre_suppressed_res}
+                if sid is not None and action != "run_completed":
+                    entry_out["step_id"] = sid
+                notified.append(entry_out)
+                continue
+
+            idem_key = f"workflow-runner:{nkey}"
+            try:
                 res = self.hook_notifier(
                     self.paths.collie_dir,
-                    action="run_completed",
+                    action=action,
                     run_detail=detail,
-                    action_result={"status": "completed"},
-                    idempotency_key=f"workflow-runner:{nkey}",
+                    action_result=action_result,
+                    idempotency_key=idem_key,
                     topic=topic,
                     execution_mode="autonomous",
                     dispatcher_active=True,
                 )
-                self._mark_notified(engine, rid, nkey, action="run_completed", step_id=None, result=res)
-                notified.append({"run_id": rid, "action": "run_completed", "hook": res})
+            except Exception as exc:
+                res = {
+                    "dispatched": False,
+                    "status": 502,
+                    "action": action,
+                    "idempotency_key": idem_key,
+                    "error": str(exc)[:300],
+                }
+
+            classification = self._classify_hook_delivery(res if isinstance(res, Mapping) else {})
+            if classification in ("delivered", "suppressed"):
+                self._mark_notified(engine, rid, nkey, action=action, step_id=sid, result=res)
+                self._pending_notifications.pop(pkey, None)
+                entry_out = {"run_id": rid, "action": action, "hook": res}
+                if sid is not None and action != "run_completed":
+                    entry_out["step_id"] = sid
+                notified.append(entry_out)
+            elif classification == "retryable":
+                pending["attempts"] = int(pending.get("attempts") or 0) + 1
+                if pending["attempts"] >= self.max_notify_retries:
+                    self._pending_notifications.pop(pkey, None)
+                    with self._lock:
+                        self._exhausted_notify_keys.add(nkey)
+                    engine.record_router_notify_failed(
+                        rid,
+                        nkey,
+                        action=action,
+                        step_id=sid,
+                        attempts=pending["attempts"],
+                        status=res.get("status") if isinstance(res.get("status"), int) else None,
+                        error=str(res.get("error") or res.get("reason") or "retry_exhausted"),
+                        permanent=False,
+                    )
+            else:
+                self._pending_notifications.pop(pkey, None)
+                with self._lock:
+                    self._exhausted_notify_keys.add(nkey)
+                engine.record_router_notify_failed(
+                    rid,
+                    nkey,
+                    action=action,
+                    step_id=sid,
+                    attempts=int(pending.get("attempts") or 0) + 1,
+                    status=res.get("status") if isinstance(res.get("status"), int) else None,
+                    error=str(res.get("error") or res.get("reason") or "permanent_error"),
+                    permanent=True,
+                )
 
         return notified
 

@@ -59,7 +59,9 @@ def render_collie_steps(run_status: Mapping[str, Any], *, fenced: bool = True) -
             opts_list = list(s.get("options") or [])
             sep = " · " if any("/" in str(o) for o in opts_list) else " / "
             opts = sep.join(opts_list)
-            note = f"等待人工拍板（{opts}）" if opts else "等待人工拍板"
+            gen = int(s.get("generation") or 0)
+            gen_tag = f" [gen={gen}]" if gen > 0 else ""
+            note = f"等待人工拍板{gen_tag}（{opts}）" if opts else f"等待人工拍板{gen_tag}"
         elif st == "failed":
             marker = "[!]"
             err_text = str(s.get("error") or "未知错误")

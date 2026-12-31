@@ -365,7 +365,12 @@ class TestDraftsCore(unittest.TestCase):
             "sec-wf",
             ops=[
                 {"op": "update_step", "step_id": "review", "safety": "local_write"},
-                {"op": "update_step", "step_id": "deploy", "safety": "prod_write"},
+                {
+                    "op": "update_step",
+                    "step_id": "deploy",
+                    "safety": "prod_write",
+                    "required_gate": {"gate": "deliver_gate", "choice": "通过交付"},
+                },
             ],
         )
         escs = res["semantic_diff"]["safety_escalations"]

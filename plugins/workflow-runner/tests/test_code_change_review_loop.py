@@ -143,7 +143,13 @@ def test_workflow_schema_dag_ancestor_roundtrip_and_safety(isolated_env: Runtime
     assert spec.id == "code-change-review-loop"
     assert spec.status == "active"
     assert spec.execution_mode == "autonomous"
-    assert list(spec.topo_order) == ["collect_and_test", "auto_fix", "independent_review", "deliver_gate"]
+    assert list(spec.topo_order) == [
+        "collect_and_test",
+        "auto_fix",
+        "independent_review",
+        "deliver_gate",
+        "blocked_gate",
+    ]
 
     smap = spec.step_map()
     assert smap["collect_and_test"].type == "shell"
@@ -172,15 +178,23 @@ def test_workflow_schema_dag_ancestor_roundtrip_and_safety(isolated_env: Runtime
 
     assert smap["deliver_gate"].type == "gate"
     assert smap["deliver_gate"].safety == "read_only"
-    assert smap["deliver_gate"].needs == ("independent_review",)
+    assert set(smap["deliver_gate"].needs) == {"collect_and_test", "auto_fix", "independent_review"}
+    assert smap["deliver_gate"].when is not None and "auto_fix.output.test_ok" in smap["deliver_gate"].when
     assert len(smap["deliver_gate"].options) == 3
     assert smap["deliver_gate"].timeout_sec is None
+
+    assert smap["blocked_gate"].type == "gate"
+    assert smap["blocked_gate"].safety == "read_only"
+    assert set(smap["blocked_gate"].needs) == {"collect_and_test", "auto_fix", "independent_review"}
+    assert smap["blocked_gate"].when is not None and "not steps.auto_fix.output.test_ok" in smap["blocked_gate"].when
+    assert [o.value for o in smap["blocked_gate"].options] == ["request_fix", "defer"]
+    assert smap["blocked_gate"].timeout_sec is None
 
     # DAG layout and reopen_edges metadata
     dag = compute_dag_layout(spec)
     assert dag["stats"]["shell_steps"] == 1
     assert dag["stats"]["agent_steps"] == 2
-    assert dag["stats"]["gate_steps"] == 1
+    assert dag["stats"]["gate_steps"] == 2
     assert dag["reopen_edges"] == [
         {
             "from": "independent_review",
@@ -514,13 +528,63 @@ def test_loop_cap_boundary_stops_after_max_loops_and_enters_deliver_gate(
         assert final_res["reopen_triggered"] is False
         assert final_res["loop_count"] == 2
         assert final_res["run_status"] == "waiting_gate"
-        assert final_res["waiting_gates"] == ["deliver_gate"]
+        assert final_res["waiting_gates"] == ["blocked_gate"]
+        assert _step_row(engine, rid, "deliver_gate")["status"] == "skipped"
+        assert _step_row(engine, rid, "blocked_gate")["status"] == "waiting_gate"
+
+        # approve_deliver MUST NOT be selectable when P0 > 0 or verdict == request_changes
+        with pytest.raises(Exception):
+            engine.gate_decide(rid, "blocked_gate", choice="approve_deliver", expected_generation=2)
 
         events = engine.store.get_events(rid)
         assert any(ev["event_type"] == "step_reopen_limit_reached" for ev in events)
 
         dispatcher.tick()
         assert [h["action"] for h in hook_calls] == ["waiting_gate"]
+    finally:
+        dispatcher.stop()
+
+
+def test_request_changes_with_zero_p0_routes_to_blocked_gate(
+    isolated_env: RuntimePaths, tmp_path: Path
+) -> None:
+    repo = _make_temp_git_repo(tmp_path, with_local_diff=True)
+    engine, dispatcher, app, _spawn_calls, _hook_calls = _setup_sandbox(isolated_env)
+    try:
+        started = app.start_run(
+            {
+                "workflow_id": "code-change-review-loop",
+                "inputs": {
+                    "repo_path": str(repo),
+                    "base_ref": "main",
+                    "test_cmd": f"{sys.executable} -c 'import app; assert app.add(1, 2) == 3'",
+                },
+                "topic": "dogfood-req-changes",
+            }
+        )
+        rid = started["started"]["run_id"]
+        dispatcher.tick()
+        assert dispatcher.wait_idle(timeout=5.0)
+        dispatcher.tick()
+        assert dispatcher.wait_idle(timeout=5.0)
+
+        review_claim = _step_row(engine, rid, "independent_review")["claim_id"]
+        res = engine.step_done(
+            rid,
+            "independent_review",
+            summary="No P0 but blocking P1s request changes",
+            output_data={
+                "p0_count": 0,
+                "p1_count": 3,
+                "verdict": "request_changes",
+                "summary": "Multiple P1 issues require fixes before delivery",
+            },
+            claim_id=review_claim,
+        )
+        assert res["reopen_triggered"] is False
+        assert res["run_status"] == "waiting_gate"
+        assert res["waiting_gates"] == ["blocked_gate"]
+        assert _step_row(engine, rid, "deliver_gate")["status"] == "skipped"
     finally:
         dispatcher.stop()
 
@@ -607,5 +671,93 @@ def test_test_failure_path_triggers_auto_fix_before_independent_review(
 
         dispatcher.tick()
         assert [h["action"] for h in hook_calls] == ["waiting_gate"]
+    finally:
+        dispatcher.stop()
+
+
+# ---------------------------------------------------------------------------
+# 6. Isolated sandbox execution: Regression in auto_fix blocks delivery gate
+# ---------------------------------------------------------------------------
+
+
+def test_auto_fix_test_regression_blocks_delivery_and_opens_blocked_gate(
+    isolated_env: RuntimePaths, tmp_path: Path
+) -> None:
+    repo = _make_temp_git_repo(tmp_path, with_local_diff=True)
+    engine, dispatcher, app, spawn_calls, hook_calls = _setup_sandbox(isolated_env)
+    try:
+        started = app.start_run(
+            {
+                "workflow_id": "code-change-review-loop",
+                "inputs": {
+                    "repo_path": str(repo),
+                    "base_ref": "main",
+                    "test_cmd": f"{sys.executable} -c 'import app; assert app.add(1, 2) == 3'",
+                },
+                "topic": "dogfood-regression",
+            }
+        )
+        rid = started["started"]["run_id"]
+
+        # Gen 0: initial shell tests PASS -> auto_fix skipped -> independent_review finds P0 -> reopens auto_fix
+        dispatcher.tick()
+        assert dispatcher.wait_idle(timeout=5.0)
+        assert _step_row(engine, rid, "collect_and_test")["output"]["test_ok"] is True
+        assert _step_row(engine, rid, "auto_fix")["status"] == "skipped"
+
+        dispatcher.tick()
+        assert dispatcher.wait_idle(timeout=5.0)
+        rev_claim = _step_row(engine, rid, "independent_review")["claim_id"]
+        d0 = engine.step_done(
+            rid,
+            "independent_review",
+            summary="Found P0",
+            output_data={
+                "p0_count": 1,
+                "p1_count": 0,
+                "verdict": "request_changes",
+                "summary": "P0 bug needs fix",
+            },
+            claim_id=rev_claim,
+        )
+        assert d0["reopen_triggered"] is True
+        assert d0["ready_steps"] == ["auto_fix"]
+
+        # Gen 1: auto_fix runs and introduces a test regression (`test_ok=False`)
+        dispatcher.tick()
+        assert dispatcher.wait_idle(timeout=5.0)
+        fix_claim = _step_row(engine, rid, "auto_fix")["claim_id"]
+        d_fix = engine.step_done(
+            rid,
+            "auto_fix",
+            summary="Attempted fix but unit tests regressed",
+            output_data={
+                "fixed": False,
+                "test_ok": False,
+                "summary": "Regression in test_auth: AssertionError",
+            },
+            claim_id=fix_claim,
+        )
+        assert d_fix["run_status"] == "waiting_gate"
+        assert d_fix["waiting_gates"] == ["blocked_gate"]
+
+        # independent_review and deliver_gate MUST be skipped; blocked_gate opens without approve option
+        assert _step_row(engine, rid, "independent_review")["status"] == "skipped"
+        assert _step_row(engine, rid, "deliver_gate")["status"] == "skipped"
+        blocked = _step_row(engine, rid, "blocked_gate")
+        assert blocked["status"] == "waiting_gate"
+        assert "test_ok=false" in (blocked["rendered_prompt"] or "").lower()
+        assert "Regression in test_auth" in (blocked["rendered_prompt"] or "")
+        assert [o["value"] for o in blocked["option_details"]] == ["request_fix", "defer"]
+
+        # Submitting by stable value (`defer`) settles cleanly without offering delivery approval
+        dec = app.gate_decide(
+            rid,
+            "blocked_gate",
+            {"choice": "defer", "expected_generation": blocked["generation"]},
+        )
+        assert dec["result"]["choice"] == "暂缓搁置"
+        assert dec["result"]["choice_value"] == "defer"
+        assert dec["result"]["run_status"] == "completed"
     finally:
         dispatcher.stop()

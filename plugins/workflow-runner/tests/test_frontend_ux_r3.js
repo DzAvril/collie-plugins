@@ -479,3 +479,117 @@ test("P2: describeStepTimeoutInput distinguishes shell, http, autonomous agent, 
   assert.equal(wfDefAgent.defaultSec, 240);
   assert.match(wfDefAgent.placeholder, /240s/);
 });
+
+test("P0-3 & P1-7: buildGateDecisionPayload pins expected_generation and predictDownstreamForChoice resolves option label/value aliases", () => {
+  const payload = app.buildGateDecisionPayload({
+    choice: "批准交付",
+    note: "  LGTM  ",
+    requestId: "req-123",
+    expectedGeneration: 2,
+  });
+  assert.deepEqual(payload, {
+    choice: "批准交付",
+    note: "LGTM",
+    request_id: "req-123",
+    expected_generation: 2,
+  });
+
+  const steps = [
+    {
+      id: "g",
+      type: "gate",
+      needs: [],
+      options: [
+        { label: "批准交付", value: "approve" },
+        { label: "暂缓搁置", value: "defer" },
+      ],
+    },
+    { id: "by_val", type: "agent", needs: ["g"], when: "{{ steps.g.choice == 'approve' }}" },
+    { id: "by_lbl", type: "agent", needs: ["g"], when: "{{ steps.g.choice == '批准交付' }}" },
+    { id: "not_defer", type: "agent", needs: ["g"], when: "{{ steps.g.choice != 'defer' }}" },
+    { id: "on_defer", type: "agent", needs: ["g"], when: "{{ steps.g.choice == 'defer' }}" },
+  ];
+
+  // Selecting by UI label ("批准交付") must match value-based conditions ('approve' / != 'defer') identically
+  const viaLabel = app.predictDownstreamForChoice(steps, "g", "批准交付");
+  const viaValue = app.predictDownstreamForChoice(steps, "g", "approve");
+  assert.deepEqual(viaLabel.willRun.map((s) => s.id), ["by_val", "by_lbl", "not_defer"]);
+  assert.deepEqual(viaLabel.willSkip.map((s) => s.id), ["on_defer"]);
+  assert.deepEqual(viaValue.willRun.map((s) => s.id), viaLabel.willRun.map((s) => s.id));
+  assert.deepEqual(viaValue.willSkip.map((s) => s.id), viaLabel.willSkip.map((s) => s.id));
+
+  const rejectViaLabel = app.predictDownstreamForChoice(steps, "g", "暂缓搁置");
+  const rejectViaValue = app.predictDownstreamForChoice(steps, "g", "defer");
+  assert.deepEqual(rejectViaLabel.willRun.map((s) => s.id), ["on_defer"]);
+  assert.deepEqual(rejectViaValue.willRun.map((s) => s.id), ["on_defer"]);
+});
+
+test("P1-13: stale run write responses cannot overwrite activeRun after switching runs", () => {
+  const stateViewingB = {
+    mode: "run",
+    activeRunId: "wf-run-B",
+    activeRun: { run_id: "wf-run-B", status: "running" },
+  };
+  assert.equal(
+    app.shouldApplyRunMutationResponse(stateViewingB, "wf-run-A", { run_id: "wf-run-A", status: "completed" }),
+    false
+  );
+  assert.equal(
+    app.shouldApplyRunMutationResponse(stateViewingB, "wf-run-B", { run_id: "wf-run-B", status: "paused" }),
+    true
+  );
+  assert.equal(app.resolveVisibleRunId(stateViewingB), "wf-run-B");
+  assert.equal(
+    app.resolveVisibleRunId({
+      mode: "run",
+      activeRunId: "wf-run-B",
+      activeRun: { run_id: "wf-run-A", status: "running" },
+    }),
+    null
+  );
+});
+
+test("P1-14 & P1-16: predictDownstreamForChoice decodes DSL escapes, marks uncertain branches, and YAML launch validates first", () => {
+  assert.equal(app.unescapeDslStringLiteral("'It\\'s \\\\ ok'"), "It's \\ ok");
+  const steps = [
+    {
+      id: "g",
+      type: "gate",
+      needs: [],
+      options: [
+        { label: "It's \\ ok", value: "ok_val" },
+        { label: "Stop", value: "stop_val" },
+      ],
+    },
+    { id: "escaped_match", type: "shell", needs: ["g"], safety: "local_write", when: "{{ steps.g.choice == 'It\\'s \\\\ ok' }}" },
+    { id: "output_choice_match", type: "shell", needs: ["g"], safety: "local_write", when: "{{ steps.g.output.choice == 'ok_val' }}" },
+    { id: "complex_branch", type: "shell", needs: ["g"], safety: "local_write", when: "{{ steps.g.choice == 'ok_val' and inputs.flag }}" },
+  ];
+  const res = app.predictDownstreamForChoice(steps, "g", "It's \\ ok");
+  assert.deepEqual(res.willRun.map((s) => s.id), ["escaped_match", "output_choice_match"]);
+  assert.deepEqual(res.uncertain.map((s) => s.id), ["complex_branch"]);
+  assert.deepEqual(res.willSkip.map((s) => s.id), []);
+
+  // Verify app.js uses server preview endpoint and validates YAML before launching
+  const appSrc = fs.readFileSync(path.resolve(__dirname, "../static/app.js"), "utf8");
+  assert.ok(appSrc.includes("/preview"), "gate confirm modal should query server-side DSL preview");
+  assert.ok(appSrc.includes("api/workflows/validate"), "YAML Save & Start should validate current YAML first");
+  assert.ok(appSrc.includes("explicitYaml"), "YAML Save & Start should bind save to the validated YAML revision");
+  assert.ok(appSrc.includes("buildGatePreviewPayload"), "gate confirm modal should forward note via buildGatePreviewPayload");
+  assert.ok(appSrc.includes("buildStartRunPayload"), "Save & Start should bind expected_etag via buildStartRunPayload");
+});
+
+test("P1-2 & P1-3: buildGatePreviewPayload forwards note and buildStartRunPayload binds expected_etag", () => {
+  assert.deepEqual(
+    app.buildGatePreviewPayload({ choice: "批准", note: "  urgent-hotfix  ", expectedGeneration: 1 }),
+    { choice: "批准", note: "urgent-hotfix", expected_generation: 1 }
+  );
+  assert.deepEqual(
+    app.buildStartRunPayload({ workflowId: "demo-wf", inputs: { env: "prod" }, expectedEtag: "etag-abc" }),
+    { workflow_id: "demo-wf", inputs: { env: "prod" }, expected_etag: "etag-abc" }
+  );
+  assert.deepEqual(
+    app.buildStartRunPayload({ workflowId: "demo-wf", inputs: {}, expectedEtag: null }),
+    { workflow_id: "demo-wf", inputs: {} }
+  );
+});

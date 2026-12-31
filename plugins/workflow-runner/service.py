@@ -310,6 +310,88 @@ def is_dispatcher_active(paths: RuntimePaths) -> bool:
     return health.get("dispatcher_active") is True
 
 
+def request_daemon_cancel(
+    paths: RuntimePaths,
+    run_id: str,
+    *,
+    reason: Optional[str] = None,
+    timeout: float = 5.0,
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Route a CLI cancel through the verified live daemon so queued/running local steps stop immediately.
+
+    Returns:
+      - `None` ONLY when no live daemon is reachable and no cancel request was sent.
+      - `(http_status, parsed_json_body)` when the daemon returned a valid JSON receipt.
+      - `(0, {"ok": False, "outcome": "unknown", "error": ...})` when the request was already
+        transmitted to a live daemon but the response timed out, disconnected, or was truncated/invalid.
+    """
+    rec = verified_record(paths)
+    if not rec:
+        return None
+    health = probe_health(rec)
+    if not health or verified_record(paths) != rec:
+        return None
+    api_token = rec.get("api_token")
+    if not isinstance(api_token, str) or not api_token.strip():
+        return None
+    body_obj: Dict[str, Any] = {"compact": True}
+    if reason is not None:
+        body_obj["reason"] = reason
+    payload = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+    conn = http.client.HTTPConnection("127.0.0.1", int(rec["port"]), timeout=timeout)
+    request_sent = False
+    try:
+        conn.connect()
+        conn.request(
+            "POST",
+            f"/api/runs/{run_id}/cancel",
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {api_token.strip()}",
+            },
+        )
+        request_sent = True
+        resp = conn.getresponse()
+        # Cap generous ceiling (4 MiB) so even non-compact responses won't silently truncate,
+        # and detect truncation explicitly instead of returning corrupt JSON.
+        max_bytes = 4 * 1024 * 1024
+        raw_bytes = resp.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            return 0, {
+                "ok": False,
+                "outcome": "unknown",
+                "error": f"daemon cancel response exceeded {max_bytes} bytes",
+            }
+        raw = raw_bytes.decode("utf-8", "replace")
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError as exc:
+            return 0, {
+                "ok": False,
+                "outcome": "unknown",
+                "error": f"daemon cancel response JSON decode failed: {exc}",
+            }
+        if not isinstance(data, dict):
+            return 0, {
+                "ok": False,
+                "outcome": "unknown",
+                "error": f"unexpected daemon cancel payload type: {type(data).__name__}",
+            }
+        return int(resp.status), data
+    except (OSError, http.client.HTTPException) as exc:
+        if not request_sent:
+            return None
+        return 0, {
+            "ok": False,
+            "outcome": "unknown",
+            "error": f"daemon cancel receipt lost after send: {exc}",
+        }
+    finally:
+        conn.close()
+
+
 def _remove_record(paths: RuntimePaths, instance_id: str) -> None:
     rec = runtime_record(paths)
     if rec and rec["instance_id"] == instance_id:

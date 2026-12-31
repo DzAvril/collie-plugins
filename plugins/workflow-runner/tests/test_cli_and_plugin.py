@@ -430,6 +430,8 @@ class TestCLIAndPluginHooks(unittest.TestCase):
             "delivery_gate",
             "--choice",
             "中止不归档",
+            "--expected-generation",
+            "1",
             "--note",
             "cli note",
             "--state-dir",
@@ -628,6 +630,202 @@ class TestCLIAndPluginHooks(unittest.TestCase):
                 env=env_on,
                 check=False,
             )
+
+    def test_cli_gate_decide_expected_generation_and_value_choice_consistency(self) -> None:
+        plugin_update.install_or_update(plugin_dir=REPO_ROOT)
+        wf_path = self.home / ".collie" / "workflows" / "cli-gate-gen.yaml"
+        wf_path.write_text(
+            """
+id: cli-gate-gen
+name: CLI Gate Gen & Value
+version: "1.0.0"
+execution_mode: router_managed
+steps:
+  - id: prep
+    title: Prep
+    type: agent
+    prompt: "prep"
+  - id: g
+    title: Gate
+    type: gate
+    needs: [prep]
+    options:
+      - label: 批准交付
+        value: approve
+      - label: 暂缓搁置
+        value: defer
+  - id: ship
+    title: Ship
+    type: agent
+    needs: [g]
+    when: "{{ steps.g.choice == 'approve' }}"
+    prompt: "ship"
+""",
+            encoding="utf-8",
+        )
+        rc, out, _ = self._run_cli("start", "cli-gate-gen", "--no-notify", "--json")
+        self.assertEqual(rc, 0, out)
+        rid = json.loads(out)["run_id"]
+
+        rc, out, _ = self._run_cli("step-start", rid, "prep", "--worker", "w1", "--json")
+        self.assertEqual(rc, 0, out)
+        c1 = json.loads(out)["claim_id"]
+        rc, out, _ = self._run_cli("step-done", rid, "prep", "--claim-id", c1, "--summary", "ok", "--json")
+        self.assertEqual(rc, 0, out)
+
+        # Reopen prep -> gate advances to generation 1
+        rc, out, _ = self._run_cli("reopen", rid, "prep", "--no-notify", "--json")
+        self.assertEqual(rc, 0, out)
+        rc, out, _ = self._run_cli("step-start", rid, "prep", "--worker", "w2", "--json")
+        c2 = json.loads(out)["claim_id"]
+        self._run_cli("step-done", rid, "prep", "--claim-id", c2, "--summary", "ok2", "--json")
+
+        # Stale --expected-generation 0 MUST fail with conflict (exit code != 0)
+        rc_stale, out_stale, err_stale = self._run_cli(
+            "gate-decide", rid, "g", "--choice", "approve", "--expected-generation", "0", "--no-notify", "--json"
+        )
+        self.assertNotEqual(rc_stale, 0)
+        self.assertIn("代际", out_stale + err_stale)
+
+        # Matching --expected-generation 1 with value `approve` resolves to canonical label & activates `ship`
+        rc_ok, out_ok, _ = self._run_cli(
+            "gate-decide", rid, "g", "--choice", "approve", "--expected-generation", "1", "--no-notify", "--json"
+        )
+        self.assertEqual(rc_ok, 0, out_ok)
+        dec = json.loads(out_ok)
+        self.assertEqual(dec["choice"], "批准交付")
+        self.assertEqual(dec["choice_value"], "approve")
+        self.assertEqual(dec["generation"], 1)
+        self.assertEqual(dec["ready_steps"], ["ship"])
+
+    def test_cli_cancel_routes_through_live_daemon_and_stops_running_shell(self) -> None:
+        import subprocess
+        import sys
+        import time
+
+        plugin_update.install_or_update(plugin_dir=REPO_ROOT)
+        started_flag = self.tmp / "daemon_cli_cancel_started.flag"
+        wf_path = self.home / ".collie" / "workflows" / "cli-cancel-daemon.yaml"
+        wf_path.write_text(
+            f"""
+id: cli-cancel-daemon
+name: CLI Cancel Daemon
+version: "1.0.0"
+execution_mode: autonomous
+steps:
+  - id: hold_shell
+    title: Hold Shell
+    type: shell
+    safety: read_only
+    argv:
+      - {json.dumps(sys.executable)}
+      - "-c"
+      - {json.dumps(f"import pathlib, time; pathlib.Path({str(started_flag)!r}).write_text('1'); time.sleep(30)")}
+""",
+            encoding="utf-8",
+        )
+        daemon_state = self.tmp / "daemon-cancel-state"
+        daemon_state.mkdir(parents=True, exist_ok=True)
+        (daemon_state / "config.json").write_text(
+            json.dumps({"port": 0, "default_worker_kind": "antigravity"}) + "\n",
+            encoding="utf-8",
+        )
+        env_daemon = dict(os.environ)
+        env_daemon["COLLIE_WF_STATE_DIR"] = str(daemon_state)
+        env_daemon["COLLIE_WF_WORKFLOWS_DIR"] = str(self.home / ".collie" / "workflows")
+        env_daemon["COLLIE_BIN"] = "/bin/true"
+        env_daemon.pop("COLLIE_WF_DISPATCHER", None)
+
+        st_proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "service.py"), "start"],
+            capture_output=True,
+            text=True,
+            env=env_daemon,
+            check=False,
+        )
+        self.assertEqual(st_proc.returncode, 0, st_proc.stderr or st_proc.stdout)
+        try:
+            rc, out, _ = self._run_cli(
+                "start", "cli-cancel-daemon", "--state-dir", str(daemon_state), "--no-notify", "--json"
+            )
+            self.assertEqual(rc, 0, out)
+            rid = json.loads(out)["run_id"]
+
+            deadline = time.monotonic() + 8.0
+            while not started_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(started_flag.exists(), "daemon should dispatch shell step")
+
+            # CLI cancel routes through live daemon so in-flight shell subprocess stops immediately
+            rc_c, out_c, err_c = self._run_cli(
+                "cancel", rid, "--state-dir", str(daemon_state), "--reason", "cli-stop", "--json"
+            )
+            self.assertEqual(rc_c, 0, err_c or out_c)
+            cdata = json.loads(out_c)
+            self.assertEqual(cdata["status"], "cancelled")
+        finally:
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "service.py"), "stop"],
+                capture_output=True,
+                text=True,
+                env=env_daemon,
+                check=False,
+            )
+
+    def test_p1_10_daemon_cancel_compact_receipt_large_run_and_lost_receipt_reconciliation(self) -> None:
+        import service as plugin_service
+        from workflow_runner.config import load_config
+        from workflow_runner.engine import WorkflowEngine
+        from workflow_runner.paths import resolve_paths
+        from workflow_runner.server import WorkflowApp
+
+        plugin_update.install_or_update(plugin_dir=REPO_ROOT)
+        wf_path = self.home / ".collie" / "workflows" / "large-cancel.yaml"
+        wf_path.write_text(
+            """
+id: large-cancel
+name: Large Cancel
+version: "1.0.0"
+execution_mode: router_managed
+steps:
+  - id: big_step
+    type: agent
+    prompt: "big"
+  - id: hold_step
+    type: agent
+    needs: [big_step]
+    prompt: "hold"
+""",
+            encoding="utf-8",
+        )
+        state_dir = self.tmp / "large-cancel-state"
+        paths = resolve_paths(home=self.home, state_dir=state_dir)
+        eng = WorkflowEngine(paths=paths, config=load_config(paths))
+        rid = eng.start("large-cancel", {})["run_id"]
+        c1 = eng.step_start(rid, "big_step", worker="w-big")["claim_id"]
+        # Store > 300 KiB output so full Run detail exceeds old 256 KiB read cap
+        eng.step_done(rid, "big_step", claim_id=c1, output_data={"blob": "X" * 350_000})
+        eng.step_start(rid, "hold_step", worker="w-hold")
+
+        # 1. compact=True cancel receipt stays tiny (does NOT include full >300 KiB run payload)
+        app = WorkflowApp(paths=paths)
+        compact_res = app.cancel_run(rid, {"reason": "compact test", "compact": True})
+        self.assertTrue(compact_res["ok"])
+        self.assertNotIn("run", compact_res)
+        self.assertLess(len(json.dumps(compact_res)), 16_384)
+        self.assertEqual(compact_res["result"]["status"], "cancelled")
+
+        # 2. Lost daemon receipt after daemon already committed cancel MUST reconcile read-only and exit 0
+        with mock.patch.object(
+            plugin_service,
+            "request_daemon_cancel",
+            return_value=(0, {"ok": False, "outcome": "unknown", "error": "timed out after send"}),
+        ):
+            rc, out, err = self._run_cli("cancel", rid, "--state-dir", str(state_dir), "--json")
+        self.assertEqual(rc, 0, out + err)
+        rec_data = json.loads(out)
+        self.assertEqual(rec_data["status"], "cancelled")
+        self.assertTrue(rec_data["reconciled_after_lost_receipt"])
 
 
 if __name__ == "__main__":
