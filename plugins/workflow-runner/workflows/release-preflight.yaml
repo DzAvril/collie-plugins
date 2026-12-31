@@ -1,0 +1,178 @@
+id: release-preflight
+name: 发布前检查清单
+version: "1.0.0"
+description: >-
+  版本发布前自动化只读门禁检查：并行核验代码变更与迁移脚本、配置差异与敏感信息防泄漏、构建与自动化测试状态，
+  扇入产出 Go/No-Go 检查清单与回滚预案，经人工发布审批后按需生成发布说明文档。
+tags:
+  - release
+  - preflight
+  - checklist
+  - read-only
+
+inputs:
+  release_version:
+    type: string
+    required: true
+    description: 待发布版本号（例如 v1.4.0）
+  target_env:
+    type: string
+    default: staging
+    enum: [staging, canary, production]
+    description: 目标发布环境
+  changelog_ref:
+    type: string
+    default: HEAD~5..HEAD
+    description: 变更范围（例如 v1.3.0..HEAD）
+  repo_path:
+    type: string
+    default: "."
+    description: 本地仓库路径
+
+defaults:
+  worker_kind: claude
+  effort: high
+  timeout_sec: 600
+  max_retries: 1
+
+steps:
+  - id: diff_and_migration_check
+    title: 变更范围与迁移兼容性检查
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      breaking_changes: "list of breaking API/schema changes"
+      migrations_required: "list of DB/state migration steps"
+      rollback_safe: "boolean"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行发布前检查（变更与迁移核验）。
+      安全分级：**read_only（严禁执行发布、打标签或推送远端）**。
+
+      版本：`{{ inputs.release_version }}` · 环境：`{{ inputs.target_env }}`
+      仓库：`{{ inputs.repo_path }}` · 范围：`{{ inputs.changelog_ref }}`
+
+      请核查：
+      1. 变更范围是否包含破坏性接口/配置/数据库 Schema 改动；
+      2. 是否存在向前兼容迁移路径与无损回滚方案；
+      3. 将结构化检查结果写入 `{{ steps.diff_and_migration_check.artifact_path }}/output.json`。
+
+  - id: config_and_secret_check
+    title: 配置差异与敏感信息扫描
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      config_changes: "list of added/modified config keys and defaults"
+      secret_warnings: "list of potential hardcoded tokens/keys/internal URLs"
+      passed: "boolean"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行发布前检查（配置与敏感信息扫描）。
+      安全分级：**read_only**。
+
+      仓库：`{{ inputs.repo_path }}`，范围：`{{ inputs.changelog_ref }}`，目标环境：`{{ inputs.target_env }}`。
+      请只读扫描：
+      1. 新增或变更的配置项、默认值与环境覆盖逻辑是否一致；
+      2. 变更文件中是否误含硬编码凭据、私钥、个人路径或临时调试代码；
+      3. 将扫描结果写入 `{{ steps.config_and_secret_check.artifact_path }}/output.json`。
+
+  - id: test_and_build_verify
+    title: 构建产物与自动化测试验证
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      tests_passed: "boolean"
+      build_clean: "boolean"
+      failed_checks: "list of failed test or lint items"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行发布前检查（构建与测试验证）。
+      安全分级：**read_only（仅执行本地只读测试/校验命令，不发布不推送）**。
+
+      仓库：`{{ inputs.repo_path }}`，待发版本：`{{ inputs.release_version }}`。
+      请核验本地单测、静态检查与版本元数据是否全部通过，并将结构化结果写入 `{{ steps.test_and_build_verify.artifact_path }}/output.json`。
+
+  - id: preflight_summary
+    title: Go/No-Go 清单与回滚预案汇总
+    type: auto
+    needs:
+      - diff_and_migration_check
+      - config_and_secret_check
+      - test_and_build_verify
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      go_decision: "go | conditional_go | no_go"
+      blocker_count: "integer"
+      rollback_steps: "list of concise rollback steps"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的发布前检查汇总步骤。
+      安全分级：**read_only**。
+
+      请综合三路检查证据：
+      - 变更与迁移：`{{ steps.diff_and_migration_check.artifact_path }}/output.json`（摘要：{{ steps.diff_and_migration_check.summary }}）
+      - 配置与安全：`{{ steps.config_and_secret_check.artifact_path }}/output.json`（摘要：{{ steps.config_and_secret_check.summary }}）
+      - 构建与测试：`{{ steps.test_and_build_verify.artifact_path }}/output.json`（摘要：{{ steps.test_and_build_verify.summary }}）
+
+      请输出：
+      1. 明确给出 `go | conditional_go | no_go` 建议及阻塞项统计，写入 `{{ steps.preflight_summary.artifact_path }}/output.json`；
+      2. 生成完整 Markdown 检查清单 `{{ steps.preflight_summary.artifact_path }}/preflight_checklist.md`。
+
+  - id: release_approval_gate
+    title: 发布前人工审批门禁
+    type: gate
+    needs:
+      - preflight_summary
+    safety: read_only
+    prompt: |
+      版本 `{{ inputs.release_version }}`（目标环境：`{{ inputs.target_env }}`）发布前检查已完成：
+      - 检查摘要：{{ steps.preflight_summary.summary }}
+      - 建议结论：{{ steps.preflight_summary.output.go_decision | default('unknown') }}（阻塞项={{ steps.preflight_summary.output.blocker_count | default(0) }}）
+      - 检查清单：`{{ steps.preflight_summary.artifact_path }}/preflight_checklist.md`
+
+      请审批本次发布放行决策：
+    options:
+      - label: 批准发布并生成发布说明
+        description: 确认放行并在本地产出 Release Notes 与观察指标清单
+      - label: 仅灰度观察（生成灰度核查单）
+        description: 在本地产出灰度放量核查清单与回滚阈值
+      - label: 阻断发布
+        description: 存在未解决风险，跳过发布说明生成并结束本次检查
+
+  - id: generate_release_notes
+    title: 生成本地发布说明与观测单
+    type: auto
+    needs:
+      - release_approval_gate
+    when: "{{ steps.release_approval_gate.choice != '阻断发布' }}"
+    safety: local_write
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 300
+    max_retries: 0
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的本地发布说明生成步骤。
+      安全分级：**local_write（仅写本地产物目录，严禁自动推送或触发线上发布）**。
+
+      审批结论：`{{ steps.release_approval_gate.choice }}`
+      审批备注：{{ steps.release_approval_gate.note | default('无') }}
+      检查清单：`{{ steps.preflight_summary.artifact_path }}/preflight_checklist.md`
+
+      请在 `{{ steps.generate_release_notes.artifact_path }}/` 下输出：
+      1. `release_notes.md`（变更亮点、配置影响、发布后核心观测指标与回滚触发条件）；
+      2. `output.json`（交付文件列表与发布审批摘要）。

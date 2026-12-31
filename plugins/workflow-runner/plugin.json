@@ -1,0 +1,114 @@
+{
+  "schema_version": 2,
+  "id": "workflow-runner",
+  "name": "Workflow Runner",
+  "subtitle": "Visual DAG Editor · Autonomous Dispatcher · Human Gates & Review Workbench",
+  "description": "Declarative DAG workflow orchestration for Collie (Linux/macOS, 127.0.0.1:17810): visual DAG/YAML editor & run dashboard (/plugins/workflow-runner/), autonomous shell/http/agent dispatcher with stall detection and reopen_on loops, draft diff review workbench, human gates, collie-wf CLI, and 6 built-in templates.",
+  "author": "DzAvril",
+  "license": "MIT",
+  "version": "0.4.0",
+  "min_collie_version": "0.4.14",
+  "kind": "service",
+  "icon": "activity",
+  "sidebar": {
+    "enabled": true,
+    "title": "Workflow Runner",
+    "icon": "activity"
+  },
+  "requires": {
+    "os": ["linux", "darwin"],
+    "bins": ["python3"],
+    "min_versions": {
+      "python3": "3.10"
+    }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "owner_only",
+    "network": ["127.0.0.1"]
+  },
+  "install_cmd": ["python3", "-EB", "${PLUGIN_DIR}/update.py"],
+  "update_cmd": ["python3", "-EB", "${PLUGIN_DIR}/update.py"],
+  "start_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "start"],
+  "stop_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "stop"],
+  "restart_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "restart"],
+  "status_cmd": ["python3", "-EB", "${PLUGIN_DIR}/status.py"],
+  "status_timeout_sec": 8,
+  "logs": {
+    "type": "file",
+    "path": "${COLLIE_DIR}/workflow-runner/runner.log",
+    "tail_lines": 80
+  },
+  "config_file": "${COLLIE_DIR}/workflow-runner/config.json",
+  "config_schema": [
+    {
+      "key": "port",
+      "label": "Local Web Listen Port (0 for auto)",
+      "type": "number",
+      "default": 17810,
+      "min": 0,
+      "max": 65535,
+      "help": "Binds strictly to 127.0.0.1 (avoids 7788/7796/17798/17799/17800/18765); restart service after changing."
+    },
+    {
+      "key": "refresh_seconds",
+      "label": "Dashboard Poll Interval (seconds)",
+      "type": "number",
+      "default": 3,
+      "min": 1,
+      "max": 60,
+      "help": "Read-only run dashboard poll interval (1–60 seconds); never wakes Collie Router."
+    },
+    {
+      "key": "workflows_dir",
+      "label": "Workflows Directory",
+      "type": "string",
+      "default": "~/.collie/workflows",
+      "help": "Directory storing declarative YAML workflow definitions (*.yaml / *.yml); defaults to ~/.collie/workflows."
+    },
+    {
+      "key": "default_worker_kind",
+      "label": "Default Worker Engine",
+      "type": "string",
+      "default": "claude",
+      "help": "Default engine when a workflow step omits worker_kind (dynamically supports engines registered in `collie engines ls`, e.g. claude / codex / antigravity / custom bridge plugins)."
+    },
+    {
+      "key": "default_effort",
+      "label": "Default Reasoning Effort",
+      "type": "select",
+      "default": "high",
+      "options": [
+        { "value": "low", "label": "low" },
+        { "value": "medium", "label": "medium" },
+        { "value": "high", "label": "high (default)" }
+      ],
+      "help": "Default effort hint when a workflow step does not declare effort."
+    },
+    {
+      "key": "default_timeout_sec",
+      "label": "Default Step Wall-Clock Timeout (sec, 0 = unlimited)",
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 86400,
+      "help": "Default wall-clock timeout for agent steps without timeout_sec. 0 disables hard wall-clock kills in autonomous mode in favor of stall/liveness detection (router_managed retains a 900s fallback)."
+    },
+    {
+      "key": "default_stall_timeout_sec",
+      "label": "Agent Stall/Liveness Threshold (sec, 0 = disabled)",
+      "type": "number",
+      "default": 900,
+      "min": 0,
+      "max": 86400,
+      "help": "Default inactivity threshold before reaping a stalled agent step (default 900s = 15 minutes; 0 disables stall reaping)."
+    },
+    {
+      "key": "auto_seed_builtin_workflows",
+      "label": "Auto-seed Built-in Workflows on Install/Update",
+      "type": "boolean",
+      "default": true,
+      "help": "When enabled, copies missing built-in workflow templates (e.g. code-change-review-loop.yaml, service-health-audit.yaml) without ever overwriting local edits."
+    }
+  ]
+}

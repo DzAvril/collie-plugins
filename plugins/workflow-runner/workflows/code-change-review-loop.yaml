@@ -1,0 +1,199 @@
+id: code-change-review-loop
+name: 代码改动独立 Review 与自愈闭环
+version: "1.0.0"
+status: active
+execution_mode: autonomous
+description: >-
+  本地代码改动自治质检与自愈闭环：先以零 Token shell 采集本地 Git diff 并执行单测，
+  单测失败或 Review 发现 P0 时触发本地修复与复审（最多自动返工 2 轮），最终交由人工在门禁拍板交付；
+  全流程严格本地运行，不自动执行 git push 或发送任何外部消息。
+tags:
+  - engineering
+  - code-review
+  - autonomous
+  - local-only
+
+inputs:
+  repo_path:
+    type: string
+    required: true
+    description: 本地 Git 仓库绝对路径
+  base_ref:
+    type: string
+    default: main
+    description: 对比基准分支或提交（如 main / origin/main / HEAD）
+  test_cmd:
+    type: string
+    default: pytest -q
+    description: 本地单测命令（留空则跳过单测）
+
+defaults:
+  worker_kind: claude
+  effort: high
+  timeout_sec: 0
+  stall_timeout_sec: 900
+  max_retries: 0
+
+steps:
+  - id: collect_and_test
+    title: 采集 Diff 与本地单测
+    type: shell
+    needs: []
+    safety: read_only
+    cwd: "{{ inputs.repo_path }}"
+    timeout_sec: 120
+    parse_json: true
+    output_schema:
+      type: object
+      required:
+        - has_diff
+        - diff_stat
+        - test_ok
+        - test_exit_code
+      properties:
+        has_diff:
+          type: boolean
+        diff_stat:
+          type: string
+        status_short:
+          type: string
+        test_ok:
+          type: boolean
+        test_exit_code:
+          type: integer
+        test_output:
+          type: string
+    command: >-
+      python3 -c 'import json,subprocess,sys;
+      base_ref,test_cmd=sys.argv[1],sys.argv[2];
+      diff=subprocess.check_output(["git","diff","--stat",base_ref],text=True);
+      status=subprocess.check_output(["git","status","--short"],text=True);
+      has_diff=bool(diff.strip() or status.strip());
+      proc=subprocess.run(test_cmd,shell=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) if test_cmd.strip() else None;
+      rc=0 if proc is None else int(proc.returncode);
+      out=(proc.stdout or "") if proc is not None else "";
+      print(json.dumps({"has_diff":has_diff,"diff_stat":diff[-2000:],"status_short":status[-1000:],"test_ok":rc==0,"test_exit_code":rc,"test_output":out[-3000:]},ensure_ascii=False))'
+      {{ inputs.base_ref | shell_quote }} {{ inputs.test_cmd | shell_quote }}
+
+  - id: auto_fix
+    title: 修复单测或 Review P0 问题
+    type: agent
+    needs:
+      - collect_and_test
+    when: "{{ not steps.collect_and_test.output.test_ok or run.generation > 0 }}"
+    safety: local_write
+    worker_kind: claude
+    effort: high
+    cwd: "{{ inputs.repo_path }}"
+    timeout_sec: 0
+    stall_timeout_sec: 900
+    output_schema:
+      type: object
+      required:
+        - fixed
+        - test_ok
+        - summary
+      properties:
+        fixed:
+          type: boolean
+        test_ok:
+          type: boolean
+        summary:
+          type: string
+        changed_files:
+          type: array
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`, Generation: `{{ run.generation }}`) 的本地修复步骤。
+      安全分级：**local_write（仅允许修改本地仓库文件并重跑本地测试，严禁执行 `git push`、创建远端 PR 或发送任何外部消息）**。
+
+      目标仓库：`{{ inputs.repo_path }}`
+      基准引用：`{{ inputs.base_ref }}`
+      本地单测命令：`{{ inputs.test_cmd }}`
+      首轮单测状态：`test_ok={{ steps.collect_and_test.output.test_ok }}`（exit_code=`{{ steps.collect_and_test.output.test_exit_code }}`）
+      Diff 摘要：
+      {{ steps.collect_and_test.output.diff_stat | default('(无 tracked diff)') }}
+
+      修复要求：
+      1. 若首轮单测失败，先定位并修复导致 `{{ inputs.test_cmd }}` 失败的根本原因；
+      2. 若当前为 Review 返工轮次（`run.generation > 0`），请先查看 `{{ run.run_dir }}/independent_review/` 下最近一轮的 `output.json`，逐项修复全部 P0 / 阻塞问题；
+      3. 修改完成后务必在本地重跑 `{{ inputs.test_cmd }}`（若非空）确认全部通过；
+      4. 严禁执行 `git push`、远端写操作或对外通知；
+      5. 将结构化修复结果写入 `{{ steps.auto_fix.artifact_path }}/output.json`（含 `fixed`, `test_ok`, `summary`, 可选 `changed_files`）。
+
+  - id: independent_review
+    title: 独立 Code Review
+    type: agent
+    needs:
+      - collect_and_test
+      - auto_fix
+    when: "{{ steps.collect_and_test.output.has_diff or steps.auto_fix.status == 'completed' }}"
+    safety: read_only
+    worker_kind: codex
+    effort: high
+    cwd: "{{ inputs.repo_path }}"
+    timeout_sec: 0
+    stall_timeout_sec: 900
+    output_schema:
+      type: object
+      required:
+        - p0_count
+        - p1_count
+        - verdict
+        - summary
+      properties:
+        p0_count:
+          type: integer
+        p1_count:
+          type: integer
+        verdict:
+          type: string
+          enum:
+            - approve
+            - request_changes
+            - comment
+        summary:
+          type: string
+        findings:
+          type: array
+    reopen_on:
+      when: "{{ output.p0_count > 0 }}"
+      target: auto_fix
+      max_loops: 2
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`, Generation: `{{ run.generation }}`) 的独立代码审查步骤。
+      安全分级：**read_only（仅只读分析代码与 git diff，严禁修改仓库文件、严禁执行 `git push` 或发送任何外部消息）**。
+
+      目标仓库：`{{ inputs.repo_path }}`
+      基准引用：`{{ inputs.base_ref }}`
+      前置单测结果：`test_ok={{ steps.collect_and_test.output.test_ok }}`
+      修复步骤状态：`{{ steps.auto_fix.status }}`（摘要：{{ steps.auto_fix.summary | default('未触发修复') }}）
+
+      审查要求：
+      1. 检查 `{{ inputs.repo_path }}` 相对 `{{ inputs.base_ref }}` 的全部本地改动（含暂存与工作区改动），重点核查正确性、安全边界、并发/状态一致性与回归风险；
+      2. 严格区分 P0（阻断交付，将自动触发 `auto_fix` 返工，最多 2 轮）与 P1（建议修复项）；
+      3. 将符合 `output_schema` 的结构化审查结论写入 `{{ steps.independent_review.artifact_path }}/output.json`（必填 `p0_count`, `p1_count`, `verdict`, `summary`，可选 `findings`）。
+
+  - id: deliver_gate
+    title: 交付 / 提 PR 人工拍板
+    type: gate
+    needs:
+      - independent_review
+    safety: read_only
+    gate_prompt: |
+      本地代码改动与独立 Code Review 已完成（本工作流严格本地运行，未执行 git push 或对外发送）：
+      - 目标仓库：`{{ inputs.repo_path }}`（基准：`{{ inputs.base_ref }}`）
+      - Review 结论：{{ steps.independent_review.output.verdict | default('unknown') }}（P0={{ steps.independent_review.output.p0_count | default(0) }}，P1={{ steps.independent_review.output.p1_count | default(0) }}）
+      - 审查摘要：{{ steps.independent_review.output.summary | default('无') }}
+      - 评审产物：`{{ steps.independent_review.artifact_path }}/output.json`
+
+      请拍板下一步动作：
+    options:
+      - label: 批准交付 / 准备推送与提 PR
+        value: approve_deliver
+        description: 确认评审通过，后续由人工或显式命令执行 git push 与提 PR
+      - label: 再补一轮修复
+        value: request_fix
+        description: 暂不交付，需继续在本地补充修复并复审
+      - label: 暂缓搁置
+        value: defer
+        description: 保留本地改动与评审产物，暂不交付

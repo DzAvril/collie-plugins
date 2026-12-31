@@ -1,0 +1,158 @@
+id: rfc-design-review
+name: 技术方案 RFC 评审
+version: "1.0.0"
+description: >-
+  对技术设计文档或 RFC 开展结构化评审：并行扫描目标代码库影响面与架构/安全/迁移权衡点，
+  扇入产出评审意见与待澄清问题清单，经人工拍板定稿后自动拆解可执行研发任务列表。
+tags:
+  - architecture
+  - rfc
+  - design-review
+  - read-only
+
+inputs:
+  rfc_path:
+    type: string
+    required: true
+    description: RFC 或设计文档本地路径（例如 docs/rfc-042.md）
+  repo_path:
+    type: string
+    default: "."
+    description: 关联代码库路径
+  review_focus:
+    type: string
+    default: all
+    enum: [all, architecture, security, performance, migration]
+    description: 重点评审维度
+
+defaults:
+  worker_kind: claude
+  effort: high
+  timeout_sec: 600
+  max_retries: 1
+
+steps:
+  - id: codebase_impact_scan
+    title: 代码库影响面与契约核查
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      impacted_modules: "list of modules/files/APIs affected by the RFC"
+      compatibility_risks: "list of breaking-change or schema migration risks"
+      assumptions_mismatch: "list of RFC assumptions that diverge from current code"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行评审步骤（影响面核查）。
+      安全分级：**read_only（严禁修改文档或代码）**。
+
+      RFC 文档：`{{ inputs.rfc_path }}`
+      目标代码库：`{{ inputs.repo_path }}`
+      重点维度：`{{ inputs.review_focus }}`
+
+      请通读 RFC 并对照实际代码库核查：
+      1. RFC 涉及的所有模块、数据结构、存储 Schema 与外部接口契约；
+      2. 文档假设与当前代码实现是否存在偏差；
+      3. 向后兼容、灰度升级与数据迁移路径是否完整。
+
+      交付要求：将结果写入 `{{ steps.codebase_impact_scan.artifact_path }}/output.json`。
+
+  - id: risk_tradeoff_review
+    title: 架构安全与运维权衡评审
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      design_gaps: "list of missing failure modes, observability, or rollback details"
+      alternatives: "list of simpler or safer alternative approaches"
+      open_questions: "list of questions requiring author clarification"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行评审步骤（架构与风险评审）。
+      安全分级：**read_only**。
+
+      RFC 文档：`{{ inputs.rfc_path }}`，重点维度：`{{ inputs.review_focus }}`。
+      请从以下角度挑刺与权衡：
+      1. 失败模式、超时重试、幂等性与并发边界是否定义充分；
+      2. 安全边界、权限最小化与可观测性（指标/日志/告警）是否完备；
+      3. 是否存在更低复杂度或更低迁移风险的替代方案。
+
+      交付要求：将结果写入 `{{ steps.risk_tradeoff_review.artifact_path }}/output.json`。
+
+  - id: rfc_critique_merge
+    title: 评审意见与阻塞项综合
+    type: auto
+    needs:
+      - codebase_impact_scan
+      - risk_tradeoff_review
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      recommendation: "approve | approve_with_changes | revise"
+      blocking_count: "integer"
+      open_questions_count: "integer"
+      summary_points: "list of top review points"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的评审综合步骤。
+      安全分级：**read_only**。
+
+      请汇总上游两路评审产物：
+      - 影响面核查：`{{ steps.codebase_impact_scan.artifact_path }}/output.json`（摘要：{{ steps.codebase_impact_scan.summary }}）
+      - 架构风险评审：`{{ steps.risk_tradeoff_review.artifact_path }}/output.json`（摘要：{{ steps.risk_tradeoff_review.summary }}）
+
+      请输出：
+      1. 结构化评审结论写入 `{{ steps.rfc_critique_merge.artifact_path }}/output.json`；
+      2. 清晰可读的 Markdown 评审意见文档 `{{ steps.rfc_critique_merge.artifact_path }}/rfc_review.md`（区分阻塞问题、建议改进与待确认问题）。
+
+  - id: rfc_decision_gate
+    title: RFC 评审定稿拍板
+    type: gate
+    needs:
+      - rfc_critique_merge
+    safety: read_only
+    prompt: |
+      RFC `{{ inputs.rfc_path }}`（重点：`{{ inputs.review_focus }}`）评审汇总已完成：
+      - 摘要：{{ steps.rfc_critique_merge.summary }}
+      - 建议结论：{{ steps.rfc_critique_merge.output.recommendation | default('见报告') }}（阻塞项={{ steps.rfc_critique_merge.output.blocking_count | default(0) }}）
+      - 评审意见：`{{ steps.rfc_critique_merge.artifact_path }}/rfc_review.md`
+
+      请拍板方案状态：
+    options:
+      - label: 批准方案并拆解实施任务
+        description: 认可当前方案，生成分阶段研发任务与验收标准清单
+      - label: 修订方案后复审
+        description: 保留评审意见，暂不拆解任务（修订后可从上游步骤 Reopen 复审）
+      - label: 搁置方案
+        description: 结束本次 RFC 评审
+
+  - id: task_breakdown
+    title: 研发任务与里程碑拆解
+    type: auto
+    needs:
+      - rfc_decision_gate
+    when: "{{ steps.rfc_decision_gate.choice == '批准方案并拆解实施任务' }}"
+    safety: local_write
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 300
+    max_retries: 0
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的实施任务拆解步骤。
+      安全分级：**local_write（仅写本地产物目录）**。
+
+      RFC 文档：`{{ inputs.rfc_path }}`
+      评审意见：`{{ steps.rfc_critique_merge.artifact_path }}/rfc_review.md`
+      拍板备注：{{ steps.rfc_decision_gate.note | default('无') }}
+
+      请在 `{{ steps.task_breakdown.artifact_path }}/` 下输出：
+      1. `implementation_plan.md`：按依赖顺序拆解的里程碑、子任务、测试验证项与回滚检查点；
+      2. `output.json`：包含任务数量、预估阶段数与关键风险缓解项。
