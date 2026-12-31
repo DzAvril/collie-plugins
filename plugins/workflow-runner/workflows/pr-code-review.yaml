@@ -1,0 +1,196 @@
+id: pr-code-review
+name: PR 代码深度审查
+version: "1.0.0"
+description: >-
+  对指定本地代码仓库的分支或 PR 变更执行并行多维代码审查：安全与边界审计、性能与并发检查、测试覆盖与回归核查，
+  扇入汇总 P0/P1/P2 问题与验证建议，经人工拍板后按需输出结构化修复方案清单。
+tags:
+  - engineering
+  - code-review
+  - pr
+  - read-only
+
+inputs:
+  repo_path:
+    type: string
+    required: true
+    default: "."
+    description: 本地 Git 仓库路径（例如 ./my-service）
+  base_ref:
+    type: string
+    default: main
+    description: 对比基准分支或提交（如 main / origin/main / HEAD~3）
+  pr_title:
+    type: string
+    default: "变更评审"
+    description: PR 或变更主题简述
+  strictness:
+    type: string
+    default: standard
+    enum: [quick, standard, strict]
+    description: 审查严格度档位
+
+defaults:
+  worker_kind: claude
+  effort: high
+  timeout_sec: 600
+  max_retries: 1
+
+steps:
+  - id: security_audit
+    title: 安全与边界审计
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      findings: "list of security/auth/validation findings with file and line"
+      p0_count: "integer"
+      p1_count: "integer"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行审查步骤（安全与边界审计）。
+      安全分级：**read_only（仅只读分析代码与 git diff，严禁修改代码或推送远端）**。
+
+      目标仓库：`{{ inputs.repo_path }}`
+      基准引用：`{{ inputs.base_ref }}`
+      变更主题：`{{ inputs.pr_title }}`（严格度：`{{ inputs.strictness }}`）
+
+      请重点审查 diff 中涉及的：
+      1. 鉴权/权限校验、输入验证、路径穿越、注入（SQL/命令/模板/XSS）与凭据泄露风险；
+      2. 边界条件（空值、超大输入、非法编码、符号链接）及错误处理是否吞错或泄漏内部堆栈；
+      3. 配置、依赖与安全默认项是否安全收紧。
+
+      交付要求：
+      - 将结构化审查发现写入 `{{ steps.security_audit.artifact_path }}/output.json`（含 `findings`, `p0_count`, `p1_count`）；
+      - 完成后汇报简明摘要供汇总阶段扇入。
+
+  - id: perf_concurrency_audit
+    title: 性能与并发正确性审计
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      findings: "list of concurrency/performance/resource-leak findings"
+      p0_count: "integer"
+      p1_count: "integer"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行审查步骤（性能与并发审计）。
+      安全分级：**read_only（仅只读分析代码，严禁改动仓库）**。
+
+      目标仓库：`{{ inputs.repo_path }}`，基准引用：`{{ inputs.base_ref }}`（严格度：`{{ inputs.strictness }}`）。
+      请重点核查：
+      1. 并发竞态（TOCTOU、双写覆盖、事务隔离缺失、锁粒度/死锁风险）；
+      2. 资源生命周期（文件句柄、连接、子进程回收、内存/轮询放大、N+1 查询）；
+      3. 算法复杂度退化与大输入下的超时/阻塞风险。
+
+      交付要求：
+      - 将结构化发现写入 `{{ steps.perf_concurrency_audit.artifact_path }}/output.json`（含 `findings`, `p0_count`, `p1_count`）；
+      - 完成后汇报简明摘要。
+
+  - id: test_coverage_audit
+    title: 测试覆盖与可维护性核查
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      missing_tests: "list of uncovered edge cases or regressions"
+      maintainability_notes: "list of readability/API contract notes"
+      findings: "list of structured findings"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行审查步骤（测试与可维护性核查）。
+      安全分级：**read_only（仅只读检查代码与测试，严禁写文件）**。
+
+      目标仓库：`{{ inputs.repo_path }}`，基准引用：`{{ inputs.base_ref }}`，主题：`{{ inputs.pr_title }}`。
+      请重点核查：
+      1. 核心改动路径与异常分支是否已有对应单测/回归测试；
+      2. 向后兼容性、API 契约一致性与文档/注释是否同步更新；
+      3. 代码结构清晰度、重复逻辑与过度耦合点。
+
+      交付要求：
+      - 将结构化结果写入 `{{ steps.test_coverage_audit.artifact_path }}/output.json`（含 `missing_tests`, `maintainability_notes`, `findings`）；
+      - 完成后汇报简明摘要。
+
+  - id: review_synthesis
+    title: 评审结论分级汇总
+    type: auto
+    needs:
+      - security_audit
+      - perf_concurrency_audit
+      - test_coverage_audit
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      verdict: "approve | request_changes | comment"
+      p0_count: "integer"
+      p1_count: "integer"
+      p2_count: "integer"
+      ranked_findings: "list of deduplicated findings sorted by severity"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的扇入汇总步骤。
+      安全分级：**read_only**。
+
+      请综合读取三路并行审查产物并去重分级：
+      - 安全审计：`{{ steps.security_audit.artifact_path }}/output.json`（摘要：{{ steps.security_audit.summary }}）
+      - 性能并发：`{{ steps.perf_concurrency_audit.artifact_path }}/output.json`（摘要：{{ steps.perf_concurrency_audit.summary }}）
+      - 测试维护：`{{ steps.test_coverage_audit.artifact_path }}/output.json`（摘要：{{ steps.test_coverage_audit.summary }}）
+
+      交付要求：
+      - 按 P0（阻断合入）/ P1（高危必改）/ P2（建议优化）去重排序，给出明确结论（`approve | request_changes | comment`）；
+      - 写入结构化汇总 `{{ steps.review_synthesis.artifact_path }}/output.json`；
+      - 写入可读的 Markdown 评审报告 `{{ steps.review_synthesis.artifact_path }}/review_report.md`。
+
+  - id: review_gate
+    title: 审查处理决策门禁
+    type: gate
+    needs:
+      - review_synthesis
+    safety: read_only
+    prompt: |
+      PR「{{ inputs.pr_title }}」（`{{ inputs.repo_path }}` vs `{{ inputs.base_ref }}`）深度审查已完成：
+      - 汇总摘要：{{ steps.review_synthesis.summary }}
+      - 分级统计：P0={{ steps.review_synthesis.output.p0_count | default(0) }}，P1={{ steps.review_synthesis.output.p1_count | default(0) }}，P2={{ steps.review_synthesis.output.p2_count | default(0) }}
+      - 详细报告：`{{ steps.review_synthesis.artifact_path }}/review_report.md`
+
+      请拍板后续动作：
+    options:
+      - label: 生成修复计划与测试清单
+        description: 在本地产物目录输出逐项修复指引与补测清单（不直接改动目标仓库）
+      - label: 仅保留评审报告结案
+        description: 跳过修复清单生成，直接结束本次评审
+
+  - id: generate_fix_plan
+    title: 输出本地修复计划清单
+    type: auto
+    needs:
+      - review_gate
+    when: "{{ steps.review_gate.choice == '生成修复计划与测试清单' }}"
+    safety: local_write
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 300
+    max_retries: 0
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的本地文档交付步骤。
+      安全分级：**local_write（仅允许写入本步骤产物目录，严禁直接修改目标仓库或发送外部消息）**。
+
+      评审报告：`{{ steps.review_synthesis.artifact_path }}/review_report.md`
+      结构化汇总：`{{ steps.review_synthesis.artifact_path }}/output.json`
+      拍板备注：{{ steps.review_gate.note | default('无') }}
+
+      请在 `{{ steps.generate_fix_plan.artifact_path }}/` 中产出：
+      1. `fix_plan.md`：按优先级排序的逐项改动建议、风险点与回归测试用例设计；
+      2. `output.json`：包含交付文件列表与预计修复工作量评估。

@@ -1,0 +1,183 @@
+id: incident-rca
+name: 线上故障排查与根因分析
+version: "1.0.0"
+description: >-
+  面向线上异常与告警的标准化根因排查流：并行开展错误日志聚类、指标与资源异常扫描、近期变更回溯，
+  扇入形成时间线与根因假设矩阵，经人工门禁确认后输出本地止损手册或复盘报告。
+tags:
+  - sre
+  - incident
+  - rca
+  - read-only
+
+inputs:
+  service_name:
+    type: string
+    required: true
+    description: 故障涉及的服务或模块名称
+  incident_summary:
+    type: string
+    required: true
+    description: 告警现象或用户反馈的故障简述
+  time_window:
+    type: string
+    default: last_2h
+    description: 排查时间窗口（例如 last_2h 或 2026-12-25T10:00Z..12:00Z）
+  severity:
+    type: string
+    default: sev2
+    enum: [sev1, sev2, sev3]
+    description: 故障严重等级
+
+defaults:
+  worker_kind: claude
+  effort: high
+  timeout_sec: 600
+  max_retries: 1
+
+steps:
+  - id: log_error_triage
+    title: 错误日志与堆栈聚类
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      top_error_signatures: "list of clustered error signatures with counts and first_seen"
+      affected_endpoints: "list of impacted APIs or jobs"
+      evidence_notes: "list of key log excerpts"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行排查步骤（错误日志聚类）。
+      安全分级：**read_only（仅只读检索日志与状态，严禁线上写操作或发送外部消息）**。
+
+      故障服务：`{{ inputs.service_name }}`（等级：`{{ inputs.severity }}`）
+      现象描述：{{ inputs.incident_summary }}
+      时间窗口：`{{ inputs.time_window }}`
+
+      请执行只读日志排查：
+      1. 识别窗口内突增的错误码、异常堆栈与超时模式；
+      2. 标注首次出现时间（first_seen）与受影响接口/上游/下游；
+      3. 将结构化结果写入 `{{ steps.log_error_triage.artifact_path }}/output.json`。
+
+  - id: metrics_anomaly_scan
+    title: 指标突变与资源水位核查
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      anomalies: "list of metric spikes/drops with timestamps"
+      resource_bottlenecks: "list of CPU/memory/IO/connection-pool bottlenecks"
+      blast_radius: "summary of impacted regions/instances"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行排查步骤（指标与水位核查）。
+      安全分级：**read_only（仅只读查询监控与主机指标）**。
+
+      故障服务：`{{ inputs.service_name }}`，窗口：`{{ inputs.time_window }}`，现象：{{ inputs.incident_summary }}。
+      请核查：
+      1. QPS、错误率、P50/P99 延迟拐点时间；
+      2. CPU、内存、磁盘 IO、连接池、队列积压与依赖下游延迟变化；
+      3. 爆炸半径（单实例 / 单集群 / 全量）。
+      请将结果写入 `{{ steps.metrics_anomaly_scan.artifact_path }}/output.json`。
+
+  - id: recent_change_diff
+    title: 近期发布与配置变更回溯
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      changes: "list of recent code/config/infra changes sorted by time"
+      suspect_changes: "list of changes correlated with incident onset"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行排查步骤（变更回溯）。
+      安全分级：**read_only**。
+
+      目标服务：`{{ inputs.service_name }}`，窗口：`{{ inputs.time_window }}`。
+      请梳理故障前后的代码发布、配置推送、扩缩容、路由切换与依赖升级记录，识别时间相关性最高的变更项，
+      写入 `{{ steps.recent_change_diff.artifact_path }}/output.json`。
+
+  - id: rca_synthesis
+    title: 时间线与根因假设综合
+    type: auto
+    needs:
+      - log_error_triage
+      - metrics_anomaly_scan
+      - recent_change_diff
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      primary_hypothesis: "string"
+      confidence: "high | medium | low"
+      timeline: "list of timestamped incident events"
+      mitigation_options: "list of non-destructive rollback/mitigation candidates"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的根因综合步骤。
+      安全分级：**read_only**。
+
+      请交叉比对三路并行排查证据：
+      - 错误日志：`{{ steps.log_error_triage.artifact_path }}/output.json`（摘要：{{ steps.log_error_triage.summary }}）
+      - 指标水位：`{{ steps.metrics_anomaly_scan.artifact_path }}/output.json`（摘要：{{ steps.metrics_anomaly_scan.summary }}）
+      - 变更回溯：`{{ steps.recent_change_diff.artifact_path }}/output.json`（摘要：{{ steps.recent_change_diff.summary }}）
+
+      请输出：
+      1. 精确故障时间线与排他性根因假设排序（区分已证实证据与待验证假设）；
+      2. 可选止损/回滚方案及各自风险与验证步骤；
+      3. 将结构化结果写入 `{{ steps.rca_synthesis.artifact_path }}/output.json`，并将草稿写入 `{{ steps.rca_synthesis.artifact_path }}/rca_draft.md`。
+
+  - id: mitigation_gate
+    title: 止损与复盘方案拍板
+    type: gate
+    needs:
+      - rca_synthesis
+    safety: read_only
+    prompt: |
+      服务 `{{ inputs.service_name }}`（{{ inputs.severity }}）根因排查综合已完成：
+      - 摘要：{{ steps.rca_synthesis.summary }}
+      - 主要假设：{{ steps.rca_synthesis.output.primary_hypothesis | default('见 rca_draft.md') }}（置信度：{{ steps.rca_synthesis.output.confidence | default('unknown') }}）
+      - 草稿：`{{ steps.rca_synthesis.artifact_path }}/rca_draft.md`
+
+      请拍板下一步动作：
+    options:
+      - label: 生成止损手册与复盘报告
+        description: 在本地落盘标准化回滚/止损 Runbook 与 Postmortem 复盘文档
+      - label: 仅生成复盘报告
+        description: 仅在本地整理 Postmortem 复盘文档与后续改进项
+      - label: 暂不归档（待补充排查）
+        description: 跳过文档生成，如需补充证据可对上游步骤执行 Reopen
+
+  - id: write_postmortem
+    title: 落盘止损手册与复盘文档
+    type: auto
+    needs:
+      - mitigation_gate
+    when: "{{ steps.mitigation_gate.choice != '暂不归档（待补充排查）' }}"
+    safety: local_write
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 300
+    max_retries: 0
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的本地交付步骤。
+      安全分级：**local_write（仅写本地产物目录，严禁自动执行线上回滚或外发消息）**。
+
+      人工决策：`{{ steps.mitigation_gate.choice }}`
+      补充备注：{{ steps.mitigation_gate.note | default('无') }}
+      RCA 草稿：`{{ steps.rca_synthesis.artifact_path }}/rca_draft.md`
+
+      请在 `{{ steps.write_postmortem.artifact_path }}/` 下输出：
+      1. `postmortem.md`（包含背景、影响面、时间线、根因、5-Whys 与长期预防 Action Items）；
+      2. 若拍板包含止损手册，额外输出 `mitigation_runbook.md`（含前置确认项、回滚命令模板与恢复验收标准）；
+      3. 将落盘文件清单写入 `{{ steps.write_postmortem.artifact_path }}/output.json`。

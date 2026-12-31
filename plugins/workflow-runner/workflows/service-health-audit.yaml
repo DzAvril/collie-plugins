@@ -1,0 +1,185 @@
+id: service-health-audit
+name: 服务健康巡检与风险体检
+version: "1.0.0"
+description: >-
+  对指定服务执行只读多维健康体检：并行扇出核查部署拓扑/配置与近 N 天流量/节点资源水位，
+  扇入汇总产出 P0/P1 风险分级与 --dry-run 级整改建议，经人工门禁拍板后按需本地归档报告。
+tags:
+  - sre
+  - audit
+  - read-only
+  - dag-demo
+
+inputs:
+  service_name:
+    type: string
+    required: true
+    description: 目标服务名称（例如 payments-api 或 default/orders-svc）
+  window_days:
+    type: integer
+    default: 7
+    enum: [1, 3, 7, 14, 30]
+    description: 流量与节点水位统计窗口（天）
+  env:
+    type: string
+    default: prod
+    enum: [prod, staging, canary]
+    description: 巡检环境（仅只读查询）
+  report_dir:
+    type: string
+    default: "~/.collie/workflow-runner/reports"
+    description: 本地体检报告归档目录
+
+defaults:
+  worker_kind: claude
+  effort: high
+  timeout_sec: 600
+  max_retries: 1
+
+steps:
+  - id: topo_audit
+    title: 拓扑与变更核查
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      clusters: "list of cluster deployment summaries"
+      hpa_quota_risks: "list of HPA/quota headroom findings"
+      anti_affinity_ok: "boolean"
+      graceful_shutdown_ok: "boolean"
+      recent_changes: "list of recent deploys/config changes"
+      findings: "list of structured risk items"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的第 1 步（与 `traffic_host_audit` 并行）。
+      安全分级：**read_only（严禁任何线上写入、发布、扩缩容或外部消息发送）**。
+
+      目标服务：`{{ inputs.service_name }}`，环境=`{{ inputs.env }}`。
+      请仅使用只读查询核查以下维度：
+      1. 跨可用区/集群部署拓扑、副本分布与单区容灾冗余；
+      2. HPA 弹性上下限与集群资源配额（Quota）水位、余量瓶颈；
+      3. 反亲和调度策略、优雅退服（preStop / graceful shutdown）配置是否健全；
+      4. 近 {{ inputs.window_days }} 天内的发布记录与关键配置变更。
+
+      交付要求：
+      - 将完整结构化结果写入 `{{ steps.topo_audit.artifact_path }}/output.json`（包含 `clusters`, `hpa_quota_risks`, `anti_affinity_ok`, `graceful_shutdown_ok`, `recent_changes`, `findings` 字段）；
+      - 完成后向编排引擎汇报简明摘要（供下游 `risk_synthesis` 扇入）。
+
+  - id: traffic_host_audit
+    title: 流量与节点水位核查
+    type: auto
+    needs: []
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      peak_qps: "number"
+      p99_ms: "number"
+      error_rate: "number"
+      resource_utilization: "object (gpu/cpu/mem peak & avg)"
+      host_stacking_risks: "list of single-node stacking findings"
+      high_psi_hosts: "list of nodes with elevated CPU/IO/Mem pressure"
+      findings: "list of structured risk items"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的并行核查步骤（与 `topo_audit` 并行）。
+      安全分级：**read_only（严禁任何线上写入或外部消息发送）**。
+
+      目标服务：`{{ inputs.service_name }}`，环境=`{{ inputs.env }}`，统计窗口=近 {{ inputs.window_days }} 天。
+      请仅使用只读监控与节点查询核查以下维度：
+      1. 近 {{ inputs.window_days }} 天峰值 QPS、P99 延迟、核心错误率及明显毛刺时段；
+      2. GPU / CPU / 内存峰值与均值水位；
+      3. 单节点多实例堆叠分布（单点爆炸半径）；
+      4. 高负载压力（CPU / Memory / IO PSI）或存在硬件告警的节点列表。
+
+      交付要求：
+      - 将完整结构化结果写入 `{{ steps.traffic_host_audit.artifact_path }}/output.json`（包含 `peak_qps`, `p99_ms`, `error_rate`, `resource_utilization`, `host_stacking_risks`, `high_psi_hosts`, `findings` 字段）；
+      - 完成后向编排引擎汇报简明摘要。
+
+  - id: risk_synthesis
+    title: 风险综合评估与整改建议
+    type: auto
+    needs:
+      - topo_audit
+      - traffic_host_audit
+    safety: read_only
+    worker_kind: claude
+    effort: high
+    timeout_sec: 600
+    max_retries: 1
+    output_schema:
+      overall_level: "healthy | attention | critical"
+      p0_count: "integer"
+      p1_count: "integer"
+      p2_count: "integer"
+      risks: "list of prioritized risk items with evidence"
+      dry_run_remediations: "list of non-destructive dry-run remediation commands/plans"
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的扇入汇总步骤。
+      安全分级：**read_only（仅分析综合，不执行任何线上写操作）**。
+
+      目标服务：`{{ inputs.service_name }}`（环境：`{{ inputs.env }}`，窗口：近 {{ inputs.window_days }} 天）。
+      请读取上游两个并行步骤的实测证据：
+      - 拓扑与变更核查产物：`{{ steps.topo_audit.artifact_path }}/output.json`（摘要：{{ steps.topo_audit.summary }}）
+      - 流量与节点核查产物：`{{ steps.traffic_host_audit.artifact_path }}/output.json`（摘要：{{ steps.traffic_host_audit.summary }}）
+
+      请按以下固定 Rubric 进行分级综合：
+      - **P0（高危立即止损）**：单点故障/无反亲和堆叠超阈值、配额逼近硬顶、持续错误率/延迟违约、高负载故障节点未摘除；
+      - **P1（中期隐患限期整改）**：优雅退服缺失、HPA 边界失衡、峰谷余量不足、单可用区倾斜；
+      - **P2（治理优化）**：监控/告警覆盖缺口、低优先级配置规范项。
+
+      交付要求：
+      - 为每条 P0/P1 隐患提供 `--dry-run` 级可执行整改建议与前置验证清单；
+      - 将结构化结果写入 `{{ steps.risk_synthesis.artifact_path }}/output.json`（务必含 `overall_level`, `p0_count`, `p1_count`, `p2_count`, `risks`, `dry_run_remediations`）；
+      - 将 Markdown 体检草稿写入 `{{ steps.risk_synthesis.artifact_path }}/report_draft.md`。
+
+  - id: delivery_gate
+    title: 交付方式人工拍板
+    type: gate
+    needs:
+      - risk_synthesis
+    safety: read_only
+    prompt: |
+      服务 `{{ inputs.service_name }}`（{{ inputs.env }}）健康体检汇总已完成：
+      - 综合摘要：{{ steps.risk_synthesis.summary }}
+      - 隐患统计：P0={{ steps.risk_synthesis.output.p0_count | default(0) }}，P1={{ steps.risk_synthesis.output.p1_count | default(0) }}，P2={{ steps.risk_synthesis.output.p2_count | default(0) }}
+      - 草稿路径：`{{ steps.risk_synthesis.artifact_path }}/report_draft.md`
+
+      请拍板后续本地交付动作：
+    options:
+      - label: 仅本地归档报告
+        description: 仅将结构化体检报告落盘至本地归档目录，不生成额外整改清单
+      - label: 归档并输出告警/配置补齐清单
+        description: 本地归档报告并同步生成待审的告警规则与配置补齐清单草稿（仅本地落盘，不自动写线上）
+      - label: 中止不归档
+        description: 跳过归档步骤，直接结束本次体检 Run
+
+  - id: archive_deliver
+    title: 本地归档与交付结案
+    type: auto
+    needs:
+      - delivery_gate
+    when: "{{ steps.delivery_gate.choice != '中止不归档' }}"
+    safety: local_write
+    worker_kind: claude
+    effort: medium
+    timeout_sec: 300
+    max_retries: 0
+    prompt: |
+      你正在执行工作流 `{{ workflow.name }}` (Run: `{{ run.id }}`) 的收尾本地归档步骤。
+      安全分级：**local_write（仅允许写入本地归档文件，严禁修改线上服务或发送外部消息）**。
+
+      人工拍板决策：`{{ steps.delivery_gate.choice }}`
+      补充备注：{{ steps.delivery_gate.note | default('无') }}
+      综合草稿：`{{ steps.risk_synthesis.artifact_path }}/report_draft.md`
+      结构化评估：`{{ steps.risk_synthesis.artifact_path }}/output.json`
+      归档目标目录：`{{ inputs.report_dir }}`
+
+      请完成：
+      1. 在 `{{ inputs.report_dir }}` 下生成带时间戳与服务名命名的最终结构化 Markdown 体检报告，并在 `{{ steps.archive_deliver.artifact_path }}/` 留存副本；
+      2. 若拍板为「归档并输出告警/配置补齐清单」，额外在同目录生成待人工审核的告警规则与配置补齐 `--dry-run` 清单文件；
+      3. 将归档文件路径列表写入 `{{ steps.archive_deliver.artifact_path }}/output.json` 并结案。

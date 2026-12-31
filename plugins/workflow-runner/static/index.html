@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" data-theme-color="light" content="#ffffff">
+  <meta name="theme-color" data-theme-color="dark" content="#111113">
+  <title>Workflow Runner · Collie</title>
+  <link rel="icon" href="./icon.svg?v=0.4.0" type="image/svg+xml">
+  <script src="./appearance.js?v=0.4.0"></script>
+  <link rel="stylesheet" href="./style.css?v=0.4.0">
+  <script src="./dag.js?v=0.4.0" defer></script>
+  <script src="./review.js?v=0.4.0" defer></script>
+  <script src="./app.js?v=0.4.0" defer></script>
+</head>
+<body>
+  <div id="app-shell" class="app-shell" data-mode="edit" data-view="dag" data-mobile-pane="canvas">
+    <!-- 1. Top Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-left">
+        <a class="back-link" href="../../" title="返回 Collie 主界面">← Collie</a>
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2.5" y="3" width="6.5" height="5" rx="1.5"/>
+            <rect x="15" y="3" width="6.5" height="5" rx="1.5"/>
+            <rect x="8.75" y="16" width="6.5" height="5" rx="1.5"/>
+            <path d="M5.75 8v2.5c0 1.4 1.1 2.5 2.5 2.5h7.5c1.4 0 2.5-1.1 2.5-2.5V8"/>
+            <path d="M12 13v3"/>
+          </svg>
+          <span class="brand-title">Workflow Runner</span>
+          <span id="meta-version" class="version-pill">v0.4.0</span>
+        </div>
+        <span class="divider-v" aria-hidden="true"></span>
+        <div class="active-context">
+          <span id="ctx-name" class="ctx-name">未选择工作流</span>
+          <button id="ctx-dirty" type="button" class="badge badge-warn hidden" title="当前工作流有未保存的编辑草稿">未保存</button>
+          <span id="ctx-draft-pill" class="badge badge-draft hidden">待审草案</span>
+          <span id="ctx-mode-pill" class="badge badge-run hidden">运行态</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div id="view-segmented" class="segmented" role="tablist" aria-label="视图切换">
+          <button id="tab-dag" type="button" class="seg-btn active" role="tab" aria-selected="true">DAG 视图</button>
+          <button id="tab-yaml" type="button" class="seg-btn" role="tab" aria-selected="false">YAML 源码</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-pending-gates" type="button" class="btn btn-xs btn-pending-gate hidden" title="点击直达待拍板的人工卡点"></button>
+        <button id="validation-pill" type="button" class="validation-pill hidden" role="status" aria-expanded="false"></button>
+        <button id="btn-validate" type="button" class="btn btn-ghost desktop-only-btn" title="实时校验 DAG 环路、依赖、引用与 Schema">校验</button>
+        <button id="btn-save" type="button" class="btn btn-secondary" title="校验并写回工作流 YAML (Ctrl/Cmd+S)">保存</button>
+        <button id="btn-run" type="button" class="btn btn-primary" title="填写入参启动 Run 或复制 /wf 指令">▶ 运行</button>
+        <button id="btn-theme" type="button" class="btn btn-icon desktop-only-btn" title="切换浅色 / 深色主题" aria-label="切换主题">◐</button>
+        <div class="more-menu-wrap">
+          <button id="btn-more-menu" type="button" class="btn btn-icon" title="更多操作" aria-label="更多操作" aria-expanded="false">⋯</button>
+          <div id="more-menu-popover" class="more-menu-popover hidden" role="menu">
+            <button id="more-toggle-yaml" type="button" class="more-menu-item" role="menuitem">⌗ 高级：查看 / 编辑 YAML</button>
+            <button id="more-toggle-drag-lock" type="button" class="more-menu-item hidden" role="menuitem">✎ 解锁高级拓扑编辑</button>
+            <button id="more-create-draft" type="button" class="more-menu-item hidden" role="menuitem">✎ 创建修订草案（审阅台）</button>
+            <button id="more-validate" type="button" class="more-menu-item mobile-only-btn" role="menuitem">✓ 校验当前工作流</button>
+            <button id="more-reload-disk" type="button" class="more-menu-item" role="menuitem">↻ 从磁盘重新加载</button>
+            <button id="more-theme" type="button" class="more-menu-item mobile-only-btn" role="menuitem">◐ 切换浅色 / 深色主题</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Validation Error Banner -->
+    <div id="error-banner" class="error-banner hidden" role="alert">
+      <span class="error-banner-icon">!</span>
+      <span id="error-banner-text" class="error-banner-text"></span>
+      <button id="btn-show-all-errors" type="button" class="btn-link hidden">查看全部</button>
+      <button id="btn-dismiss-error" type="button" class="btn-link" aria-label="关闭提示">关闭</button>
+    </div>
+
+    <!-- Collapsible Validation Error Drawer (in-flow below error banner, zero overlap) -->
+    <div id="validation-drawer" class="validation-drawer hidden" role="region" aria-label="全部校验错误"></div>
+
+    <!-- Main 3-Pane Workspace -->
+    <div id="workspace" class="workspace" data-mobile-pane="canvas">
+      <!-- 2. Left Sidebar -->
+      <aside class="sidebar-left" aria-label="草案、工作流与运行历史">
+        <!-- Highlighted Top Group: Pending Review Drafts -->
+        <section id="sidebar-drafts" class="sidebar-section sidebar-drafts hidden">
+          <div class="section-head">
+            <div class="section-head-stack">
+              <div class="section-title-row">
+                <h2 id="draft-section-title" class="section-title">待审草案 (0)</h2>
+                <span id="draft-count-badge" class="draft-count-pill hidden">0</span>
+              </div>
+              <span class="section-sub">Router 起草 · 30 秒审阅微调</span>
+            </div>
+          </div>
+          <div id="draft-list" class="item-list" role="listbox" aria-label="待审草案列表"></div>
+        </section>
+
+        <section class="sidebar-section sidebar-workflows">
+          <div class="section-head">
+            <div class="section-head-stack">
+              <h2 id="wf-section-title" class="section-title">工作流定义</h2>
+              <span class="section-sub">已批准蓝图 · 可直接运行</span>
+            </div>
+            <button id="btn-new-workflow" type="button" class="btn btn-xs btn-secondary">+ 新建</button>
+          </div>
+          <div id="workflow-list" class="item-list" role="listbox" aria-label="工作流定义列表"></div>
+        </section>
+
+        <section class="sidebar-section sidebar-runs">
+          <div class="section-head">
+            <div class="section-head-stack">
+              <h2 id="run-section-title" class="section-title">最近运行 Runs</h2>
+              <span class="section-sub">自治执行与人工拍板</span>
+            </div>
+            <span id="poll-indicator" class="poll-dot" title="只读自动刷新中（不唤醒 Router）"></span>
+          </div>
+          <div id="onboarding-card" class="onboarding-card hidden">
+            <div class="card-row">
+              <strong>快速上手（3 步）</strong>
+              <button id="btn-dismiss-onboarding" type="button" class="btn-link">不再提示</button>
+            </div>
+            <ol class="onboarding-steps">
+              <li>在对话让 Collie Router 起草工作流，或在上方选蓝图</li>
+              <li>在审阅台 30 秒看 Diff 轻调参数，或点「▶ 运行」</li>
+              <li>自治低 Token 执行，仅在人工卡点拍板放行</li>
+            </ol>
+          </div>
+          <div class="run-workflow-filter">
+            <select id="run-workflow-filter" class="run-workflow-select" aria-label="按工作流筛选运行">
+              <option value="">全部工作流</option>
+            </select>
+          </div>
+          <div class="run-filters" role="group" aria-label="按运行状态筛选">
+            <button type="button" class="filter-chip active" data-run-filter="all">全部</button>
+            <button type="button" class="filter-chip" data-run-filter="running">运行中</button>
+            <button type="button" class="filter-chip" data-run-filter="waiting_gate">待拍板</button>
+            <button type="button" class="filter-chip" data-run-filter="completed">已完成</button>
+            <button type="button" class="filter-chip" data-run-filter="failed">失败</button>
+          </div>
+          <div id="run-list" class="item-list" role="listbox" aria-label="最近运行列表"></div>
+        </section>
+      </aside>
+
+      <!-- 3. Center Main Area -->
+      <main class="center-stage" aria-label="DAG 审阅画布与 YAML 编辑器">
+        <!-- Direct 401 Auth Guidance Overlay -->
+        <div id="auth-gate-stage" class="auth-gate-stage hidden"></div>
+
+        <!-- Review Mode Decision Bar -->
+        <div id="review-banner" class="review-banner hidden" role="region" aria-label="草案审阅决策栏"></div>
+
+        <!-- Run Overlay Top Strip -->
+        <div id="run-banner" class="run-banner hidden">
+          <div class="run-banner-left">
+            <span id="run-banner-status" class="status-pill"></span>
+            <span id="run-banner-mode" class="badge hidden"></span>
+            <span id="run-banner-id" class="mono"></span>
+            <span id="run-banner-meta" class="muted"></span>
+          </div>
+          <div class="run-banner-actions">
+            <button id="btn-run-rerun" type="button" class="btn btn-xs btn-secondary" title="用本次运行的相同入参预填并再次启动">↻ 同参重跑</button>
+            <button id="btn-run-new-params" type="button" class="btn btn-xs btn-ghost" title="重新填写入参发起一次新运行">+ 新参运行</button>
+            <button id="btn-run-pause" type="button" class="btn btn-xs btn-ghost hidden">暂停</button>
+            <button id="btn-run-resume" type="button" class="btn btn-xs btn-secondary hidden">恢复</button>
+            <button id="btn-run-cancel" type="button" class="btn btn-xs btn-danger-ghost hidden" title="取消运行并同步终止在途 Agent Worker / 子进程">真取消</button>
+            <button id="btn-run-delete" type="button" class="btn btn-xs btn-danger-ghost" title="删除此 Run 及本地产物">删除</button>
+            <button id="btn-back-edit" type="button" class="btn btn-xs btn-secondary">← 返回工作流</button>
+          </div>
+        </div>
+
+        <!-- DAG View Container -->
+        <div id="dag-view" class="dag-view">
+          <div id="dag-viewport" class="dag-viewport" tabindex="0" aria-label="DAG 拓扑画布">
+            <div id="dag-world" class="dag-world">
+              <svg id="dag-edges" class="dag-edges" aria-hidden="true"></svg>
+              <div id="dag-nodes" class="dag-nodes"></div>
+            </div>
+            <div id="dag-empty" class="empty-stage hidden">
+              <p class="empty-title">暂无工作流步骤</p>
+              <p class="empty-sub">点击下方「+ 添加节点」或左侧「+ 新建」开始编排</p>
+            </div>
+            <div id="canvas-hint" class="canvas-hint hidden" aria-live="polite"></div>
+          </div>
+
+          <!-- Bottom Floating Toolbar -->
+          <div class="canvas-toolbar" role="toolbar" aria-label="画布操作栏">
+            <div class="toolbar-group" id="toolbar-edit-group">
+              <button id="btn-add-auto" type="button" class="btn btn-sm btn-secondary">+ 添加节点</button>
+              <button id="btn-add-gate" type="button" class="btn btn-sm btn-gate">+ 人工卡点</button>
+            </div>
+            <span id="toolbar-history-sep" class="toolbar-sep" aria-hidden="true"></span>
+            <div class="toolbar-group" id="toolbar-history-group">
+              <button id="btn-undo" type="button" class="btn btn-sm btn-ghost" disabled title="撤销 (Ctrl/Cmd+Z)">↶ 撤销</button>
+              <button id="btn-redo" type="button" class="btn btn-sm btn-ghost" disabled title="重做 (Ctrl/Cmd+Shift+Z / Ctrl+Y)">↷ 重做</button>
+            </div>
+            <span id="toolbar-edit-sep" class="toolbar-sep" aria-hidden="true"></span>
+            <div id="toolbar-review-group" class="toolbar-group hidden">
+              <button id="btn-review-drag-lock" type="button" class="btn btn-sm btn-ghost" title="审阅态默认锁定画布防误拖；点击解锁可拖动节点">✓ 画布已锁定</button>
+            </div>
+            <span id="toolbar-review-sep" class="toolbar-sep hidden" aria-hidden="true"></span>
+            <div class="toolbar-group">
+              <button id="btn-auto-layout" type="button" class="btn btn-sm btn-ghost" title="按拓扑分层重新排版并居中适配（可撤销）">自动排版</button>
+              <button id="btn-zoom-out" type="button" class="btn btn-sm btn-ghost" title="缩小">−</button>
+              <button id="zoom-label" type="button" class="zoom-label" title="点击复位适配画布">100%</button>
+              <button id="btn-zoom-in" type="button" class="btn btn-sm btn-ghost" title="放大">+</button>
+            </div>
+            <span id="toolbar-run-sep" class="toolbar-sep hidden" aria-hidden="true"></span>
+            <div id="toolbar-run-group" class="toolbar-group hidden">
+              <button id="btn-reopen-toolbar" type="button" class="btn btn-sm btn-warn-ghost" title="从当前选中步骤发起级联返工">返工 Reopen</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- YAML Source View Container -->
+        <div id="yaml-view" class="yaml-view hidden">
+          <div class="yaml-toolbar">
+            <span id="yaml-path" class="mono muted"></span>
+            <div class="yaml-toolbar-actions">
+              <span id="yaml-sync-status" class="muted"></span>
+              <button id="btn-format-yaml" type="button" class="btn btn-xs btn-ghost">规范化格式</button>
+            </div>
+          </div>
+          <div class="yaml-editor-wrap">
+            <pre id="yaml-gutter" class="yaml-gutter" aria-hidden="true">1</pre>
+            <textarea id="yaml-textarea" class="yaml-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="工作流 YAML 源码编辑器"></textarea>
+          </div>
+        </div>
+      </main>
+
+      <!-- 4. Right Inspector / Review / Monitor Panel -->
+      <aside class="sidebar-right" aria-label="审阅微调、属性与运行监控面板">
+        <!-- Review Mode Workbench -->
+        <div id="inspector-review" class="inspector-pane hidden">
+          <div class="inspector-tabs" role="tablist">
+            <button id="review-tab-overview" type="button" class="inspector-tab active" role="tab" aria-selected="true">审阅概览</button>
+            <button id="review-tab-tune" type="button" class="inspector-tab" role="tab" aria-selected="false">轻量微调</button>
+          </div>
+          <div id="review-overview-body" class="inspector-body"></div>
+          <div id="review-tune-body" class="inspector-body hidden"></div>
+        </div>
+
+        <!-- Edit Mode Inspector -->
+        <div id="inspector-edit" class="inspector-pane">
+          <div class="inspector-tabs" role="tablist">
+            <button id="prop-tab-node" type="button" class="inspector-tab active" role="tab" aria-selected="true">节点属性</button>
+            <button id="prop-tab-workflow" type="button" class="inspector-tab" role="tab" aria-selected="false">工作流与入参</button>
+          </div>
+          <div id="prop-node-body" class="inspector-body"></div>
+          <div id="prop-workflow-body" class="inspector-body hidden"></div>
+          <div class="inspector-footer">
+            <button id="btn-copy-wf-cmd" type="button" class="btn btn-secondary btn-block">复制 /wf 触发指令</button>
+          </div>
+        </div>
+
+        <!-- Run Mode Monitor -->
+        <div id="inspector-run" class="inspector-pane hidden">
+          <div class="inspector-tabs" role="tablist">
+            <button id="run-tab-step" type="button" class="inspector-tab active" role="tab" aria-selected="true">步骤监控</button>
+            <button id="run-tab-events" type="button" class="inspector-tab" role="tab" aria-selected="false">事件日志</button>
+          </div>
+          <div id="run-step-body" class="inspector-body"></div>
+          <div id="run-events-body" class="inspector-body hidden"></div>
+          <div class="inspector-footer inspector-footer-row">
+            <button id="btn-copy-steps-card" type="button" class="btn btn-secondary btn-sm">复制 steps 进度卡</button>
+            <button id="btn-copy-status-cmd" type="button" class="btn btn-ghost btn-sm">复制 status 指令</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Mobile Bottom Navigation (visible on <= 860px) -->
+    <nav id="mobile-nav" class="mobile-nav" role="tablist" aria-label="移动端面板切换">
+      <button type="button" class="mobile-nav-btn" data-mobile-tab="list" role="tab" aria-selected="false">
+        <span>草案 / Runs</span>
+        <span id="mobile-nav-list-badge" class="nav-badge hidden"></span>
+      </button>
+      <button type="button" class="mobile-nav-btn active" data-mobile-tab="canvas" role="tab" aria-selected="true">DAG 画布</button>
+      <button type="button" class="mobile-nav-btn" data-mobile-tab="detail" role="tab" aria-selected="false">审阅 / 拍板</button>
+    </nav>
+  </div>
+
+  <!-- Modal Backdrop & Dialogs -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modal-card" class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title" class="modal-title"></h3>
+        <div class="modal-head-actions">
+          <button id="btn-modal-fullscreen" type="button" class="btn btn-xs btn-ghost hidden" title="切换全屏预览">⤢ 全屏</button>
+          <button id="btn-modal-close" type="button" class="btn btn-icon" aria-label="关闭弹窗">×</button>
+        </div>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-foot" class="modal-foot"></div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+</body>
+</html>
