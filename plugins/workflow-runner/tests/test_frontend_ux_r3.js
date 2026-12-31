@@ -593,3 +593,18 @@ test("P1-2 & P1-3: buildGatePreviewPayload forwards note and buildStartRunPayloa
     { workflow_id: "demo-wf", inputs: {} }
   );
 });
+
+test("PR #19: style.css uses var(--collie-on-accent) instead of hardcoded #fff/#ffffff on status backgrounds", () => {
+  const cssSrc = fs.readFileSync(path.resolve(__dirname, "../static/style.css"), "utf8");
+  const lines = cssSrc.split("\n");
+  const bad = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = lines[i];
+    // Skip custom property definitions (--collie-bg / --collie-surface / --collie-on-accent)
+    if (/^\s*--collie-/.test(ln)) continue;
+    if (/(?:color|stroke)\s*:\s*#fff(?:fff)?\b/i.test(ln)) {
+      bad.push(`L${i + 1}: ${ln.trim()}`);
+    }
+  }
+  assert.deepEqual(bad, [], `Found hardcoded white foregrounds in style.css: ${bad.join("; ")}`);
+});

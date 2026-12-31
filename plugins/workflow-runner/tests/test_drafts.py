@@ -725,7 +725,7 @@ class TestDraftsCore(unittest.TestCase):
                         "type": "http",
                         "needs": [],
                         "method": "GET",
-                        "url": "https://example.com/health",
+                        "url": "http://127.0.0.1:8080/health",
                     },
                     {"id": "ag", "title": "Agent", "type": "agent", "needs": ["sh"], "prompt": "work"},
                 ],

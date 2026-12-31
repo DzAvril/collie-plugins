@@ -29,9 +29,13 @@ try:
 except ModuleNotFoundError:
     import pwd
     _pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    _user_site = _pw_home / ".local" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-    if _user_site.is_dir() and str(_user_site) not in sys.path:
-        sys.path.append(str(_user_site))
+    _py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    for _user_site in (
+        _pw_home / ".local" / "lib" / f"python{_py_ver}" / "site-packages",
+        _pw_home / "Library" / "Python" / _py_ver / "lib" / "python" / "site-packages",
+    ):
+        if _user_site.is_dir() and str(_user_site) not in sys.path:
+            sys.path.append(str(_user_site))
     try:
         import yaml as _yaml  # noqa: F401
     except ModuleNotFoundError as exc:

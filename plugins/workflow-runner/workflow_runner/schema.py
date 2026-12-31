@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
+import urllib.parse
 from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -19,6 +21,59 @@ from .expressions import (
     extract_template_refs,
     extract_when_info,
 )
+
+
+MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_SHELL_TEMPLATE_BLOCK_RE = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
+_SHELL_QUOTE_FILTER_RE = re.compile(r"\|\s*shell_quote\b")
+
+
+def _is_static_loopback_http_url(url: str) -> Optional[bool]:
+    """Classify a static HTTP(S) URL host as loopback (True), non-loopback (False), or dynamic/invalid (None)."""
+    raw = (url or "").strip()
+    if not raw or "{{" in raw or "}}" in raw:
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host:
+        return None
+    if host == "localhost":
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        unwrapped = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped else ip_obj
+        return bool(unwrapped.is_loopback)
+    except ValueError:
+        return False
+
+
+def find_unquoted_shell_command_templates(command: str) -> List[str]:
+    """Return `{{ ... }}` expressions inside `shell.command` that omit the `| shell_quote` filter."""
+    unquoted: List[str] = []
+    for m in _SHELL_TEMPLATE_BLOCK_RE.finditer(command or ""):
+        inner = m.group(1).strip()
+        if not inner:
+            continue
+        if not _SHELL_QUOTE_FILTER_RE.search(inner):
+            unquoted.append(m.group(0).strip())
+    return unquoted
+
+
+def collect_workflow_warnings(spec: "WorkflowSpec") -> List[str]:
+    """Collect non-blocking static safety/maintainability warnings for a validated WorkflowSpec."""
+    warnings: List[str] = []
+    for st in spec.steps:
+        if st.type == "shell" and st.command:
+            unquoted = find_unquoted_shell_command_templates(st.command)
+            if unquoted:
+                preview = ", ".join(unquoted[:3]) + (" ..." if len(unquoted) > 3 else "")
+                warnings.append(
+                    f"Shell 步骤 {st.id!r} 的 command 包含未加 `| shell_quote` 过滤器的模板插值 ({preview})，"
+                    "存在命令注入风险；建议改用 `| shell_quote` 或 `argv` 列表形式。"
+                )
+    return warnings
 
 
 class WorkflowValidationError(ValueError):
@@ -1565,6 +1620,17 @@ def parse_workflow_dict(
                     errors.append(f"HTTP 步骤 {sid!r} 的 expect_status 必须为非空 HTTP 状态码列表 (100-599)")
                 else:
                     step_expect_status = tuple(dict.fromkeys(raw_expect))
+
+            if step_method in MUTATING_HTTP_METHODS and safety != "external_send":
+                errors.append(
+                    f"HTTP 步骤 {sid!r} 使用非幂等写方法 {step_method}，必须声明 safety: external_send（并配置前置人工门禁或 allow_auto_write: true）"
+                )
+            elif step_url:
+                static_loopback = _is_static_loopback_http_url(step_url)
+                if static_loopback is False and safety != "external_send":
+                    errors.append(
+                        f"HTTP 步骤 {sid!r} 指向非回环目标 ({step_url!r})，必须声明 safety: external_send（并在 config.json 的 http_allowlist 中显式放行）"
+                    )
 
         if step_tpl_refs:
             prompt_refs_by_step[sid] = step_tpl_refs

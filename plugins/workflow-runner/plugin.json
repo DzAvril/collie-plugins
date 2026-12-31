@@ -29,6 +29,7 @@
   },
   "install_cmd": ["python3", "-EB", "${PLUGIN_DIR}/update.py"],
   "update_cmd": ["python3", "-EB", "${PLUGIN_DIR}/update.py"],
+  "uninstall_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "uninstall"],
   "start_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "start"],
   "stop_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "stop"],
   "restart_cmd": ["python3", "-EB", "${PLUGIN_DIR}/service.py", "restart"],
@@ -109,6 +110,13 @@
       "type": "boolean",
       "default": true,
       "help": "When enabled, copies missing built-in workflow templates (e.g. code-change-review-loop.yaml, service-health-audit.yaml) without ever overwriting local edits."
+    },
+    {
+      "key": "http_allowlist",
+      "label": "Opt-in Outbound HTTP Allowlist (host / CIDR)",
+      "type": "string",
+      "default": "",
+      "help": "By default, type: http steps are strictly restricted to loopback (127.0.0.1 / ::1 / localhost) and block all link-local/cloud metadata ranges. Set a comma-separated list of allowed non-loopback hosts/CIDRs (e.g. api.example.com, 10.20.0.0/16) to opt in; non-loopback or mutating HTTP steps still require safety: external_send."
     }
   ]
 }

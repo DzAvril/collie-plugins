@@ -12,6 +12,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -28,7 +29,12 @@ from .config import RunnerConfig, load_config
 from .engine import EngineConflictError, EngineError, WorkflowEngine
 from .hook import find_suppress_router_wake_steps, notify_router
 from .paths import RuntimePaths, resolve_paths
-from .schema import DEFAULT_HTTP_TIMEOUT_SEC, DEFAULT_SHELL_TIMEOUT_SEC, is_agent_step_type
+from .schema import (
+    DEFAULT_HTTP_TIMEOUT_SEC,
+    DEFAULT_SHELL_TIMEOUT_SEC,
+    MUTATING_HTTP_METHODS,
+    is_agent_step_type,
+)
 
 _MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_SHELL_OUTPUT_BYTES = 64 * 1024
@@ -686,12 +692,165 @@ def execute_shell_step(
     )
 
 
+_ALWAYS_BLOCKED_HTTP_NETS = (
+    ipaddress.ip_network("169.254.0.0/16"),   # IPv4 link-local & cloud metadata (169.254.169.254)
+    ipaddress.ip_network("fe80::/10"),        # IPv6 link-local
+    ipaddress.ip_network("fd00:ec2::254/128"),# AWS IMDSv2 IPv6 metadata
+    ipaddress.ip_network("0.0.0.0/8"),        # Unspecified IPv4
+    ipaddress.ip_network("::/128"),           # Unspecified IPv6
+)
+
+
+class _HttpTargetBlockedError(RuntimeError):
+    """Raised when an HTTP step URL violates loopback-only, allowlist, or metadata/link-local policy."""
+
+
+def _unwrap_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def _is_always_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    unwrapped = _unwrap_ip(ip_obj)
+    if unwrapped.is_multicast or unwrapped.is_unspecified or unwrapped.is_link_local:
+        return True
+    return any(unwrapped in net for net in _ALWAYS_BLOCKED_HTTP_NETS)
+
+
+def _match_http_allowlist(
+    host: str,
+    resolved_ips: Sequence[ipaddress.IPv4Address | ipaddress.IPv6Address],
+    http_allowlist: Sequence[str],
+) -> bool:
+    if not http_allowlist:
+        return False
+    norm_host = host.strip().lower().strip("[]").rstrip(".")
+    host_allowed = False
+    allowed_nets: List[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    allowed_ips: List[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+
+    for raw_entry in http_allowlist:
+        entry = str(raw_entry or "").strip().lower().strip("[]")
+        if not entry or entry in ("*", "*.*", "0.0.0.0/0", "::/0"):
+            continue
+        if "/" in entry:
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+                if net.prefixlen > 0:
+                    allowed_nets.append(net)
+            except ValueError:
+                continue
+            continue
+        try:
+            allowed_ips.append(_unwrap_ip(ipaddress.ip_address(entry)))
+            continue
+        except ValueError:
+            pass
+        if entry.startswith("*."):
+            suffix = entry[2:].rstrip(".")
+            if suffix and norm_host != suffix and norm_host.endswith("." + suffix):
+                host_allowed = True
+        elif norm_host == entry.rstrip("."):
+            host_allowed = True
+
+    if host_allowed:
+        return True
+    if not resolved_ips:
+        return False
+    for ip_obj in resolved_ips:
+        unwrapped = _unwrap_ip(ip_obj)
+        if any(unwrapped == aip for aip in allowed_ips):
+            continue
+        if any(unwrapped in net for net in allowed_nets):
+            continue
+        return False
+    return True
+
+
+def validate_http_target(
+    url: str,
+    *,
+    http_allowlist: Sequence[str] = (),
+    resolver: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve and validate an HTTP(S) target against loopback-only default, metadata blocks, and opt-in allowlist.
+
+    Returns `{host, port, scheme, resolved_ips, is_loopback}`.
+    Raises `_HttpTargetBlockedError` if any resolved IP is link-local/cloud metadata, or non-loopback
+    without an explicit `http_allowlist` match.
+    """
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        raise _HttpTargetBlockedError(f"非法 HTTP URL: {redact_url(url)!r}")
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host:
+        raise _HttpTargetBlockedError(f"HTTP URL 缺少有效主机名: {redact_url(url)!r}")
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise _HttpTargetBlockedError(f"HTTP URL 端口非法: {exc}") from exc
+
+    resolved_ips: List[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    try:
+        direct_ip = _unwrap_ip(ipaddress.ip_address(host))
+        resolved_ips.append(direct_ip)
+    except ValueError:
+        resolve_fn = resolver or socket.getaddrinfo
+        try:
+            infos = resolve_fn(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise _HttpTargetBlockedError(f"HTTP 目标域名解析失败 ({host}): {exc}") from exc
+        seen_ips: Set[str] = set()
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            raw_ip = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                ip_obj = _unwrap_ip(ipaddress.ip_address(raw_ip))
+            except ValueError:
+                continue
+            ip_s = str(ip_obj)
+            if ip_s not in seen_ips:
+                seen_ips.add(ip_s)
+                resolved_ips.append(ip_obj)
+        if not resolved_ips:
+            raise _HttpTargetBlockedError(f"HTTP 目标域名未解析出有效 IP 地址: {host}")
+
+    # 1. Permanently block link-local / cloud metadata / unspecified / multicast IPs
+    for ip_obj in resolved_ips:
+        if _is_always_blocked_ip(ip_obj):
+            raise _HttpTargetBlockedError(
+                f"安全策略拦截：禁止访问 link-local / 云元数据或保留地址 ({host} -> {ip_obj})"
+            )
+
+    # 2. Check whether ALL resolved IPs are strictly loopback
+    all_loopback = all(_unwrap_ip(ip_obj).is_loopback for ip_obj in resolved_ips)
+    if not all_loopback:
+        if not _match_http_allowlist(host, resolved_ips, http_allowlist):
+            ips_str = ", ".join(str(ip) for ip in resolved_ips)
+            raise _HttpTargetBlockedError(
+                f"安全策略拦截：默认仅允许 loopback (127.0.0.1 / ::1 / localhost) HTTP 目标，"
+                f"已拒绝非回环目标 {host} ({ips_str})；如需放行请在 config.json 显式配置 http_allowlist 且声明 safety: external_send"
+            )
+
+    return {
+        "scheme": scheme,
+        "host": host,
+        "port": int(port),
+        "resolved_ips": [str(ip) for ip in resolved_ips],
+        "is_loopback": all_loopback,
+    }
+
+
 def _is_loopback_url(url: str) -> bool:
     try:
         host = (urllib.parse.urlsplit(url).hostname or "").strip().lower().strip("[]")
         if host == "localhost":
             return True
-        return bool(ipaddress.ip_address(host).is_loopback)
+        return bool(_unwrap_ip(ipaddress.ip_address(host)).is_loopback)
     except ValueError:
         return False
 
@@ -708,15 +867,45 @@ def execute_http_step(
     artifact_dir: Path,
     before_connect: Optional[Callable[[Any], None]] = None,
     before_send: Optional[Callable[[Any, bool], None]] = None,
+    http_allowlist: Sequence[str] = (),
+    step_safety: Optional[str] = None,
+    enforce_safety: bool = False,
+    resolver: Optional[Callable[..., Any]] = None,
 ) -> StepExecOutcome:
-    """Execute a zero-Token HTTP step with no-redirect enforcement and secret header redaction."""
+    """Execute a zero-Token HTTP step with loopback-default egress control, DNS-rebinding pinning, no-redirect, and header redaction."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
     eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else float(DEFAULT_HTTP_TIMEOUT_SEC)
     allowed_codes = set(int(c) for c in (expect_status or (200,)))
+    norm_method = str(method or "GET").strip().upper()
+    norm_safety = str(step_safety or "read_only").strip().lower()
 
     parsed_url = urllib.parse.urlsplit(str(url or "").strip())
     if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.netloc:
         return StepExecOutcome(ok=False, error=f"非法 HTTP URL: {redact_url(url)!r}")
+
+    # Pre-validate target IP policy & safety contract before constructing connection
+    try:
+        target_info = validate_http_target(url, http_allowlist=http_allowlist, resolver=resolver)
+    except _HttpTargetBlockedError as exc:
+        return StepExecOutcome(ok=False, error=str(exc))
+
+    if enforce_safety:
+        if not target_info["is_loopback"] and norm_safety != "external_send":
+            return StepExecOutcome(
+                ok=False,
+                error=(
+                    f"安全门控拦截：非回环 HTTP 目标 ({target_info['host']}) 必须声明 safety: external_send"
+                    f"（当前为 {norm_safety!r}）"
+                ),
+            )
+        if norm_method in MUTATING_HTTP_METHODS and norm_safety != "external_send":
+            return StepExecOutcome(
+                ok=False,
+                error=(
+                    f"安全门控拦截：非幂等写 HTTP 请求 ({norm_method}) 必须声明 safety: external_send"
+                    f"（当前为 {norm_safety!r}）"
+                ),
+            )
 
     req_headers: Dict[str, str] = {str(k): str(v) for k, v in (headers or {}).items()}
     data_bytes: Optional[bytes] = None
@@ -730,61 +919,89 @@ def execute_http_step(
         else:
             data_bytes = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
-    handlers: List[Any] = [_HttpNoRedirectHandler()]
-    if before_connect is not None or before_send is not None:
-        _connect_cb = before_connect
-        _send_cb = before_send
+    _connect_cb = before_connect
+    _send_cb = before_send
+    _allowlist_copy = tuple(http_allowlist)
+    _resolver_fn = resolver
+    _enforce_safety = bool(enforce_safety)
 
-        class _GuardedHTTPConnection(http.client.HTTPConnection):
-            def connect(self) -> None:
-                self._send_boundary_crossed = False
-                if _connect_cb is not None:
-                    _connect_cb(self)
+    def _resolve_pinned_ip(conn_self: http.client.HTTPConnection, scheme: str) -> str:
+        probe_url = f"{scheme}://{conn_self.host}:{conn_self.port}/"
+        resolved = validate_http_target(probe_url, http_allowlist=_allowlist_copy, resolver=_resolver_fn)
+        if _enforce_safety and not resolved["is_loopback"] and norm_safety != "external_send":
+            raise _HttpTargetBlockedError(
+                f"安全门控拦截：非回环 HTTP 目标 ({resolved['host']}) 必须声明 safety: external_send"
+            )
+        return str(resolved["resolved_ips"][0])
+
+    class _GuardedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self._send_boundary_crossed = False
+            if _connect_cb is not None:
+                _connect_cb(self)
+            pinned_ip = _resolve_pinned_ip(self, "http")
+            orig_host = self.host
+            self.host = pinned_ip
+            try:
                 super().connect()
+            finally:
+                self.host = orig_host
+            if _send_cb is not None:
+                _send_cb(self, False)
+
+        def send(self, data: Any) -> None:
+            if not getattr(self, "_send_boundary_crossed", False):
                 if _send_cb is not None:
-                    _send_cb(self, False)
+                    _send_cb(self, True)
+                self._send_boundary_crossed = True
+            super().send(data)
 
-            def send(self, data: Any) -> None:
-                if not getattr(self, "_send_boundary_crossed", False):
-                    if _send_cb is not None:
-                        _send_cb(self, True)
-                    self._send_boundary_crossed = True
-                super().send(data)
+    class _GuardedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            self._send_boundary_crossed = False
+            if _connect_cb is not None:
+                _connect_cb(self)
+            pinned_ip = _resolve_pinned_ip(self, "https")
+            orig_host = self.host
+            self.host = pinned_ip
+            try:
+                http.client.HTTPConnection.connect(self)
+            finally:
+                self.host = orig_host
+            server_hostname = self._tunnel_host if getattr(self, "_tunnel_host", None) else orig_host
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+            if _send_cb is not None:
+                _send_cb(self, False)
 
-        class _GuardedHTTPSConnection(http.client.HTTPSConnection):
-            def connect(self) -> None:
-                self._send_boundary_crossed = False
-                if _connect_cb is not None:
-                    _connect_cb(self)
-                super().connect()
+        def send(self, data: Any) -> None:
+            if not getattr(self, "_send_boundary_crossed", False):
                 if _send_cb is not None:
-                    _send_cb(self, False)
+                    _send_cb(self, True)
+                self._send_boundary_crossed = True
+            super().send(data)
 
-            def send(self, data: Any) -> None:
-                if not getattr(self, "_send_boundary_crossed", False):
-                    if _send_cb is not None:
-                        _send_cb(self, True)
-                    self._send_boundary_crossed = True
-                super().send(data)
+    class _GuardedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req_obj: Any) -> Any:
+            return self.do_open(_GuardedHTTPConnection, req_obj)
 
-        class _GuardedHTTPHandler(urllib.request.HTTPHandler):
-            def http_open(self, req_obj: Any) -> Any:
-                return self.do_open(_GuardedHTTPConnection, req_obj)
+    class _GuardedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req_obj: Any) -> Any:
+            return self.do_open(_GuardedHTTPSConnection, req_obj, context=self._context)
 
-        class _GuardedHTTPSHandler(urllib.request.HTTPSHandler):
-            def https_open(self, req_obj: Any) -> Any:
-                return self.do_open(_GuardedHTTPSConnection, req_obj, context=self._context)
-
-        handlers.extend([_GuardedHTTPHandler(), _GuardedHTTPSHandler()])
-    if _is_loopback_url(url):
-        handlers.insert(0, urllib.request.ProxyHandler({}))
+    # Strictly bypass ambient proxy env vars so HTTP_PROXY cannot route around loopback/allowlist pinning.
+    handlers: List[Any] = [
+        urllib.request.ProxyHandler({}),
+        _HttpNoRedirectHandler(),
+        _GuardedHTTPHandler(),
+        _GuardedHTTPSHandler(),
+    ]
     opener = urllib.request.build_opener(*handlers)
 
     req = urllib.request.Request(
         url=str(url).strip(),
         data=data_bytes,
         headers=req_headers,
-        method=str(method or "GET").strip().upper(),
+        method=norm_method,
     )
 
     safe_url = redact_url(url)
@@ -800,6 +1017,8 @@ def execute_http_step(
             resp_headers = {k: v for k, v in resp.headers.items()}
             resp_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)[:_MAX_HTTP_RESPONSE_BYTES]
     except _LocalExecCancelledError as exc:
+        return StepExecOutcome(ok=False, error=str(exc))
+    except _HttpTargetBlockedError as exc:
         return StepExecOutcome(ok=False, error=str(exc))
     except _HttpRedirectBlockedError as exc:
         req_err = str(exc)
@@ -3346,6 +3565,9 @@ class WorkflowDispatcher:
                 artifact_dir=Path(artifact_path),
                 before_connect=_before_connect,
                 before_send=_before_send,
+                http_allowlist=eng.config.http_allowlist,
+                step_safety=str(item.get("safety") or "read_only"),
+                enforce_safety=True,
             )
             self._settle_local_step(run_id, step_id, claim_id, outcome)
         finally:

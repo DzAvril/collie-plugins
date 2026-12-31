@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import hmac
@@ -23,6 +24,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shlex
 import signal
 import socket
 import stat
@@ -43,9 +45,13 @@ try:
 except ModuleNotFoundError:
     import pwd
     _pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    _user_site = _pw_home / ".local" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-    if _user_site.is_dir() and str(_user_site) not in sys.path:
-        sys.path.append(str(_user_site))
+    _py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    for _user_site in (
+        _pw_home / ".local" / "lib" / f"python{_py_ver}" / "site-packages",
+        _pw_home / "Library" / "Python" / _py_ver / "lib" / "python" / "site-packages",
+    ):
+        if _user_site.is_dir() and str(_user_site) not in sys.path:
+            sys.path.append(str(_user_site))
 
 from workflow_runner import __version__
 from workflow_runner.config import ConfigError, ensure_default_config, load_config
@@ -185,8 +191,72 @@ def _reap_spawned(pid: int) -> None:
         pass
 
 
+_PS_LINE_RE = re.compile(
+    r"^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$"
+)
+
+
+def _macos_process_ticks(pid: int, paths: RuntimePaths) -> Optional[int]:
+    """Verify PID ownership, command line, and start timestamp via `ps` on non-/proc POSIX hosts (macOS)."""
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "uid=,lstart=,args="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            env={**os.environ, "LC_ALL": "C"},
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    m = _PS_LINE_RE.match(lines[0])
+    if not m:
+        return None
+    uid_str, lstart_str, args_str = m.group(1), m.group(2), m.group(3)
+    try:
+        if int(uid_str) != os.getuid():
+            return None
+    except ValueError:
+        return None
+
+    try:
+        argv = shlex.split(args_str)
+    except ValueError:
+        argv = args_str.split()
+    state_dir_str = str(paths.state_dir.expanduser().resolve())
+    expected_tail = ["-EB", str(ENTRY), "_serve", "--state-dir", state_dir_str]
+    if len(argv) < len(expected_tail) + 1:
+        return None
+    tail = argv[1:]
+    if len(tail) == len(expected_tail) + 2 and tail[-2] == "--port" and tail[-1].isdigit():
+        tail = tail[:-2]
+    if len(tail) != len(expected_tail):
+        return None
+    if tail[0] != "-EB" or tail[2:] != expected_tail[2:]:
+        return None
+    try:
+        entry_match = tail[1] == str(ENTRY) or Path(tail[1]).resolve() == ENTRY
+    except OSError:
+        entry_match = tail[1] == str(ENTRY)
+    if not entry_match:
+        return None
+
+    norm_lstart = " ".join(lstart_str.split())
+    try:
+        dt = datetime.strptime(norm_lstart, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+        ts = int(dt.timestamp())
+        return ts if ts > 0 else 1
+    except ValueError:
+        return int(hashlib.sha256(norm_lstart.encode("utf-8")).hexdigest()[:12], 16) or 1
+
+
 def process_ticks(pid: int, paths: RuntimePaths) -> Optional[int]:
-    """Verify UID, interpreter identity, cmdline, and Linux start ticks for our _serve daemon."""
+    """Verify UID, interpreter identity, cmdline, and start ticks/timestamp for our _serve daemon."""
     if type(pid) is not int or pid <= 1:
         return None
     if Path("/proc").is_dir():
@@ -225,12 +295,9 @@ def process_ticks(pid: int, paths: RuntimePaths) -> Optional[int]:
         except (OSError, IndexError, ValueError):
             return None
 
-    # Non-Linux fallback (macOS): check signal 0 alive
-    try:
-        os.kill(pid, 0)
-        return 1
-    except OSError:
-        return None
+    # Non-Linux fallback (macOS / Darwin): verify UID, start time, and command line via `ps`
+    # so PID reuse after an unexpected exit can never signal an unrelated process.
+    return _macos_process_ticks(pid, paths)
 
 
 def runtime_record(paths: RuntimePaths) -> Optional[Dict[str, Any]]:
@@ -731,6 +798,8 @@ def _stop(paths: RuntimePaths) -> None:
         finally:
             os.close(pfd)
     else:
+        if verified_record(paths) != rec:
+            raise ServiceError("进程身份已变化，请重试")
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -741,7 +810,8 @@ def _stop(paths: RuntimePaths) -> None:
         deadline = time.monotonic() + 5.0
         exited = False
         while time.monotonic() < deadline:
-            if process_ticks(pid, paths) is None:
+            cur_ticks = process_ticks(pid, paths)
+            if cur_ticks is None or cur_ticks != rec["ticks"]:
                 exited = True
                 break
             time.sleep(0.05)
@@ -753,8 +823,69 @@ def _stop(paths: RuntimePaths) -> None:
     refresh_hub_cache(paths)
 
 
+def _remove_owned_cli_wrapper(cli_bin: Path, plugin_dir: Path) -> bool:
+    """Safely remove `~/.local/bin/collie-wf` ONLY if it is owned by this plugin."""
+    try:
+        st = cli_bin.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+    expected_cli = (plugin_dir / "wf_cli.py").resolve()
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            target = cli_bin.resolve()
+        except OSError:
+            return False
+        if target != expected_cli:
+            return False
+        try:
+            cli_bin.unlink()
+            return True
+        except OSError:
+            return False
+
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096:
+        return False
+    try:
+        fd = os.open(cli_bin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read(4097)
+    except OSError:
+        return False
+    if "plugins/workflow-runner/wf_cli.py" not in content and str(expected_cli) not in content:
+        return False
+    try:
+        cli_bin.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _uninstall(paths: RuntimePaths) -> Dict[str, Any]:
+    """Stop daemon cleanly and remove plugin-owned CLI wrapper while preserving user workflows & state."""
+    stopped = False
+    try:
+        _stop(paths)
+        stopped = True
+    except ServiceError:
+        stopped = False
+    cli_removed = _remove_owned_cli_wrapper(paths.cli_bin, _ROOT)
+    return {
+        "stopped": stopped,
+        "cli_removed": cli_removed,
+        "cli_bin": str(paths.cli_bin),
+    }
+
+
 def control(paths: RuntimePaths, action: str) -> Optional[Dict[str, Any]]:
     with _lock(paths, "control.lock"):
+        if action == "uninstall":
+            return _uninstall(paths)
         if action == "restart":
             new_cfg = load_config(paths)
             old_rec = verified_record(paths)
@@ -804,7 +935,7 @@ def control(paths: RuntimePaths, action: str) -> Optional[Dict[str, Any]]:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Collie Workflow Runner Web Service")
-    parser.add_argument("action", choices=("start", "stop", "restart", "status", "_serve"))
+    parser.add_argument("action", choices=("start", "stop", "restart", "status", "uninstall", "_serve"))
     parser.add_argument("--state-dir", type=Path, default=None)
     parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args(argv)
@@ -819,7 +950,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             serve_foreground(paths, port_override=args.port)
             return 0
         rec = control(paths, args.action)
-        if rec:
+        if args.action == "uninstall":
+            print(json.dumps({"ok": True, "action": "uninstall", **(rec or {})}, ensure_ascii=False))
+        elif rec:
             print(
                 json.dumps(
                     {

@@ -22,9 +22,13 @@ try:
 except ModuleNotFoundError:
     import pwd
     _pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    _user_site = _pw_home / ".local" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-    if _user_site.is_dir() and str(_user_site) not in sys.path:
-        sys.path.append(str(_user_site))
+    _py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    for _user_site in (
+        _pw_home / ".local" / "lib" / f"python{_py_ver}" / "site-packages",
+        _pw_home / "Library" / "Python" / _py_ver / "lib" / "python" / "site-packages",
+    ):
+        if _user_site.is_dir() and str(_user_site) not in sys.path:
+            sys.path.append(str(_user_site))
 
 from workflow_runner import __version__
 from workflow_runner.config import ConfigError, load_config
@@ -57,6 +61,7 @@ from workflow_runner.schema import (
     VALID_RUN_STATUSES,
     InputValidationError,
     WorkflowValidationError,
+    collect_workflow_warnings,
     discover_workflows,
     find_workflow,
     load_workflow_file,
@@ -370,11 +375,29 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         )
         ok = len(errors) == 0
 
+    all_warnings: List[Dict[str, Any]] = []
+    valid_entries: List[Dict[str, Any]] = []
+    for s in specs:
+        wlist = collect_workflow_warnings(s)
+        valid_entries.append(
+            {
+                "id": s.id,
+                "version": s.version,
+                "steps": len(s.steps),
+                "path": s.source_path,
+                "warnings": wlist,
+            }
+        )
+        for wmsg in wlist:
+            all_warnings.append({"id": s.id, "path": s.source_path, "warning": wmsg})
+
     payload = {
         "ok": ok,
         "valid_count": len(specs),
         "error_count": len(errors),
-        "valid": [{"id": s.id, "version": s.version, "steps": len(s.steps), "path": s.source_path} for s in specs],
+        "warning_count": len(all_warnings),
+        "valid": valid_entries,
+        "warnings": all_warnings,
         "errors": errors,
     }
     if args.json:
@@ -382,6 +405,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     else:
         for s in specs:
             print(f"OK   {s.id} (v{s.version}, {len(s.steps)} steps) — {s.source_path}")
+        for w in all_warnings:
+            print(f"WARN {w['id']}: {w['warning']}", file=sys.stderr)
         for err in errors:
             print(f"FAIL {err['path']}: {err['error']}", file=sys.stderr)
         if not specs and not errors:

@@ -615,6 +615,52 @@ steps:
         self.assertIn("line 7", msg)
         self.assertNotIn("<unicode string>", msg)
 
+    def test_pr19_unquoted_shell_command_template_warning_and_builtin_git_diff_separator(self) -> None:
+        from workflow_runner.schema import collect_workflow_warnings, load_workflow_file
+
+        unsafe_spec = parse_workflow_yaml(
+            """
+id: unquoted-shell-warn
+name: Unquoted Shell Warn
+inputs:
+  ref: { type: string, default: main }
+steps:
+  - id: s1
+    type: shell
+    command: "git diff {{ inputs.ref }}"
+"""
+        )
+        warns = collect_workflow_warnings(unsafe_spec)
+        self.assertEqual(len(warns), 1)
+        self.assertIn("shell_quote", warns[0])
+
+        safe_spec = parse_workflow_yaml(
+            """
+id: quoted-shell-ok
+name: Quoted Shell OK
+inputs:
+  ref: { type: string, default: main }
+steps:
+  - id: s1
+    type: shell
+    command: "git diff {{ inputs.ref | shell_quote }} --"
+  - id: s2
+    type: shell
+    argv: ["git", "diff", "{{ inputs.ref }}", "--"]
+"""
+        )
+        self.assertEqual(collect_workflow_warnings(safe_spec), [])
+
+        builtin_review = load_workflow_file(REPO_ROOT / "workflows" / "code-change-review-loop.yaml")
+        self.assertEqual(collect_workflow_warnings(builtin_review), [])
+        cmd = builtin_review.step_map()["collect_and_test"].command or ""
+        self.assertIn('["git","diff","--stat",base_ref,"--"]', cmd)
+
+    def test_pr19_macos_user_site_packages_fallback_in_entrypoints(self) -> None:
+        for fname in ("update.py", "service.py", "wf_cli.py"):
+            src = (REPO_ROOT / fname).read_text(encoding="utf-8")
+            self.assertIn('Library" / "Python"', src, f"{fname} should include macOS user site-packages fallback")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4607,7 +4607,8 @@ steps:
   - id: call_http
     title: Call HTTP
     type: http
-    safety: local_write
+    safety: external_send
+    allow_auto_write: true
     method: POST
     url: "http://127.0.0.1:{port}/mutate"
 """,
@@ -5010,6 +5011,8 @@ execution_mode: autonomous
 steps:
   - id: post_hook
     type: http
+    safety: external_send
+    allow_auto_write: true
     method: POST
     url: "http://127.0.0.1:{port}/side-effect"
     expect_status: [200]
@@ -5145,7 +5148,8 @@ steps:
   - id: mutate_http
     title: Mutate HTTP
     type: http
-    safety: local_write
+    safety: external_send
+    allow_auto_write: true
     method: POST
     url: "http://127.0.0.1:{port}/side-effect"
 """,
@@ -5246,6 +5250,162 @@ steps:
         finally:
             allow_clear["ok"] = True
             disp.stop()
+
+    def test_pr19_http_egress_loopback_default_metadata_block_dns_rebinding_and_allowlist(self) -> None:
+        import http.server
+        import socket
+        import threading
+
+        from workflow_runner.config import ConfigError
+        from workflow_runner.executor import _HttpTargetBlockedError, validate_http_target
+
+        class _OkHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _OkHandler)
+        port = srv.server_address[1]
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t_srv.join(timeout=2)))
+
+        art = self.tmp / "egress-art"
+
+        # 1. Loopback target succeeds by default
+        ok_res = execute_http_step(
+            method="GET",
+            url=f"http://127.0.0.1:{port}/health",
+            artifact_dir=art / "loopback",
+        )
+        self.assertTrue(ok_res.ok, ok_res.error)
+
+        # 2. Public, private LAN, and link-local / cloud metadata IPs are blocked by default
+        for blocked_url in (
+            "http://93.184.216.34/api",
+            "http://10.0.0.1/internal",
+            "http://192.168.1.5/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/meta",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        ):
+            r_blk = execute_http_step(method="GET", url=blocked_url, artifact_dir=art / "blk")
+            self.assertFalse(r_blk.ok, f"expected blocked for {blocked_url}")
+            self.assertIn("安全策略拦截", r_blk.error)
+
+        # 3. Redirect from loopback to cloud metadata is strictly refused
+        r_redir = execute_http_step(method="GET", url=f"http://127.0.0.1:{port}/redir", artifact_dir=art / "redir")
+        self.assertFalse(r_redir.ok)
+        self.assertIn("重定向", r_redir.error)
+
+        # 4. DNS rebinding: hostname resolves to 127.0.0.1 on pre-check and 169.254.169.254 on connect -> BLOCKED!
+        rebind_calls = {"n": 0}
+
+        def _rebinding_resolver(host: str, p: int, type: int = 0) -> List[Any]:
+            rebind_calls["n"] += 1
+            ip = "127.0.0.1" if rebind_calls["n"] == 1 else "169.254.169.254"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p))]
+
+        r_rebind = execute_http_step(
+            method="GET",
+            url=f"http://rebind.local:{port}/health",
+            artifact_dir=art / "rebind",
+            resolver=_rebinding_resolver,
+        )
+        self.assertFalse(r_rebind.ok)
+        self.assertIn("安全策略拦截", r_rebind.error)
+
+        # 5. Opt-in allowlist permits explicitly allowlisted host/CIDR, still blocks metadata, and enforces external_send
+        def _corp_resolver(host: str, p: int, type: int = 0) -> List[Any]:
+            mapping = {
+                "api.example.com": "93.184.216.34",
+                "meta.example.com": "169.254.169.254",
+                "lan.internal": "10.20.3.4",
+            }
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (mapping[host], p))]
+
+        v_ok = validate_http_target(
+            "https://api.example.com/v1",
+            http_allowlist=("api.example.com", "10.20.0.0/16"),
+            resolver=_corp_resolver,
+        )
+        self.assertFalse(v_ok["is_loopback"])
+        self.assertEqual(v_ok["resolved_ips"], ["93.184.216.34"])
+
+        v_cidr = validate_http_target(
+            "http://lan.internal:8080/check",
+            http_allowlist=("10.20.0.0/16",),
+            resolver=_corp_resolver,
+        )
+        self.assertEqual(v_cidr["resolved_ips"], ["10.20.3.4"])
+
+        # Even if allowlisted domain resolves to 169.254.169.254, metadata IP is STILL blocked!
+        with self.assertRaises(_HttpTargetBlockedError):
+            validate_http_target(
+                "http://meta.example.com/latest",
+                http_allowlist=("*.example.com",),
+                resolver=_corp_resolver,
+            )
+
+        # Runtime enforce_safety blocks non-loopback or mutating HTTP without safety: external_send
+        r_unsafe_ext = execute_http_step(
+            method="GET",
+            url="https://api.example.com/v1",
+            artifact_dir=art / "unsafe_ext",
+            http_allowlist=("api.example.com",),
+            step_safety="read_only",
+            enforce_safety=True,
+            resolver=_corp_resolver,
+        )
+        self.assertFalse(r_unsafe_ext.ok)
+        self.assertIn("external_send", r_unsafe_ext.error)
+
+        # Schema rejects non-loopback HTTP or mutating POST HTTP without safety: external_send
+        with self.assertRaises(WorkflowValidationError):
+            parse_workflow_yaml(
+                """
+id: bad-nonloopback
+name: Bad Nonloopback
+steps:
+  - id: h1
+    type: http
+    method: GET
+    url: "https://api.example.com/v1"
+"""
+            )
+        with self.assertRaises(WorkflowValidationError):
+            parse_workflow_yaml(
+                """
+id: bad-mutating-http
+name: Bad Mutating HTTP
+steps:
+  - id: h1
+    type: http
+    safety: local_write
+    method: POST
+    url: "http://127.0.0.1:8080/mutate"
+"""
+            )
+
+        # Config rejects wildcard or metadata CIDRs in http_allowlist
+        for bad_entry in (["*"], ["0.0.0.0/0"], ["169.254.0.0/16"], ["fe80::/10"]):
+            self.paths.config_file.write_text(json.dumps({"http_allowlist": bad_entry}), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(self.paths)
+        self.paths.config_file.write_text(json.dumps({"http_allowlist": "api.example.com, 10.20.0.0/16"}), encoding="utf-8")
+        cfg_ok = load_config(self.paths)
+        self.assertEqual(cfg_ok.http_allowlist, ("api.example.com", "10.20.0.0/16"))
 
 
 if __name__ == "__main__":

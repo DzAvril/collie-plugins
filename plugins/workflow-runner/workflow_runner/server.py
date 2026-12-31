@@ -63,6 +63,7 @@ from .schema import (
     InputValidationError,
     WorkflowSpec,
     WorkflowValidationError,
+    collect_workflow_warnings,
     compute_dag_layout,
     discover_workflows,
     load_workflow_file,
@@ -102,8 +103,17 @@ SAFE_YAML_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:yaml|yml)
 CHALLENGE_RE = re.compile(r"^[0-9a-f]{32}$")
 LOOPBACK_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$", re.I)
 
-# Exact SHA-256 hash of Collie Hub's injected proxy prefix script for /plugins/workflow-runner.
-HUB_SCRIPT_HASH: Optional[str] = "'sha256-tWMBTqy2Pygl9T9YuXpC1J33xXbhx9bwjA/W8HfoExo='"
+# Workflow Runner uses exclusively relative URLs (./, api/...), so strict `script-src 'self'`
+# works across Collie Hub upgrades without hardcoding a brittle proxy-shim SHA-256 hash.
+# Operators who explicitly wish to allowlist a specific Hub inline shim may set COLLIE_WF_HUB_SCRIPT_HASH.
+_CSP_HASH_RE = re.compile(r"^'sha(?:256|384|512)-[A-Za-z0-9+/=]{32,128}'$")
+
+
+def _optional_hub_script_hash() -> Optional[str]:
+    raw = (os.environ.get("COLLIE_WF_HUB_SCRIPT_HASH") or "").strip()
+    if raw and _CSP_HASH_RE.fullmatch(raw):
+        return raw
+    return None
 
 
 class RequestError(Exception):
@@ -867,6 +877,7 @@ class WorkflowApp:
                 "yaml": raw_yaml,
                 "dag": compute_dag_layout(spec),
                 "errors": [],
+                "warnings": collect_workflow_warnings(spec),
             }
         except WorkflowValidationError as exc:
             return {
@@ -923,6 +934,7 @@ class WorkflowApp:
                 "canonical_yaml": serialize_workflow_yaml(spec),
                 "dag": compute_dag_layout(spec),
                 "errors": [],
+                "warnings": collect_workflow_warnings(spec),
             }
         except WorkflowValidationError as exc:
             raw_wf = body.get("workflow")
@@ -2081,10 +2093,9 @@ class WorkflowRequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         script_src = "'self'"
         if content_type.startswith("text/html") and self.headers.get_all("X-Forwarded-Prefix") == [PREFIX]:
-            if HUB_SCRIPT_HASH:
-                script_src = f"'self' {HUB_SCRIPT_HASH}"
-            else:
-                script_src = "'self'"
+            opt_hash = _optional_hub_script_hash()
+            if opt_hash:
+                script_src = f"'self' {opt_hash}"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")

@@ -66,7 +66,7 @@ steps:
     command: >-
       python3 -c 'import json,subprocess,sys;
       base_ref,test_cmd=sys.argv[1],sys.argv[2];
-      diff=subprocess.check_output(["git","diff","--stat",base_ref],text=True);
+      diff=subprocess.check_output(["git","diff","--stat",base_ref,"--"],text=True);
       status=subprocess.check_output(["git","status","--short"],text=True);
       has_diff=bool(diff.strip() or status.strip());
       proc=subprocess.run(test_cmd,shell=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) if test_cmd.strip() else None;

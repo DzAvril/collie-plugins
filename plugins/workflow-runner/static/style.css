@@ -637,7 +637,7 @@ html, body {
 
 .btn-danger {
   background: var(--collie-danger);
-  color: #ffffff;
+  color: var(--collie-on-accent);
   border-color: var(--collie-danger);
 }
 .btn-danger:hover:not(:disabled) { opacity: 0.9; }
@@ -800,7 +800,7 @@ html, body {
   height: 18px;
   border-radius: 50%;
   background: var(--collie-danger);
-  color: #fff;
+  color: var(--collie-on-accent);
   font-weight: 700;
   font-size: 11px;
   flex-shrink: 0;
@@ -1264,7 +1264,7 @@ html, body {
 }
 .dag-edge-delete-btn:hover .dag-edge-delete-icon,
 .dag-edge-delete-btn:focus .dag-edge-delete-icon {
-  stroke: #ffffff;
+  stroke: var(--collie-on-accent);
 }
 
 /* Live Interactive Edge Wiring Preview */
@@ -2380,9 +2380,9 @@ body.yaml-view-active .toast-root {
   cursor: pointer;
   max-width: min(380px, calc(100vw - 32px));
 }
-.toast.ok { background: var(--collie-ok); color: #fff; }
-.toast.err { background: var(--collie-danger); color: #fff; }
-.toast.warn { background: var(--collie-attn); color: #fff; }
+.toast.ok { background: var(--collie-ok); color: var(--collie-on-accent); }
+.toast.err { background: var(--collie-danger); color: var(--collie-on-accent); }
+.toast.warn { background: var(--collie-attn); color: var(--collie-on-accent); }
 .toast-msg {
   flex: 1 1 auto;
   min-width: 0;
@@ -2427,7 +2427,7 @@ body.yaml-view-active .toast-root {
   margin-left: 4px;
   border-radius: 99px;
   background: var(--collie-attn);
-  color: #ffffff;
+  color: var(--collie-on-accent);
   font-size: 10.5px;
   font-weight: 700;
 }
@@ -2708,7 +2708,7 @@ body.yaml-view-active .toast-root {
   padding: 0 5px;
   border-radius: 99px;
   background: var(--collie-attn);
-  color: #ffffff;
+  color: var(--collie-on-accent);
   font-family: var(--collie-font-mono);
   font-size: 10.5px;
   font-weight: 700;

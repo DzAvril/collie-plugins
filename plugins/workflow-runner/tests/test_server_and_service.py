@@ -142,7 +142,14 @@ class TestWorkflowHttpServer(unittest.TestCase):
         _, direct_hdrs, _ = self._req("GET", "/")
         self.assertNotIn("sha256-", direct_hdrs["content-security-policy"])
         _, proxy_hdrs, _ = self._req("GET", "/", headers={"X-Forwarded-Prefix": "/plugins/workflow-runner"})
-        self.assertIn("'sha256-tWMBTqy2Pygl9T9YuXpC1J33xXbhx9bwjA/W8HfoExo='", proxy_hdrs["content-security-policy"])
+        self.assertIn("script-src 'self'", proxy_hdrs["content-security-policy"])
+        self.assertNotIn("sha256-", proxy_hdrs["content-security-policy"])
+        # Opt-in env var COLLIE_WF_HUB_SCRIPT_HASH allows a validated Hub script hash dynamically
+        sample_hash = "'sha256-" + ("A" * 43) + "='"
+        with mock.patch.dict(os.environ, {"COLLIE_WF_HUB_SCRIPT_HASH": sample_hash}):
+            st_h, h_hdrs, _ = self._req("GET", "/", headers={"X-Forwarded-Prefix": "/plugins/workflow-runner"})
+            self.assertEqual(st_h, 200)
+            self.assertIn(sample_hash, h_hdrs["content-security-policy"])
 
     def test_health_hmac_challenge(self) -> None:
         ch = secrets.token_hex(16)
@@ -1911,6 +1918,82 @@ class TestDaemonServiceLifecycle(unittest.TestCase):
         pv_with_note = app.gate_preview(rid, "g", {"choice": "approve", "note": "approved-reason", "expected_generation": 0})
         self.assertEqual([s["id"] for s in pv_with_note["preview"]["will_run"]], ["note_write"])
         self.assertTrue(pv_with_note["preview"]["has_write"])
+
+    def test_pr19_macos_process_ticks_verifies_uid_lstart_cmdline_and_rejects_pid_reuse(self) -> None:
+        import subprocess
+
+        uid = os.getuid()
+        state_dir_str = str(self.paths.state_dir.expanduser().resolve())
+        valid_cmd = f"/usr/bin/python3 -EB {plugin_service.ENTRY} _serve --state-dir {state_dir_str}"
+
+        def _fake_ps_output(stdout_text: str, rc: int = 0) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(["ps"], rc, stdout=stdout_text, stderr="")
+
+        # Force non-/proc (macOS) branch in process_ticks
+        with mock.patch.object(Path, "is_dir", return_value=False):
+            # 1. Exact matching UID + daemon cmdline + lstart -> returns deterministic positive timestamp
+            with mock.patch.object(
+                subprocess,
+                "run",
+                return_value=_fake_ps_output(f"  {uid} Thu Dec 31 16:53:28 2026 {valid_cmd}\n"),
+            ):
+                t1 = plugin_service.process_ticks(42424, self.paths)
+                t1_again = plugin_service.process_ticks(42424, self.paths)
+            self.assertIsInstance(t1, int)
+            assert t1 is not None
+            self.assertGreater(t1, 1)
+            self.assertEqual(t1, t1_again)
+
+            # 2. PID reused by an unrelated process -> returns None (refuses to signal)
+            with mock.patch.object(
+                subprocess,
+                "run",
+                return_value=_fake_ps_output(f"  {uid} Thu Dec 31 16:55:00 2026 /bin/sleep 999\n"),
+            ):
+                self.assertIsNone(plugin_service.process_ticks(42424, self.paths))
+
+            # 3. PID reused by a different user -> returns None
+            with mock.patch.object(
+                subprocess,
+                "run",
+                return_value=_fake_ps_output(f"  {uid + 1} Thu Dec 31 16:53:28 2026 {valid_cmd}\n"),
+            ):
+                self.assertIsNone(plugin_service.process_ticks(42424, self.paths))
+
+            # 4. Same command started at a later timestamp -> different ticks token (verified_record rejects stale PID)
+            with mock.patch.object(
+                subprocess,
+                "run",
+                return_value=_fake_ps_output(f"  {uid} Thu Dec 31 17:10:00 2026 {valid_cmd}\n"),
+            ):
+                t2 = plugin_service.process_ticks(42424, self.paths)
+            self.assertIsInstance(t2, int)
+            self.assertNotEqual(t1, t2)
+
+    def test_pr19_uninstall_removes_owned_cli_wrapper_only_and_manifest_declares_uninstall_cmd(self) -> None:
+        manifest = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            manifest.get("uninstall_cmd"),
+            ["python3", "-EB", "${PLUGIN_DIR}/service.py", "uninstall"],
+        )
+
+        # Owned wrapper installed by update.py is cleanly removed on uninstall
+        self.assertTrue(self.paths.cli_bin.is_file())
+        res = plugin_service.control(self.paths, "uninstall")
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertTrue(res["cli_removed"])
+        self.assertFalse(self.paths.cli_bin.exists())
+
+        # Unrelated user script at the same path MUST NOT be deleted
+        self.paths.cli_bin.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.cli_bin.write_text("#!/bin/sh\necho custom-user-tool\n", encoding="utf-8")
+        self.paths.cli_bin.chmod(0o755)
+        res2 = plugin_service.control(self.paths, "uninstall")
+        self.assertIsNotNone(res2)
+        assert res2 is not None
+        self.assertFalse(res2["cli_removed"])
+        self.assertTrue(self.paths.cli_bin.exists())
 
 
 if __name__ == "__main__":
