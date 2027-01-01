@@ -79,7 +79,7 @@ from swarm_store import (
 )
 from wake_engine import WakeEngine
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 PLUGIN_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PLUGIN_DIR / "static"
 PLUGIN_PROXY_PREFIX = "/plugins/agy-swarm-viewer"
@@ -1303,6 +1303,166 @@ class BridgeHandler(BaseHTTPRequestHandler):
             sys.stderr.write(f"[agy-swarm-viewer] anchor reply ({event}/{slug}) error (non-fatal): {exc}\n")
             return {"ok": False, "error": str(exc), "url": swarm_link}
 
+    def _notify_router_swarm_closed(
+        self,
+        *,
+        meta: Dict[str, Any],
+        members: Dict[str, Any],
+        summary_doc: Optional[Dict[str, Any]] = None,
+        close_summary: str = "",
+        latest_done_post: Optional[Dict[str, Any]] = None,
+        closed_by: str = "",
+        req_web_base_url: str = "",
+    ) -> Dict[str, Any]:
+        """Best-effort terminal wake event to Collie Router via `POST /hooks/agy-swarm-viewer`.
+
+        Never raises or blocks Swarm archival if Hub is unreachable or returns an error.
+        """
+        hub = self.server.hub_client
+        if hub is None or not hub.is_configured():
+            return {"ok": False, "dispatched": False, "skipped": True, "reason": "hub_not_configured"}
+
+        slug = str(meta.get("slug") or "").strip()
+        title = re.sub(r"[\r\n]+", " ", str(meta.get("title") or slug)).strip() or slug
+        topic = re.sub(r"[\r\n]+", " ", str(meta.get("topic") or "")).strip()
+        effective_topic = topic or title
+
+        # Priority: explicit close_summary > latest prior [done] board post > default fallback
+        raw_summary = str(close_summary or "").strip()
+        summary_source = "close_summary"
+        if not raw_summary and isinstance(latest_done_post, dict):
+            done_txt = str(latest_done_post.get("text") or "").strip()
+            done_clean = re.sub(r"^\[done\]\s*", "", done_txt, flags=re.IGNORECASE).strip()
+            raw_summary = done_clean or done_txt
+            if raw_summary:
+                summary_source = "board_done_post"
+        if not raw_summary:
+            raw_summary = "蜂群已结束并归档。"
+            summary_source = "default"
+
+        max_summary_chars = 600
+        if len(raw_summary) > max_summary_chars:
+            clipped_summary = raw_summary[: max_summary_chars - 1].rstrip() + "…"
+        else:
+            clipped_summary = raw_summary
+
+        rel_path = f"{PLUGIN_PROXY_PREFIX}/?swarm={slug}"
+        base_url = self._resolve_anchor_base_url(meta=meta, req_web_base_url=req_web_base_url)
+        swarm_link = f"{base_url}{rel_path}" if base_url else ""
+
+        sdoc = summary_doc or {}
+        ac = int(sdoc.get("agent_count") or len(members))
+        mc = int(sdoc.get("message_count") or 0)
+        head_seq = int(sdoc.get("head_seq") or mc)
+
+        read_cmd = f"python3 ~/.collie/plugins/agy-swarm-viewer/swarm_ctl.py --swarm {slug} read"
+
+        lines: List[str] = [
+            f"[Swarm 协作台 · 托管蜂群已结案归档] {title} (`{slug}`)",
+            "- event: swarm_closed",
+            f"- slug: `{slug}`",
+            f"- title: {title}",
+            f"- topic: {effective_topic}",
+        ]
+        if closed_by:
+            lines.append(f"- closed_by: @{closed_by}")
+        lines.append(f"- stats: {ac} Agents · {mc} 条共享板记录 · head=#{head_seq}")
+        lines.append(f"- summary: {clipped_summary}")
+        if swarm_link:
+            lines.append(f"- url: {swarm_link}")
+        lines.extend(
+            [
+                f"- read_board_cmd: `{read_cmd}`",
+                "",
+                "【蜂群终结唤醒指令】",
+                f"1. 托管蜂群 `{slug}`（话题「{effective_topic}」）已完成协作并归档停机，请基于上述结案摘要或执行 `{read_cmd}` 读取完整共享板记录，在原话题「{effective_topic}」向用户汇报最终结论并推进后续动作。",
+            ]
+        )
+
+        archived_at = float(meta.get("archived_at") or 0.0)
+        archive_stamp = int(round(archived_at * 1000)) if archived_at > 0 else head_seq
+        idem_key = f"agy-swarm-viewer:closed:{slug}:{archive_stamp}"
+
+        hook_meta: Dict[str, Any] = {
+            "event": "swarm_closed",
+            "slug": slug,
+            "title": title,
+            "topic": effective_topic,
+            "summary": clipped_summary,
+            "summary_source": summary_source,
+            "read_board_cmd": read_cmd,
+            "agent_count": ac,
+            "message_count": mc,
+            "head_seq": head_seq,
+        }
+        if closed_by:
+            hook_meta["closed_by"] = closed_by
+        if swarm_link:
+            hook_meta["url"] = swarm_link
+
+        try:
+            resp = hub.post_router_wake_hook(
+                text="\n".join(lines),
+                source="agy-swarm-viewer",
+                sender="agy-swarm-viewer",
+                thread="chat:main",
+                topic=effective_topic,
+                idempotency_key=idem_key,
+                meta=hook_meta,
+            )
+            ignored = resp.get("action") == "ignored" or bool(resp.get("ignored"))
+            duplicate = bool(resp.get("duplicate"))
+            trigger_id = str(resp.get("trigger") or "").strip()
+            dispatched = (not ignored) and (not duplicate)
+            if trigger_id and self.server.managed_store is not None:
+                self.server.managed_store.update_meta(slug, {"close_wake_trigger_id": trigger_id})
+            out: Dict[str, Any] = {
+                "ok": not ignored,
+                "dispatched": dispatched,
+                "status": int(resp.get("status") or 202),
+                "hook_path": str(resp.get("hook_path") or "/hooks/agy-swarm-viewer"),
+                "idempotency_key": idem_key,
+                "topic": effective_topic,
+                "summary_source": summary_source,
+            }
+            if trigger_id:
+                out["trigger"] = trigger_id
+            if resp.get("action"):
+                out["action"] = str(resp["action"])
+            if duplicate:
+                out["duplicate"] = True
+            if ignored:
+                out["ignored"] = True
+                out["reason"] = str(
+                    resp.get("ignored")
+                    if isinstance(resp.get("ignored"), str)
+                    else resp.get("reason") or "ignored_by_hub"
+                )
+            if swarm_link:
+                out["url"] = swarm_link
+            return out
+        except HubAPIError as exc:
+            sys.stderr.write(f"[agy-swarm-viewer] router wake hook (closed/{slug}) failed (non-fatal): {exc}\n")
+            return {
+                "ok": False,
+                "dispatched": False,
+                "status": exc.status,
+                "hook_path": "/hooks/agy-swarm-viewer",
+                "idempotency_key": idem_key,
+                "topic": effective_topic,
+                "error": str(exc),
+            }
+        except Exception as exc:
+            sys.stderr.write(f"[agy-swarm-viewer] router wake hook (closed/{slug}) error (non-fatal): {exc}\n")
+            return {
+                "ok": False,
+                "dispatched": False,
+                "hook_path": "/hooks/agy-swarm-viewer",
+                "idempotency_key": idem_key,
+                "topic": effective_topic,
+                "error": str(exc),
+            }
+
     def _handle_managed_write(self, method: str, path: str) -> None:
         auth_ctx = self._authorize_managed_write()
         if auth_ctx is None:
@@ -1834,6 +1994,32 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     close_summary=close_summary,
                     req_web_base_url=req_web_base,
                 )
+            raw_notify_router = body.get("notify_router", True)
+            notify_router = True if raw_notify_router is None else bool(raw_notify_router)
+            if closed["already_archived"]:
+                router_wake_res: Dict[str, Any] = {
+                    "ok": False,
+                    "dispatched": False,
+                    "skipped": True,
+                    "reason": "already_archived",
+                }
+            elif not notify_router:
+                router_wake_res = {
+                    "ok": False,
+                    "dispatched": False,
+                    "skipped": True,
+                    "reason": "notify_router_false",
+                }
+            else:
+                router_wake_res = self._notify_router_swarm_closed(
+                    meta=closed["meta"],
+                    members=closed["members"],
+                    summary_doc=closed.get("summary"),
+                    close_summary=close_summary,
+                    latest_done_post=closed.get("latest_done_post"),
+                    closed_by=close_by,
+                    req_web_base_url=req_web_base,
+                )
             self.server.invalidate_discovery()
             latest = store.get_swarm(slug) or closed
             self._send_json(
@@ -1847,6 +2033,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "stopped_agents": stopped_workers,
                     "stop_errors": stop_errors,
                     "anchor": anchor_res,
+                    "router_wake": router_wake_res,
                 },
             )
             return

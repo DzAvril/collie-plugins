@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 from deps import check_dependencies
 from swarm_store import validate_agent_kind
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DEFAULT_PORT = 17814
 PLUGIN_DIR = Path(__file__).resolve().parent
 

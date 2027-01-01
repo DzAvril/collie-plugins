@@ -64,6 +64,9 @@ class MockCollieHubState:
         self.spawn_faults: Dict[str, List[int]] = {}
         self.reply_faults: List[int] = []
         self.reply_seq: int = 9000
+        self.hook_faults: List[int] = []
+        self.hook_seq: int = 8000
+        self.hook_seen_keys: set[str] = set()
         self.hook_base_url: str = "http://192.0.2.10:7788"
         self.send_delay_sec: float = 0.0
         self.spawn_delay_sec: float = 0.0
@@ -434,6 +437,41 @@ class MockCollieHubHandler(BaseHTTPRequestHandler):
                     "summary": body.get("summary", ""),
                 })
             self._send(200, {"ok": True, "entry": eid, "topic": body.get("topic", "")})
+            return
+
+        if path.startswith("/hooks/"):
+            src = path[len("/hooks/") :].strip("/")
+            with st.lock:
+                if st.hook_faults:
+                    code = st.hook_faults.pop(0)
+                    st.events.append({"op": "hook_fault", "source": src, "status": code})
+                    self._send(code, {"error": f"injected hook error {code}"})
+                    return
+                idem = (self.headers.get("X-Idempotency-Key") or str(body.get("id") or "")).strip()
+                thread = (self.headers.get("X-Collie-Thread") or str(body.get("thread") or "")).strip()
+                topic_hdr = (self.headers.get("X-Collie-Topic") or "").strip()
+                if idem and idem in st.hook_seen_keys:
+                    st.events.append({"op": "hook_duplicate", "source": src, "idempotency_key": idem})
+                    self._send(202, {"ok": True, "duplicate": True})
+                    return
+                if idem:
+                    st.hook_seen_keys.add(idem)
+                st.hook_seq += 1
+                tid = f"t{st.hook_seq}"
+                st.events.append({
+                    "op": "hook",
+                    "source": src,
+                    "trigger": tid,
+                    "action": "candidate",
+                    "thread": thread,
+                    "from": str(body.get("from") or ""),
+                    "topic": str(body.get("topic") or ""),
+                    "topic_header": topic_hdr,
+                    "idempotency_key": idem,
+                    "text": str(body.get("text") or ""),
+                    "meta": body.get("meta") if isinstance(body.get("meta"), dict) else {},
+                })
+            self._send(202, {"ok": True, "trigger": tid, "action": "candidate"})
             return
 
         self._send(404, {"error": "unknown endpoint"})
@@ -1072,11 +1110,13 @@ class TestTeamSwarmEndToEnd(unittest.TestCase):
         self.assertEqual(st_md_v, 200, md_v)
         self.assertEqual(md_v["member"]["role"], "verifier")
 
-        # Step 7: Coordinator closes & archives the Swarm via CLI -> all live Agents stopped on Mock Hub & close anchor card posted
+        # Step 7: Coordinator closes & archives the Swarm via CLI -> all live Agents stopped on Mock Hub, close anchor card posted & Router woken once
         r_close = self._run_ctl(["--json", "close", "--summary", "登录接口重构已完成并通过验收"], slug=slug, member="coordinator")
         self.assertEqual(r_close.returncode, 0, r_close.stderr)
         close_payload = json.loads(r_close.stdout)
         self.assertTrue(close_payload["anchor"]["ok"], close_payload["anchor"])
+        self.assertTrue(close_payload["router_wake"]["ok"], close_payload["router_wake"])
+        self.assertTrue(close_payload["router_wake"]["dispatched"], close_payload["router_wake"])
         close_entry_id = close_payload["anchor"]["entry"]
         close_reply = next(e for e in self.hub_state.events if e["op"] == "reply" and e["entry"] == close_entry_id)
         self.assertEqual(close_reply["pane"], "")
@@ -1097,12 +1137,15 @@ class TestTeamSwarmEndToEnd(unittest.TestCase):
             self.assertNotEqual(m.get("status"), "working", m["name"])
             self.assertEqual(int(m.get("unread") or 0), 0, m["name"])
 
-        # Repeated close must NOT emit duplicate close anchor card
+        # Repeated close must NOT emit duplicate close anchor card OR duplicate Router wake
         replies_before_dup = len([e for e in self.hub_state.events if e["op"] == "reply"])
+        hooks_before_dup = len([e for e in self.hub_state.events if e["op"] == "hook"])
         r_close_dup = self._run_ctl(["close", "--summary", "duplicate close"], slug=slug, member="coordinator")
         self.assertEqual(r_close_dup.returncode, 0, r_close_dup.stderr)
         replies_after_dup = len([e for e in self.hub_state.events if e["op"] == "reply"])
+        hooks_after_dup = len([e for e in self.hub_state.events if e["op"] == "hook"])
         self.assertEqual(replies_before_dup, replies_after_dup)
+        self.assertEqual(hooks_before_dup, hooks_after_dup)
 
         stopped_workers = {e["worker"] for e in self.hub_state.events if e["op"] == "stop"}
         self.assertTrue({coord_worker, builder_worker, verifier_worker}.issubset(stopped_workers))
@@ -3767,6 +3810,253 @@ console.log('theme_parse_ok');
             self.assertEqual((sse_resp.getheader("Connection") or "").lower(), "close")
         finally:
             sse_conn.close()
+
+    def test_22_close_router_wake_closed_loop_idempotency_and_fault_tolerance(self) -> None:
+        """Verify terminal Router wake hook on Swarm close:
+        1. Normal archive wakes Collie Hub POST /hooks/agy-swarm-viewer exactly once with slug/title/topic/summary/read hint/URL.
+        2. Empty close summary falls back to latest coordinator `[done]` board post (truncated safely).
+        3. Repeated close on archived swarm is idempotent and never wakes Router again.
+        4. `notify_router=false` (HTTP & CLI `--no-notify-router`) archives silently without waking Router.
+        5. Hub 503 / unreachable errors never block archival or agent cleanup and are surfaced in `router_wake`.
+        6. `CollieHubClient.post_router_wake_hook` validates source & text and sanitizes header values.
+        """
+        from urllib.parse import unquote as _unquote
+
+        # ------------------------------------------------------------------
+        # 1. Normal archive with explicit summary -> wakes Router exactly once
+        # ------------------------------------------------------------------
+        st_c1, c1 = self._req(
+            "POST",
+            "/api/managed/swarms",
+            body={
+                "title": "文章最佳实践调研",
+                "topic": "Collie蜂群协作",
+                "goal": "调研并沉淀最佳实践",
+                "template": "coord-dev-verify",
+                "auto_start": False,
+                "post_anchor": False,
+            },
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_c1, 201, c1)
+        slug1 = c1["slug"]
+
+        hooks_before = len([e for e in self.hub_state.events if e["op"] == "hook"])
+        st_cl1, cl1 = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug1}/close",
+            body={"summary": "5 篇最佳实践全部调研完毕，结论已写入 docs/best-practices.md", "stop_agents": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_cl1, 200, cl1)
+        self.assertTrue(cl1["ok"])
+        self.assertFalse(cl1["already_archived"])
+        self.assertEqual(cl1["meta"]["status"], "archived")
+        rw1 = cl1["router_wake"]
+        self.assertTrue(rw1["ok"], rw1)
+        self.assertTrue(rw1["dispatched"], rw1)
+        self.assertEqual(rw1["hook_path"], "/hooks/agy-swarm-viewer")
+        self.assertEqual(rw1["topic"], "Collie蜂群协作")
+        self.assertEqual(rw1["summary_source"], "close_summary")
+        self.assertTrue(str(rw1.get("trigger") or "").startswith("t"), rw1)
+        self.assertEqual(cl1["meta"].get("close_wake_trigger_id"), rw1["trigger"])
+
+        hooks_after1 = [e for e in self.hub_state.events if e["op"] == "hook"]
+        self.assertEqual(len(hooks_after1), hooks_before + 1)
+        hk1 = hooks_after1[-1]
+        self.assertEqual(hk1["source"], "agy-swarm-viewer")
+        self.assertEqual(hk1["thread"], "chat:main")
+        self.assertEqual(hk1["from"], "agy-swarm-viewer")
+        self.assertEqual(hk1["topic"], "Collie蜂群协作")
+        self.assertEqual(_unquote(hk1["topic_header"]), "Collie蜂群协作")
+        self.assertTrue(hk1["idempotency_key"].startswith(f"agy-swarm-viewer:closed:{slug1}:"))
+        self.assertIn(slug1, hk1["text"])
+        self.assertIn("文章最佳实践调研", hk1["text"])
+        self.assertIn("Collie蜂群协作", hk1["text"])
+        self.assertIn("5 篇最佳实践全部调研完毕", hk1["text"])
+        self.assertIn(f"swarm_ctl.py --swarm {slug1} read", hk1["text"])
+        expected_url1 = f"{self.hub_state.hook_base_url}/plugins/agy-swarm-viewer/?swarm={slug1}"
+        self.assertIn(expected_url1, hk1["text"])
+        self.assertEqual(hk1["meta"]["slug"], slug1)
+        self.assertEqual(hk1["meta"]["topic"], "Collie蜂群协作")
+        self.assertEqual(hk1["meta"]["url"], expected_url1)
+
+        # ------------------------------------------------------------------
+        # 2. Idempotent repeat close on already-archived swarm -> ZERO new wakes
+        # ------------------------------------------------------------------
+        st_cl1_dup, cl1_dup = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug1}/close",
+            body={"summary": "重复关闭不应再唤醒", "stop_agents": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_cl1_dup, 200, cl1_dup)
+        self.assertTrue(cl1_dup["already_archived"])
+        self.assertTrue(cl1_dup["router_wake"]["skipped"])
+        self.assertFalse(cl1_dup["router_wake"]["dispatched"])
+        self.assertEqual(cl1_dup["router_wake"]["reason"], "already_archived")
+        self.assertEqual(len([e for e in self.hub_state.events if e["op"] == "hook"]), len(hooks_after1))
+
+        # ------------------------------------------------------------------
+        # 3. Empty close summary falls back to latest coordinator `[done]` post & truncates
+        # ------------------------------------------------------------------
+        st_c2, c2 = self._req(
+            "POST",
+            "/api/managed/swarms",
+            body={
+                "title": "长报告自动摘要回退",
+                "topic": "调研话题",
+                "goal": "验证空 summary 回退最新 [done] 帖并截断",
+                "template": "coord-dev-verify",
+                "auto_start": False,
+                "post_anchor": False,
+            },
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_c2, 201, c2)
+        slug2 = c2["slug"]
+        # Worker posts an earlier [done], then coordinator posts a long [done] -> coordinator wins & truncates
+        st_p1, p1 = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug2}/board",
+            body={"agent": "builder", "text": "[done] worker 局部完成", "trigger_wake": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_p1, 201, p1)
+        long_conclusion = "核心发现：" + ("A" * 800) + "TAIL_SHOULD_BE_CLIPPED"
+        st_p2, p2 = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug2}/board",
+            body={"agent": "coordinator", "text": f"[done] {long_conclusion}", "trigger_wake": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_p2, 201, p2)
+
+        st_cl2, cl2 = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug2}/close",
+            body={"summary": "", "stop_agents": False, "post_anchor": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_cl2, 200, cl2)
+        self.assertTrue(cl2["router_wake"]["ok"], cl2["router_wake"])
+        self.assertTrue(cl2["router_wake"]["dispatched"], cl2["router_wake"])
+        self.assertEqual(cl2["router_wake"]["summary_source"], "board_done_post")
+        hk2 = [e for e in self.hub_state.events if e["op"] == "hook"][-1]
+        self.assertEqual(hk2["meta"]["summary_source"], "board_done_post")
+        self.assertTrue(hk2["meta"]["summary"].startswith("核心发现："))
+        self.assertTrue(hk2["meta"]["summary"].endswith("…"))
+        self.assertLessEqual(len(hk2["meta"]["summary"]), 600)
+        self.assertNotIn("TAIL_SHOULD_BE_CLIPPED", hk2["meta"]["summary"])
+        self.assertNotIn("[archived]", hk2["meta"]["summary"])
+
+        # ------------------------------------------------------------------
+        # 4. `notify_router: false` (HTTP & CLI `--no-notify-router`) -> silent archive
+        # ------------------------------------------------------------------
+        hooks_before_silent = len([e for e in self.hub_state.events if e["op"] == "hook"])
+        st_c3, c3 = self._req(
+            "POST",
+            "/api/managed/swarms",
+            body={"title": "静默归档HTTP", "topic": "Collie蜂群协作", "auto_start": False, "post_anchor": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_c3, 201, c3)
+        st_cl3, cl3 = self._req(
+            "POST",
+            f"/api/managed/swarms/{c3['slug']}/close",
+            body={"summary": "无需唤醒", "notify_router": False, "stop_agents": False, "post_anchor": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_cl3, 200, cl3)
+        self.assertEqual(cl3["meta"]["status"], "archived")
+        self.assertTrue(cl3["router_wake"]["skipped"])
+        self.assertFalse(cl3["router_wake"]["dispatched"])
+        self.assertEqual(cl3["router_wake"]["reason"], "notify_router_false")
+        self.assertEqual(len([e for e in self.hub_state.events if e["op"] == "hook"]), hooks_before_silent)
+
+        st_c4, c4 = self._req(
+            "POST",
+            "/api/managed/swarms",
+            body={"title": "静默归档CLI", "topic": "Collie蜂群协作", "auto_start": False, "post_anchor": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_c4, 201, c4)
+        r_silent = self._run_ctl(
+            ["--json", "close", "--summary", "CLI 静默关闭", "--no-notify-router"],
+            slug=c4["slug"],
+            member="coordinator",
+        )
+        self.assertEqual(r_silent.returncode, 0, r_silent.stderr)
+        cl4 = json.loads(r_silent.stdout)
+        self.assertEqual(cl4["meta"]["status"], "archived")
+        self.assertTrue(cl4["router_wake"]["skipped"])
+        self.assertEqual(cl4["router_wake"]["reason"], "notify_router_false")
+        self.assertEqual(len([e for e in self.hub_state.events if e["op"] == "hook"]), hooks_before_silent)
+
+        # ------------------------------------------------------------------
+        # 5. Non-blocking fault tolerance: Hub HTTP 503 & unreachable socket
+        # ------------------------------------------------------------------
+        st_c5, c5 = self._req(
+            "POST",
+            "/api/managed/swarms",
+            body={"title": "唤醒503容错", "topic": "Collie蜂群协作", "auto_start": True, "post_anchor": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_c5, 201, c5)
+        self.bridge.wake_engine.wait_idle(timeout=5.0)
+        slug5 = c5["slug"]
+        coord_worker5 = c5["members"]["coordinator"]["collie_worker"]
+
+        self.hub_state.hook_faults.append(503)
+        st_cl5, cl5 = self._req(
+            "POST",
+            f"/api/managed/swarms/{slug5}/close",
+            body={"summary": "503 容错归档", "stop_agents": True, "post_anchor": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_cl5, 200, cl5)
+        self.assertTrue(cl5["ok"])
+        self.assertEqual(cl5["meta"]["status"], "archived")
+        self.assertIn("coordinator", cl5["stopped_agents"])
+        self.assertTrue(self.hub_state.workers[coord_worker5]["stopped"])
+        self.assertFalse(cl5["router_wake"]["ok"])
+        self.assertFalse(cl5["router_wake"]["dispatched"])
+        self.assertEqual(cl5["router_wake"]["status"], 503)
+        self.assertIn("503", cl5["router_wake"]["error"])
+
+        # Unreachable Hub (connection error) during router wake still archives cleanly
+        st_c6, c6 = self._req(
+            "POST",
+            "/api/managed/swarms",
+            body={"title": "唤醒断网容错", "topic": "Collie蜂群协作", "auto_start": False, "post_anchor": False},
+            headers={"X-Swarm-Token": self.api_token},
+        )
+        self.assertEqual(st_c6, 201, c6)
+        dead_port = pick_free_loopback_port()
+        orig_hub_url = self.bridge.hub_client.hub_url_override
+        try:
+            self.bridge.hub_client.hub_url_override = f"http://127.0.0.1:{dead_port}"
+            st_cl6, cl6 = self._req(
+                "POST",
+                f"/api/managed/swarms/{c6['slug']}/close",
+                body={"summary": "断网容错归档", "stop_agents": False, "post_anchor": False},
+                headers={"X-Swarm-Token": self.api_token},
+            )
+            self.assertEqual(st_cl6, 200, cl6)
+            self.assertEqual(cl6["meta"]["status"], "archived")
+            self.assertFalse(cl6["router_wake"]["ok"])
+            self.assertFalse(cl6["router_wake"]["dispatched"])
+            self.assertTrue(cl6["router_wake"].get("error"))
+        finally:
+            self.bridge.hub_client.hub_url_override = orig_hub_url
+
+        # ------------------------------------------------------------------
+        # 6. Hub client validation guards for post_router_wake_hook
+        # ------------------------------------------------------------------
+        with self.assertRaises(HubAPIError):
+            self.bridge.hub_client.post_router_wake_hook(text="hello", source="../bad-source")
+        with self.assertRaises(HubAPIError):
+            self.bridge.hub_client.post_router_wake_hook(text="   ", source="agy-swarm-viewer")
 
 
 if __name__ == "__main__":
