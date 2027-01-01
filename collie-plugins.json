@@ -10,6 +10,7 @@
     "plugins/collie-wrapped/plugin.json",
     "plugins/agy-swarm-viewer/plugin.json",
     "plugins/collie-shortcuts/plugin.json",
-    "plugins/workflow-runner/plugin.json"
+    "plugins/workflow-runner/plugin.json",
+    "plugins/collie-xiaoai/plugin.json"
   ]
 }

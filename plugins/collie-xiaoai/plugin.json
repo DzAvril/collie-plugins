@@ -1,0 +1,94 @@
+{
+  "schema_version": 2,
+  "id": "collie-xiaoai",
+  "name": "小爱音箱",
+  "subtitle": "免刷机接入小爱音箱与米家家电：语音问 Collie、播报、静默控制全屋电器",
+  "description": "零外部依赖 Python 3 的 Collie schema v2 服务插件：免刷机接入小米账号下的多台小爱音箱与米家智能家电，支持网页原地登录与 OTP 验证码、多音箱独立语音对话与手动播报、前缀词触发或全接管、自然口语播报与长任务后台提醒（含夜间免打扰）、静默执行小爱原生指令，以及按房间分组的米家家电直控面板与本机 CLI；凭证仅以 0600 权限保存在本地，不保存明文密码。",
+  "author": "DzAvril",
+  "license": "MIT",
+  "version": "0.1.0",
+  "min_collie_version": "0.4.14",
+  "kind": "service",
+  "icon": "chat",
+  "sidebar": {
+    "enabled": true,
+    "title": "小爱音箱",
+    "icon": "chat"
+  },
+  "requires": {
+    "os": ["linux", "darwin"],
+    "bins": ["python3"],
+    "min_versions": { "python3": "3.9" }
+  },
+  "permissions": {
+    "access": "read_write",
+    "write_confirmation": "owner_only",
+    "network": [
+      "127.0.0.1",
+      "account.xiaomi.com",
+      "api2.mina.mi.com",
+      "userprofile.mina.mi.com",
+      "api.io.mi.com"
+    ]
+  },
+  "install_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "init"],
+  "start_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "start"],
+  "stop_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "stop"],
+  "restart_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "restart"],
+  "uninstall_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/service.py", "uninstall"],
+  "status_cmd": ["python3", "-EsB", "${PLUGIN_DIR}/status.py"],
+  "logs": {
+    "type": "file",
+    "path": "${COLLIE_DIR}/collie-xiaoai/service.log",
+    "tail_lines": 80
+  },
+  "config_file": "${COLLIE_DIR}/collie-xiaoai/config.json",
+  "config_schema": [
+    {
+      "key": "port",
+      "label": "本机监听端口（0 为自动分配）",
+      "type": "number",
+      "default": 0,
+      "min": 0,
+      "max": 65535,
+      "help": "仅监听本机地址；推荐保持 0 自动分配，避免与其他插件冲突。"
+    },
+    {
+      "key": "poll_interval_ms",
+      "label": "语音监听间隔（毫秒）",
+      "type": "number",
+      "default": 700,
+      "min": 500,
+      "max": 5000,
+      "help": "多台音箱会自动错峰监听，1–2 台音箱推荐 600–800 毫秒以更快抢断小爱原生回答。"
+    },
+    {
+      "key": "dnd_enabled",
+      "label": "开启夜间免打扰",
+      "type": "boolean",
+      "default": true,
+      "help": "免打扰时段内不主动播报后台长任务的完成提醒，主动开口提问不受影响。"
+    },
+    {
+      "key": "dnd_start",
+      "label": "免打扰开始时间",
+      "type": "string",
+      "default": "23:00",
+      "help": "24 小时制，例如 23:00。"
+    },
+    {
+      "key": "dnd_end",
+      "label": "免打扰结束时间",
+      "type": "string",
+      "default": "07:30",
+      "help": "24 小时制，例如 07:30。"
+    },
+    {
+      "key": "default_topic",
+      "label": "默认话题名称（可选）",
+      "type": "string",
+      "default": "",
+      "help": "留空则由 Collie 自动归类。"
+    }
+  ]
+}

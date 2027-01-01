@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小爱音箱与智能家电 · Collie</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="page">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div>
+          <h1>小爱与米家</h1>
+          <p class="subtitle">按房间控制家里电器，也可以用小爱音箱直接和 Collie 聊天</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span id="hub-badge" class="badge badge-muted">检查连接中…</span>
+      </div>
+    </header>
+
+    <nav class="main-tabs" role="tablist" aria-label="功能切换">
+      <button id="nav-tab-home" type="button" class="main-tab active" data-tab="home">智能家电</button>
+      <button id="nav-tab-speakers" type="button" class="main-tab" data-tab="speakers">小爱音箱</button>
+      <button id="nav-tab-settings" type="button" class="main-tab" data-tab="settings">设置与记录</button>
+    </nav>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- ==================== TAB 1: 智能家电 ==================== -->
+    <div id="panel-home" class="tab-panel">
+      <section class="card">
+        <div class="home-toolbar">
+          <div class="home-toolbar-left">
+            <select id="home-select" class="home-select" aria-label="选择家庭"></select>
+            <button id="btn-refresh-home" type="button" class="btn btn-secondary">刷新状态</button>
+          </div>
+          <label class="silent-check">
+            <input id="toggle-show-offline" type="checkbox">
+            <span>显示离线设备</span>
+          </label>
+        </div>
+        <div id="room-pills" class="room-pills hidden"></div>
+      </section>
+
+      <div id="home-empty" class="card empty-state">
+        正在加载家里的设备…
+      </div>
+
+      <div id="home-rooms" class="rooms-stack hidden"></div>
+    </div>
+
+    <!-- ==================== TAB 2: 小爱音箱 ==================== -->
+    <div id="panel-speakers" class="tab-panel hidden">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>我的小爱音箱</h2>
+            <p class="card-sub">支持同时接入多台音箱，哪台开口就只在哪台回答</p>
+          </div>
+          <button id="btn-refresh-speakers" type="button" class="btn btn-secondary">刷新列表</button>
+        </div>
+        <div id="speakers-empty" class="empty-state">
+          登录小米账号后，这里会自动显示你名下的全部小爱音箱。
+        </div>
+        <div id="speakers-list" class="speakers-list hidden"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>让音箱说话 / 执行口令</h2>
+            <p class="card-sub">可以远程让音箱念一段话，或者直接让小爱执行控制指令</p>
+          </div>
+        </div>
+        <div id="speak-empty" class="empty-state">
+          登录小米账号并获取音箱列表后，可在这里直接向指定音箱播报文字或执行控制指令。
+        </div>
+        <div id="speak-form" class="speak-form hidden">
+          <div class="mode-tabs" role="tablist" aria-label="操作模式">
+            <button id="tab-mode-speak" type="button" class="mode-tab active" data-mode="speak">播报文字</button>
+            <button id="tab-mode-command" type="button" class="mode-tab" data-mode="command">执行小爱指令</button>
+          </div>
+          <div class="speak-row">
+            <label class="field speak-target-field">
+              <span id="speak-target-label">播报到哪台音箱</span>
+              <select id="speak-target"></select>
+            </label>
+            <label id="command-silent-wrap" class="silent-check hidden">
+              <input id="toggle-command-silent" type="checkbox" checked>
+              <span>静默执行（不出声）</span>
+            </label>
+          </div>
+          <label class="field">
+            <span id="speak-text-label">要播报的文字</span>
+            <textarea id="speak-text" rows="3" maxlength="600" placeholder="输入想让音箱念的话，例如：晚饭做好啦，快下来吃饭…（支持 Ctrl/Cmd+Enter 快速播放）"></textarea>
+          </label>
+          <div class="actions-row">
+            <button id="btn-speak-send" type="button" class="btn btn-primary">立即播放</button>
+            <span id="speak-status" class="hint"></span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 3: 设置与记录 ==================== -->
+    <div id="panel-settings" class="tab-panel hidden">
+      <section class="card">
+        <div class="card-head">
+          <h2>小米账号</h2>
+          <span id="account-badge" class="badge badge-muted">未登录</span>
+        </div>
+
+        <div id="account-logged-in" class="hidden">
+          <div class="row-between">
+            <div class="account-info">
+              <span class="account-label">当前已登录账号</span>
+              <strong id="account-uid" class="account-uid"></strong>
+            </div>
+            <button id="btn-logout" type="button" class="btn btn-ghost-danger">退出登录</button>
+          </div>
+        </div>
+
+        <div id="account-login-box">
+          <p id="auth-expired-tip" class="notice notice-warn hidden">
+            登录状态已过期，请重新登录小米账号。
+          </p>
+          <div class="form-grid">
+            <label class="field">
+              <span>小米账号（手机号 / 邮箱 / 小米 ID）</span>
+              <input id="input-username" type="text" autocomplete="username" placeholder="请输入小米账号">
+            </label>
+            <label class="field">
+              <span>登录密码</span>
+              <input id="input-password" type="password" autocomplete="current-password" placeholder="请输入密码">
+            </label>
+          </div>
+          <div class="actions-row">
+            <button id="btn-login" type="button" class="btn btn-primary">登录小米账号</button>
+            <span class="hint">仅在本机安全保存登录状态，绝不保存你的明文密码</span>
+          </div>
+        </div>
+
+        <div id="account-otp-box" class="otp-box hidden">
+          <p id="otp-desc" class="otp-desc">小米需要安全验证，请输入收到的验证码：</p>
+          <div class="inline-row">
+            <input id="input-otp" type="text" inputmode="numeric" maxlength="12" placeholder="输入 6 位验证码">
+            <button id="btn-otp-submit" type="button" class="btn btn-primary">提交验证</button>
+            <button id="btn-otp-cancel" type="button" class="btn btn-ghost">返回重填</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>触发口令与免打扰</h2>
+            <p class="card-sub">喊「小爱同学」后带任意口令开头，就会自动转给 Collie 回答</p>
+          </div>
+        </div>
+
+        <div class="setting-block">
+          <div class="setting-title">触发口令</div>
+          <div id="prefix-chips" class="chips"></div>
+          <div class="inline-row">
+            <input id="input-new-prefix" type="text" maxlength="20" placeholder="添加新口令，例如：问助手">
+            <button id="btn-add-prefix" type="button" class="btn btn-secondary">添加</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="setting-block">
+          <div class="row-between">
+            <div>
+              <div class="setting-title">夜间免打扰</div>
+              <div class="hint">免打扰时段内不主动播报后台长任务的完成提醒；你主动开口提问仍会正常回答</div>
+            </div>
+            <label class="switch">
+              <input id="toggle-dnd" type="checkbox">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="time-row">
+            <label class="field-inline">
+              <span>开始</span>
+              <input id="input-dnd-start" type="time" value="23:00">
+            </label>
+            <span class="time-sep">至</span>
+            <label class="field-inline">
+              <span>结束</span>
+              <input id="input-dnd-end" type="time" value="07:30">
+            </label>
+            <button id="btn-save-settings" type="button" class="btn btn-primary">保存设置</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>最近操作与语音记录</h2>
+            <p class="card-sub">展示最近的语音对话、远程喊话与家电控制记录</p>
+          </div>
+          <button id="btn-refresh-logs" type="button" class="btn btn-ghost">刷新</button>
+        </div>
+        <div id="logs-empty" class="empty-state">
+          暂无记录。
+        </div>
+        <div id="logs-list" class="logs-list hidden"></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
