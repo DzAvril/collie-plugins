@@ -439,28 +439,33 @@ class XiaoAiHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "缺少音箱标识"})
             return
         try:
-            cfg = self.server.current_config()
-            speakers = dict(cfg.get("speakers") or {})
             dev = self.server.bridge.get_device(dev_id)
-            cur = dict(
-                speakers.get(dev_id)
-                or {
-                    "enabled": False,
-                    "mode": "prefix",
-                    "tts_mode": "auto",
-                    "alias": dev.name if dev else "",
-                }
-            )
-            was_enabled = bool(cur.get("enabled", False))
-            if "enabled" in data:
-                cur["enabled"] = bool(data["enabled"])
-            if "mode" in data:
-                cur["mode"] = str(data["mode"]).strip().lower()
-            if dev is not None:
-                cur["alias"] = dev.name
-            speakers[dev_id] = cur
-            service.update_config(self.server.collie_dir, {"speakers": speakers})
-            if not was_enabled and cur["enabled"]:
+            transition = {"was_enabled": False, "now_enabled": False}
+
+            def _mutate_speaker(cfg: dict) -> dict:
+                speakers = dict(cfg.get("speakers") or {})
+                cur = dict(
+                    speakers.get(dev_id)
+                    or {
+                        "enabled": False,
+                        "mode": "prefix",
+                        "tts_mode": "auto",
+                        "alias": dev.name if dev else "",
+                    }
+                )
+                transition["was_enabled"] = bool(cur.get("enabled", False))
+                if "enabled" in data:
+                    cur["enabled"] = bool(data["enabled"])
+                if "mode" in data:
+                    cur["mode"] = str(data["mode"]).strip().lower()
+                if dev is not None:
+                    cur["alias"] = dev.name
+                transition["now_enabled"] = bool(cur.get("enabled", False))
+                speakers[dev_id] = cur
+                return cfg | {"speakers": speakers}
+
+            service.update_config_atomic(self.server.collie_dir, _mutate_speaker)
+            if not transition["was_enabled"] and transition["now_enabled"]:
                 # Ensure newly enabled speaker skips historical conversations
                 self.server.bridge.reset_speaker_cursor(dev_id)
         except service.ServiceError as exc:

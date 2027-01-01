@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Callable
 
 
 def _load_plugin_version() -> str:
@@ -485,6 +486,16 @@ def update_config(collie_dir: Path, patch: dict) -> dict:
         current = load_config(collie_dir)
         merged = current | patch
         return save_config(collie_dir, merged)
+
+
+def update_config_atomic(collie_dir: Path, mutator: Callable[[dict], dict | None]) -> dict:
+    """Atomically read-modify-write config.json while holding control.lock."""
+    with lock(collie_dir, "control.lock"):
+        current = load_config(collie_dir)
+        updated = mutator(current)
+        if updated is None:
+            return current
+        return save_config(collie_dir, updated)
 
 
 def acquire_file_lock(fd: int, mode: int, timeout: float) -> None:

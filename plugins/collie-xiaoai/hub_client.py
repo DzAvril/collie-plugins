@@ -235,7 +235,9 @@ class CollieHubClient:
                     continue
                 num = entry_num(eid)
                 re_obj = item.get("re")
-                re_entry = re_obj.get("entry") if isinstance(re_obj, dict) else ""
+                re_entry = str(re_obj.get("entry") or "").strip() if isinstance(re_obj, dict) else ""
+                if after_entry_id and re_entry and re_entry != after_entry_id:
+                    continue
                 if after_entry_id and re_entry == after_entry_id:
                     matched.append(item)
                 elif num > target_min_num:

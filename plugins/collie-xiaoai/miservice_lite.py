@@ -4,7 +4,7 @@ Adapted from Yonsm/MiService protocol for synchronous threaded use in Collie plu
 - Pure Python 3.9+ stdlib (`urllib.request`, `http.cookies`, `hashlib`, `hmac`, `json`)
 - Interactive web-friendly OTP state machine (no terminal input, never persists passwords)
 - Automatic `passToken` persistence (0600) and silent `serviceToken` refresh
-- MiNA device list, ubus TTS, `player_stop`, `play_by_url` / `play_by_music_url`
+- MiNA device list, ubus TTS, `player_stop`
 - Conversation polling (`device_profile/v2/conversation` with `nlp_result_get` fallback)
 - MIoT Action TTS fallback (LX06 `[5,1]`, OH2P `[7,3]`, L15A `[7,3]`, etc.) and home room mapping
 """
@@ -137,26 +137,24 @@ def mask_user_id(user_id: str | int | None) -> str:
     return f"{s[:2]}****{s[-2:]}"
 
 
-def rc4(key: bytes, data: bytes) -> bytes:
-    """Pure-Python RC4 with 1024-byte drop (matching MiIO protocol)."""
-    s = list(range(256))
-    j = 0
-    klen = len(key)
-    for i in range(256):
-        j = (j + s[i] + key[i % klen]) & 0xFF
-        s[i], s[j] = s[j], s[i]
-    i = j = 0
-    for _ in range(1024):
-        i = (i + 1) & 0xFF
-        j = (j + s[i]) & 0xFF
-        s[i], s[j] = s[j], s[i]
-    out = bytearray(len(data))
-    for idx, byte in enumerate(data):
-        i = (i + 1) & 0xFF
-        j = (j + s[i]) & 0xFF
-        s[i], s[j] = s[j], s[i]
-        out[idx] = byte ^ s[(s[i] + s[j]) & 0xFF]
-    return bytes(out)
+def _validate_mi_auth_url(url: str) -> str:
+    """Restrict Xiaomi auth redirect URLs to HTTPS on *.xiaomi.com / *.mi.com."""
+    raw = (url or "").strip()
+    if not raw:
+        raise MiAuthError("小米登录返回了空的跳转地址")
+    if raw.startswith("/"):
+        raw = ACCOUNT_BASE + raw
+    parsed = parse.urlsplit(raw)
+    host = (parsed.hostname or "").lower()
+    allowed_host = (
+        host == "xiaomi.com"
+        or host.endswith(".xiaomi.com")
+        or host == "mi.com"
+        or host.endswith(".mi.com")
+    )
+    if parsed.scheme != "https" or not allowed_host or parsed.username or parsed.password:
+        raise MiAuthError("小米登录返回了不受信任的跳转地址")
+    return raw
 
 
 class MiError(Exception):
@@ -400,10 +398,11 @@ class MiAccountLite:
         return resp.json()
 
     def _security_token_service(self, location: str, nonce: Any, ssecurity: str) -> str:
+        safe_location = _validate_mi_auth_url(location)
         nsec = f"nonce={nonce}&{ssecurity}"
         client_sign = b64encode(sha1(nsec.encode("utf-8")).digest()).decode("ascii")
-        sep = "&" if "?" in location else "?"
-        url = f"{location}{sep}clientSign={parse.quote(client_sign)}"
+        sep = "&" if "?" in safe_location else "?"
+        url = f"{safe_location}{sep}clientSign={parse.quote(client_sign)}"
         resp = self._http.request("GET", url)
         service_token = resp.cookies.get("serviceToken")
         if not service_token and hasattr(self._http, "get_cookie"):
@@ -504,8 +503,7 @@ class MiAccountLite:
             }
 
     def _begin_otp(self, sid: str, device_id: str, ntf: str) -> dict:
-        if not ntf.startswith("http"):
-            ntf = ACCOUNT_BASE + ntf
+        ntf = _validate_mi_auth_url(ntf)
         headers = {"User-Agent": UA_OTP}
         cookies = {"deviceId": device_id}
 
@@ -516,7 +514,15 @@ class MiAccountLite:
         ntf_query = parse.parse_qs(parse.urlparse(ntf).query)
         context = ntf_query.get("context", [""])[0]
         sid_param = ntf_query.get("sid", [sid])[0]
-        list_url = f"{ACCOUNT_BASE}/identity/list?sid={sid_param}&supportedMask=0&_locale=zh_CN&context={context}"
+        list_query = parse.urlencode(
+            {
+                "sid": sid_param,
+                "supportedMask": "0",
+                "_locale": "zh_CN",
+                "context": context,
+            }
+        )
+        list_url = f"{ACCOUNT_BASE}/identity/list?{list_query}"
         idata = self._http.request("GET", list_url, headers=headers, cookies=cookies).json()
 
         flag = int(idata.get("flag", 4) or 4)
@@ -531,16 +537,17 @@ class MiAccountLite:
         if tresp.get("code") not in (0, None):
             raise MiAuthError("触发安全验证码失败，请稍后重试")
 
-        if otp_method == "Phone":
-            sresp = self._http.request(
-                "POST",
-                f"{ACCOUNT_BASE}/identity/auth/sendPhoneTicket",
-                data={"retry": "0", "icode": "", "_json": "true"},
-                headers=headers,
-                cookies=cookies,
-            ).json()
-            if sresp.get("code") not in (0, None):
-                raise MiAuthError("发送短信验证码失败，请稍后重试")
+        ticket_endpoint = "sendEmailTicket" if otp_method == "Email" else "sendPhoneTicket"
+        sresp = self._http.request(
+            "POST",
+            f"{ACCOUNT_BASE}/identity/auth/{ticket_endpoint}",
+            data={"retry": "0", "icode": "", "_json": "true"},
+            headers=headers,
+            cookies=cookies,
+        ).json()
+        if sresp.get("code") not in (0, None):
+            err_label = "邮箱" if otp_method == "Email" else "短信"
+            raise MiAuthError(f"发送{err_label}验证码失败，请稍后重试")
 
         hint = str(tresp.get("maskedPhone") or tresp.get("maskedEmail") or "").strip()
         self._pending_otp = _PendingOtp(
@@ -588,10 +595,9 @@ class MiAccountLite:
             location = vresp.get("location")
             if not location:
                 raise MiAuthError("验证码不正确或已失效，请检查后重试")
-            if not str(location).startswith("http"):
-                location = ACCOUNT_BASE + str(location)
+            location = _validate_mi_auth_url(str(location))
 
-            r_loc = self._http.request("GET", str(location), headers=headers, cookies=cookies)
+            r_loc = self._http.request("GET", location, headers=headers, cookies=cookies)
             final_resp: dict | None = None
             loc_json = r_loc.json()
             if loc_json.get("code") == 0 and loc_json.get("ssecurity") and loc_json.get("location"):
@@ -600,9 +606,7 @@ class MiAccountLite:
             if final_resp is None:
                 confirm_urls = parse.parse_qs(parse.urlparse(r_loc.url).query).get("confirmUrl")
                 if confirm_urls:
-                    confirm_url = confirm_urls[0]
-                    if not confirm_url.startswith("http"):
-                        confirm_url = ACCOUNT_BASE + confirm_url
+                    confirm_url = _validate_mi_auth_url(confirm_urls[0])
                     r_confirm = self._http.request("GET", confirm_url, headers=headers, cookies=cookies)
                     c_json = r_confirm.json()
                     if c_json.get("code") == 0 and c_json.get("ssecurity") and c_json.get("location"):
@@ -795,49 +799,6 @@ class MiNALite:
             except ValueError:
                 pass
         return data
-
-    def play_by_url(self, device_id: str, url: str, hardware: str = "", audio_type: int = 2) -> bool:
-        hw = (hardware or "").strip().upper()
-        if hw in USE_PLAY_MUSIC_API:
-            return self.play_by_music_url(device_id, url, audio_type=audio_type)
-        return self.ubus_ok(
-            device_id,
-            "player_play_url",
-            "mediaplayer",
-            {"url": url, "type": audio_type, "media": "app_ios"},
-        )
-
-    def play_by_music_url(
-        self,
-        device_id: str,
-        url: str,
-        *,
-        audio_type: int = 2,
-        audio_id: str = "1582971365183456177",
-        cp_id: str = "355454500",
-    ) -> bool:
-        music = {
-            "payload": {
-                "audio_type": "MUSIC" if audio_type == 1 else "",
-                "audio_items": [
-                    {
-                        "item_id": {
-                            "audio_id": audio_id,
-                            "cp": {"album_id": "-1", "episode_index": 0, "id": cp_id, "name": "xiaowei"},
-                        },
-                        "stream": {"url": url},
-                    }
-                ],
-                "list_params": {"listId": "-1", "loadmore_offset": 0, "origin": "xiaowei", "type": "MUSIC"},
-            },
-            "play_behavior": "REPLACE_ALL",
-        }
-        return self.ubus_ok(
-            device_id,
-            "player_play_music",
-            "mediaplayer",
-            {"startaudioid": audio_id, "music": json.dumps(music, ensure_ascii=False)},
-        )
 
     def get_conversations(self, device_id: str, hardware: str, limit: int = 2) -> list[dict]:
         """Fetch latest conversation records for a specific speaker.

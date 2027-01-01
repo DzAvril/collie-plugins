@@ -92,7 +92,6 @@ class XiaoAiBridge:
 
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
-        self._active_tasks: set[threading.Thread] = set()
 
     def start(self) -> None:
         if self._poll_thread and self._poll_thread.is_alive():
@@ -216,13 +215,18 @@ class XiaoAiBridge:
 
         if ok:
             try:
-                cfg = service.load_config(self.collie_dir)
-                speakers = dict(cfg.get("speakers") or {})
-                cur = dict(speakers.get(device.device_id) or {"enabled": False, "mode": "prefix", "tts_mode": "auto", "alias": device.name})
-                cur["tts_mode"] = channel
-                cur["alias"] = device.name
-                speakers[device.device_id] = cur
-                service.update_config(self.collie_dir, {"speakers": speakers})
+                def _save_tts(cfg: dict) -> dict:
+                    speakers = dict(cfg.get("speakers") or {})
+                    cur = dict(
+                        speakers.get(device.device_id)
+                        or {"enabled": False, "mode": "prefix", "tts_mode": "auto", "alias": device.name}
+                    )
+                    cur["tts_mode"] = channel
+                    cur["alias"] = device.name
+                    speakers[device.device_id] = cur
+                    return cfg | {"speakers": speakers}
+
+                service.update_config_atomic(self.collie_dir, _save_tts)
             except service.ServiceError:
                 pass
             self._record_voice_event(
@@ -285,62 +289,92 @@ class XiaoAiBridge:
         results: dict[str, tuple[bool, str]] = {}
         res_lock = threading.Lock()
 
-        def _play_one(device: SpeakerDevice) -> None:
-            scfg = speakers_cfg.get(device.device_id) or {}
-            pref = str(scfg.get("tts_mode") or "auto")
-            ok_all = True
-            used_ch = pref
+        def _play_remaining(device: SpeakerDevice, remaining_chunks: list[str], first_chunk: str, used_ch: str) -> None:
+            prev_chunk = first_chunk
             with self._get_speak_lock(device.device_id):
-                for idx, chunk in enumerate(spoken_chunks):
+                for chunk in remaining_chunks:
                     if self._stop_event.is_set():
                         break
-                    ok, ch = self.transport.speak(device, chunk, preferred_tts=used_ch)
-                    if ok:
-                        used_ch = ch
-                    else:
-                        ok_all = False
+                    pause = self._chunk_pause_fn(prev_chunk)
+                    if pause > 0:
+                        self._sleep_fn(pause)
+                    if self._stop_event.is_set():
                         break
-                    if idx + 1 < len(spoken_chunks):
-                        pause = self._chunk_pause_fn(chunk)
-                        if pause > 0:
-                            self._sleep_fn(pause)
+                    ok_next, ch_next = self.transport.speak(device, chunk, preferred_tts=used_ch)
+                    if ok_next:
+                        used_ch = ch_next
+                        prev_chunk = chunk
+                    else:
+                        break
+
+        def _play_first(device: SpeakerDevice) -> None:
+            scfg = speakers_cfg.get(device.device_id) or {}
+            pref = str(scfg.get("tts_mode") or "auto")
+            first_chunk = spoken_chunks[0]
+            with self._get_speak_lock(device.device_id):
+                if self._stop_event.is_set():
+                    ok_first, used_ch = False, pref
+                else:
+                    ok_first, used_ch = self.transport.speak(device, first_chunk, preferred_tts=pref)
             with res_lock:
-                results[device.device_id] = (ok_all, used_ch)
+                results[device.device_id] = (ok_first, used_ch)
             self._record_voice_event(
                 speaker_name=device.name,
                 query="（网页喊话）",
                 reply_preview=clean_text,
-                status="手动喊话" if ok_all else "喊话失败",
+                status="手动喊话" if ok_first else "喊话失败",
             )
+            if ok_first and len(spoken_chunks) > 1 and not self._stop_event.is_set():
+                bg = threading.Thread(
+                    target=_play_remaining,
+                    args=(device, spoken_chunks[1:], first_chunk, used_ch),
+                    name=f"xiaoai-speak-tail-{device.device_id[:8]}",
+                    daemon=True,
+                )
+                bg.start()
 
         if len(targets) == 1:
-            _play_one(targets[0])
+            _play_first(targets[0])
         else:
             threads = [
-                threading.Thread(target=_play_one, args=(d,), name=f"xiaoai-speak-{d.device_id[:8]}", daemon=True)
+                threading.Thread(target=_play_first, args=(d,), name=f"xiaoai-speak-{d.device_id[:8]}", daemon=True)
                 for d in targets
             ]
             for t in threads:
                 t.start()
             for t in threads:
-                t.join(timeout=30.0)
+                t.join(timeout=10.0)
+
+        with res_lock:
+            results_snapshot = dict(results)
 
         # Remember winning TTS channel for any speaker that was still 'auto'
-        cfg_changed = False
+        channel_updates: dict[str, tuple[str, str]] = {}
         spoken_names: list[str] = []
         for dev in targets:
-            ok, used_ch = results.get(dev.device_id, (False, "auto"))
+            ok, used_ch = results_snapshot.get(dev.device_id, (False, "auto"))
             if ok:
                 spoken_names.append(dev.name)
-                cur = dict(speakers_cfg.get(dev.device_id) or {"enabled": False, "mode": "prefix", "tts_mode": "auto", "alias": dev.name})
-                if cur.get("tts_mode") == "auto" and used_ch in ("mina", "miot"):
-                    cur["tts_mode"] = used_ch
-                    cur["alias"] = dev.name
-                    speakers_cfg[dev.device_id] = cur
-                    cfg_changed = True
-        if cfg_changed:
+                if used_ch in ("mina", "miot"):
+                    channel_updates[dev.device_id] = (used_ch, dev.name)
+        if channel_updates:
             try:
-                service.update_config(self.collie_dir, {"speakers": speakers_cfg})
+                def _remember_channels(latest_cfg: dict) -> dict | None:
+                    latest_speakers = dict(latest_cfg.get("speakers") or {})
+                    changed = False
+                    for dev_id, (used_ch, dev_name) in channel_updates.items():
+                        cur = dict(
+                            latest_speakers.get(dev_id)
+                            or {"enabled": False, "mode": "prefix", "tts_mode": "auto", "alias": dev_name}
+                        )
+                        if cur.get("tts_mode") == "auto":
+                            cur["tts_mode"] = used_ch
+                            cur["alias"] = dev_name
+                            latest_speakers[dev_id] = cur
+                            changed = True
+                    return (latest_cfg | {"speakers": latest_speakers}) if changed else None
+
+                service.update_config_atomic(self.collie_dir, _remember_channels)
             except service.ServiceError:
                 pass
 

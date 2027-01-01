@@ -15,7 +15,15 @@ from urllib import parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from miservice_lite import HttpResponse, MiAccountLite, MiIOLite, MiNALite, SyncHttpSession
+from miservice_lite import (
+    HttpResponse,
+    MiAccountLite,
+    MiAuthError,
+    MiIOLite,
+    MiNALite,
+    SyncHttpSession,
+    _validate_mi_auth_url,
+)
 import service
 from transport import MiCloudTransport
 
@@ -311,6 +319,107 @@ class TestMiServiceAndTransport(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             t.join(timeout=2.0)
+
+    def test_validate_mi_auth_url_restricts_scheme_and_host(self) -> None:
+        self.assertEqual(
+            _validate_mi_auth_url("https://account.xiaomi.com/pass/finish?a=1"),
+            "https://account.xiaomi.com/pass/finish?a=1",
+        )
+        self.assertEqual(
+            _validate_mi_auth_url("https://sts.mi.com/auth"),
+            "https://sts.mi.com/auth",
+        )
+        self.assertEqual(
+            _validate_mi_auth_url("/pass/finish"),
+            "https://account.xiaomi.com/pass/finish",
+        )
+        for bad in (
+            "",
+            "http://account.xiaomi.com/pass/finish",
+            "https://evil.example.com/pass/finish",
+            "https://xiaomi.com.evil.example/auth",
+            "https://notmi.com/auth",
+            "https://user:pass@account.xiaomi.com/auth",
+            "file:///etc/passwd",
+        ):
+            with self.assertRaises(MiAuthError, msg=f"should reject {bad!r}"):
+                _validate_mi_auth_url(bad)
+
+        # Untrusted notificationUrl during login must be rejected before any HTTP request to it
+        called_urls: list[str] = []
+
+        def bad_ntf_handler(method, url, data, headers, cookies):
+            called_urls.append(url)
+            if "serviceLogin?sid=micoapi" in url:
+                return HttpResponse(
+                    200,
+                    b'&&&START&&&{"code":70016,"qs":"q","sid":"micoapi","_sign":"s","callback":"cb"}',
+                    {},
+                    url,
+                )
+            if "serviceLoginAuth2" in url:
+                return HttpResponse(
+                    200,
+                    b'&&&START&&&{"code":0,"notificationUrl":"https://evil.example.com/phish"}',
+                    {},
+                    url,
+                )
+            return HttpResponse(404, b"{}", {}, url)
+
+        acc = MiAccountLite(
+            token_loader=lambda: None,
+            token_saver=lambda d: None,
+            http_session=FakeHttpSession(bad_ntf_handler),
+        )
+        with self.assertRaises(MiAuthError):
+            acc.start_login("13800138000", "pwd")
+        self.assertFalse(any("evil.example.com" in u for u in called_urls))
+
+    def test_email_otp_sends_email_ticket_and_urlencodes_identity_list(self) -> None:
+        list_urls: list[str] = []
+        sent_email_ticket = {"called": False}
+
+        def handler(method, url, data, headers, cookies):
+            if "serviceLogin?sid=micoapi" in url:
+                return HttpResponse(
+                    200,
+                    b'&&&START&&&{"code":70016,"qs":"q","sid":"micoapi","_sign":"s","callback":"cb"}',
+                    {},
+                    url,
+                )
+            if "serviceLoginAuth2" in url:
+                return HttpResponse(
+                    200,
+                    b'&&&START&&&{"code":0,"notificationUrl":"https://account.xiaomi.com/fe/service/identity/authStart?context=a%2Bb%3Dc%26injected%3D1&sid=micoapi"}',
+                    {},
+                    url,
+                )
+            if "identity/authStart" in url:
+                return HttpResponse(200, b"ok", {}, url)
+            if "identity/list" in url:
+                list_urls.append(url)
+                return HttpResponse(200, b'&&&START&&&{"flag":8}', {}, url)
+            if "identity/auth/verifyEmail" in url and method == "GET":
+                return HttpResponse(200, b'&&&START&&&{"code":0,"maskedEmail":"te***@example.com"}', {}, url)
+            if "identity/auth/sendEmailTicket" in url and method == "POST":
+                sent_email_ticket["called"] = True
+                return HttpResponse(200, b'&&&START&&&{"code":0}', {}, url)
+            return HttpResponse(404, b"{}", {}, url)
+
+        acc = MiAccountLite(
+            token_loader=lambda: None,
+            token_saver=lambda d: None,
+            http_session=FakeHttpSession(handler),
+        )
+        res = acc.start_login("user@example.com", "pwd")
+        self.assertEqual(res["status"], "otp_required")
+        self.assertEqual(res["method"], "email")
+        self.assertEqual(res["hint"], "te***@example.com")
+        self.assertTrue(sent_email_ticket["called"])
+        self.assertEqual(len(list_urls), 1)
+        qs = parse.parse_qs(parse.urlsplit(list_urls[0]).query)
+        self.assertEqual(qs.get("context"), ["a+b=c&injected=1"])
+        self.assertNotIn("injected", qs)
 
 
 if __name__ == "__main__":

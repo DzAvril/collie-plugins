@@ -6,11 +6,13 @@ from datetime import datetime
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bridge import XiaoAiBridge
+from hub_client import CollieHubClient
 from miservice_lite import MiAccountLite
 import service
 from speech import LONG_TASK_ACK_TEXT
@@ -265,6 +267,107 @@ class TestBridge(unittest.TestCase):
             triggered = bridge.poll_device_once(dev_gen2, cfg)
             self.assertEqual(len(triggered), 1)
             self.assertEqual(triggered[0].request_id, "req-real-2")
+
+    def test_hub_wait_for_reply_skips_replies_targeting_other_entry(self) -> None:
+        client = CollieHubClient(Path("/tmp/unused"))
+        batches = [
+            [
+                {"id": "e12", "role": "collie", "thread": "chat:main", "text": "Reply for web chat", "re": {"entry": "e99"}},
+            ],
+            [
+                {"id": "e12", "role": "collie", "thread": "chat:main", "text": "Reply for web chat", "re": {"entry": "e99"}},
+                {"id": "e13", "role": "collie", "thread": "chat:main", "text": "Reply for speaker", "re": {"entry": "e11"}},
+            ],
+        ]
+        client.get_super_entries = lambda: batches.pop(0) if batches else []  # type: ignore[method-assign]
+        text, eid, timed_out = client.wait_for_reply(
+            after_entry_id="e11",
+            baseline_max_num=10,
+            timeout_sec=1.0,
+            poll_interval=0.01,
+        )
+        self.assertFalse(timed_out)
+        self.assertEqual(eid, "e13")
+        self.assertEqual(text, "Reply for speaker")
+
+    def test_speak_manual_multichunk_returns_without_blocking_on_tail_sleeps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            collie_dir = Path(tmp) / ".collie"
+            service.initialize(collie_dir)
+            dev = SpeakerDevice("pro-1", "1001", "客厅Pro", "LX06", "小爱音箱 Pro", "客厅", online=True)
+            transport = MockTransport([dev])
+            hub = MockHubClient([])
+            sleep_started = threading.Event()
+            release_sleep = threading.Event()
+            tail_done = threading.Event()
+
+            orig_speak = transport.speak
+
+            def _tracking_speak(device, text, preferred_tts="auto"):
+                res = orig_speak(device, text, preferred_tts=preferred_tts)
+                if len(transport.spoken) >= 3:
+                    tail_done.set()
+                return res
+
+            transport.speak = _tracking_speak  # type: ignore[method-assign]
+
+            def _gated_sleep(_sec: float) -> None:
+                sleep_started.set()
+                release_sleep.wait(timeout=2.0)
+
+            bridge = XiaoAiBridge(
+                collie_dir=collie_dir,
+                account=self._make_account(),
+                transport=transport,
+                hub_client=hub,
+                sleep_fn=_gated_sleep,
+                chunk_pause_fn=lambda _: 5.0,
+            )
+            bridge.refresh_devices()
+
+            long_text = "第一段测试播报内容，用来验证多段长文本不会阻塞接口返回。" * 6
+            ok, status, _, names = bridge.speak_manual("pro-1", long_text)
+            self.assertTrue(ok)
+            self.assertEqual(status, 200)
+            self.assertEqual(names, ["客厅Pro"])
+            # First chunk was delivered synchronously before returning, while tail is waiting on sleep gate
+            self.assertEqual(len(transport.spoken), 1)
+            self.assertTrue(sleep_started.wait(timeout=2.0))
+            release_sleep.set()
+            self.assertTrue(tail_done.wait(timeout=2.0))
+            self.assertGreaterEqual(len(transport.spoken), 3)
+
+    def test_update_config_atomic_prevents_concurrent_speaker_lost_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            collie_dir = Path(tmp) / ".collie"
+            service.initialize(collie_dir)
+            errors: list[Exception] = []
+
+            def _worker(idx: int) -> None:
+                try:
+                    def _mutate(cfg: dict) -> dict:
+                        speakers = dict(cfg.get("speakers") or {})
+                        speakers[f"dev-{idx}"] = {
+                            "enabled": True,
+                            "mode": "prefix",
+                            "tts_mode": "mina",
+                            "alias": f"Speaker {idx}",
+                        }
+                        return cfg | {"speakers": speakers}
+
+                    service.update_config_atomic(collie_dir, _mutate)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            saved = service.load_config(collie_dir)
+            self.assertEqual(set(saved["speakers"].keys()), {f"dev-{i}" for i in range(8)})
 
 
 if __name__ == "__main__":

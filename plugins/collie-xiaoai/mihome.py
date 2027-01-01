@@ -412,37 +412,6 @@ class MiHomeManager:
             "total_devices": total_devices,
         }
 
-    def find_device(self, query: str, home_id: str = "") -> dict | None:
-        """Find a device by exact ID, or by room+name / name substring (preferring online)."""
-        self._ensure_catalog(force=False)
-        q = (query or "").strip()
-        if not q:
-            return None
-        with self._lock:
-            if q in self._devices_by_did:
-                return dict(self._devices_by_did[q])
-        listing = self.list_home_devices(home_id=home_id, include_offline=True, refresh=False)
-        all_cards: list[dict] = []
-        for r in listing.get("rooms") or []:
-            for d in r.get("devices") or []:
-                all_cards.append(d)
-        ql = q.lower()
-        # 1. Exact room+name or exact name
-        exact = [
-            d
-            for d in all_cards
-            if d["name"].lower() == ql or f"{d['room']}{d['name']}".lower() == ql
-        ]
-        if exact:
-            online = [d for d in exact if d["online"]]
-            return online[0] if online else exact[0]
-        # 2. Substring match on room+name
-        partial = [d for d in all_cards if ql in f"{d['room']}{d['name']}".lower() or ql in d["name"].lower()]
-        if partial:
-            online = [d for d in partial if d["online"]]
-            return online[0] if online else partial[0]
-        return None
-
     def control_device(
         self,
         device_id: str,
