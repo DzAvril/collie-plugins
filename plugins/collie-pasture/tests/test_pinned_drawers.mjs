@@ -145,14 +145,18 @@ function makeFakeElement(tag) {
     matches(sel) {
       if (!sel) return false;
       return sel.split(",").some((part) => {
-        const s = part.trim();
+        let s = part.trim();
+        const attrMatch = s.match(/\[([^\]]+)\]$/);
+        if (attrMatch) {
+          const attr = attrMatch[1];
+          const camel = attr.replace(/^data-/, "").replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          const hasAttr = attr.startsWith("data-") ? (camel in this.dataset) : attrs.has(attr);
+          if (!hasAttr) return false;
+          s = s.slice(0, attrMatch.index).trim();
+          if (!s) return true;
+        }
         if (s.startsWith("#")) return this.id === s.slice(1);
         if (s.startsWith(".")) return this.classList.contains(s.slice(1));
-        if (s.startsWith("[data-")) {
-          const attr = s.slice(1, -1);
-          const camel = attr.replace(/^data-/, "").replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-          return camel in this.dataset;
-        }
         return this.tagName.toLowerCase() === s.toLowerCase();
       });
     },
@@ -202,9 +206,30 @@ function makePen(key, entries) {
   };
 }
 
-function createHarness(initialModel, viewW = 1440) {
+function createHarness(initialModel, viewW = 1440, extraOpts = {}) {
   let curModel = initialModel;
   const toasts = [];
+  const stateChanges = [];
+
+  const makeTrackedTarget = () => {
+    const entries = [];
+    return {
+      _trackedListeners: entries,
+      addEventListener(type, fn, opts) {
+        const cap = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+        entries.push({ type, fn, cap });
+      },
+      removeEventListener(type, fn, opts) {
+        const cap = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+        const idx = entries.findIndex((e) => e.type === type && e.fn === fn && e.cap === cap);
+        if (idx >= 0) entries.splice(idx, 1);
+      },
+    };
+  };
+
+  const docTracker = makeTrackedTarget();
+  const winTracker = makeTrackedTarget();
+
   const stageWrap = makeFakeElement("div");
   stageWrap.getBoundingClientRect = () => ({ left: 0, top: 0, width: viewW, height: 860, right: viewW, bottom: 860 });
 
@@ -244,11 +269,21 @@ function createHarness(initialModel, viewW = 1440) {
     createDocumentFragment: () => ({ _isFragment: true, children: [], append(...nodes) { for (const n of nodes) if (n) this.children.push(n); }, appendChild(n) { if (n) this.children.push(n); return n; } }),
     getElementById: () => null,
     querySelector: () => null,
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    _trackedListeners: docTracker._trackedListeners,
+    addEventListener: docTracker.addEventListener,
+    removeEventListener: docTracker.removeEventListener,
     getSelection: () => null,
   };
   doc.body.append(stageWrap);
+
+  const winObj = {
+    innerWidth: viewW,
+    innerHeight: 860,
+    _trackedListeners: winTracker._trackedListeners,
+    addEventListener: winTracker.addEventListener,
+    removeEventListener: winTracker.removeEventListener,
+    getSelection: () => null,
+  };
 
   const sandbox = {
     console,
@@ -276,13 +311,7 @@ function createHarness(initialModel, viewW = 1440) {
     requestAnimationFrame: (fn) => { try { fn(); } catch (_) {} return 1; },
     cancelAnimationFrame: () => {},
     document: doc,
-    window: {
-      innerWidth: viewW,
-      innerHeight: 860,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      getSelection: () => null,
-    },
+    window: winObj,
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
@@ -319,9 +348,13 @@ function createHarness(initialModel, viewW = 1440) {
     store,
     actions,
     toast: (msg, isErr) => toasts.push({ msg, isErr: Boolean(isErr) }),
+    onDrawerStateChange: (snapshot) => {
+      stateChanges.push(snapshot);
+      if (typeof extraOpts.onDrawerStateChange === "function") extraOpts.onDrawerStateChange(snapshot);
+    },
   });
 
-  return { Drawer, drawer, store, doc, stageWrap, root, pinBtn, bodyEl, footEl, toasts };
+  return { Drawer, drawer, store, doc, winObj, stageWrap, root, pinBtn, bodyEl, footEl, toasts, stateChanges };
 }
 
 test("pure helpers: resolveMaxPinnedDrawers & computePinnedDrawerPosition tile cleanly without overlap", () => {
@@ -457,4 +490,162 @@ test("multi-open pinned drawers: pin preserves draft, opening new topic keeps pi
   assert.equal(drawer.isOpen(), true);
   assert.equal(drawer.getCurrentView().id, "TopicA");
   assert.equal(footEl.querySelector(".reply-textarea").value, "继续处理A", "draft preserved when unpinning back to primary");
+});
+
+test("regression: drawer z-index stays bounded in 40..47 below overlays even after 50+ clicks and focus switches", () => {
+  const penA = makePen("TopicA", [{ id: "e1", role: "collie", text: "A1", at: "2026-12-28T08:00:00Z" }]);
+  const penB = makePen("TopicB", [{ id: "e2", role: "collie", text: "B1", at: "2026-12-28T08:01:00Z" }]);
+  const penC = makePen("TopicC", [{ id: "e3", role: "collie", text: "C1", at: "2026-12-28T08:02:00Z" }]);
+  const penD = makePen("TopicD", [{ id: "e4", role: "collie", text: "D1", at: "2026-12-28T08:03:00Z" }]);
+  const model = {
+    meadowTopics: [penA, penB, penC, penD],
+    barnTopics: [],
+    allPens: [penA, penB, penC, penD],
+    identity: { displayName: "Collie" },
+    attentionCards: [],
+    reviewCards: [],
+    liveAgents: [],
+    barnAgents: [],
+  };
+  const { drawer, stageWrap, root } = createHarness(model, 1440);
+
+  // 1. Repeated clicks/focus inside a single unpinned drawer must NOT escalate z-index at all
+  drawer.open("topic", "TopicA");
+  const zAfterOpen = Number(root.style.zIndex || 0);
+  assert.ok(zAfterOpen >= 40 && zAfterOpen <= 47, `initial drawer z-index ${zAfterOpen} must be in 40..47`);
+  for (let i = 0; i < 30; i++) {
+    root.dispatchEvent({ type: "pointerdown" });
+    root.dispatchEvent({ type: "focusin" });
+  }
+  assert.equal(Number(root.style.zIndex || 0), zAfterOpen, "topmost primary drawer must not bump z-index on repeated clicks");
+
+  // 2. Pin 3 topics + open 4th in primary, then alternate focusing all 4 drawers 60 times (forcing multiple rebases)
+  assert.equal(drawer.pinCurrentTopic(), true);
+  drawer.open("topic", "TopicB");
+  assert.equal(drawer.pinCurrentTopic(), true);
+  drawer.open("topic", "TopicC");
+  assert.equal(drawer.pinCurrentTopic(), true);
+  drawer.open("topic", "TopicD");
+
+  const pinnedA = stageWrap.children.find((ch) => ch.dataset && ch.dataset.pinnedTopic === "TopicA");
+  const pinnedB = stageWrap.children.find((ch) => ch.dataset && ch.dataset.pinnedTopic === "TopicB");
+  const pinnedC = stageWrap.children.find((ch) => ch.dataset && ch.dataset.pinnedTopic === "TopicC");
+  const allRoots = [root, pinnedA, pinnedB, pinnedC];
+
+  for (let i = 0; i < 60; i++) {
+    const target = allRoots[i % allRoots.length];
+    target.dispatchEvent({ type: "pointerdown" });
+    target.dispatchEvent({ type: "focusin" });
+
+    const zValues = allRoots.map((r) => Number(r.style.zIndex || 0));
+    for (const z of zValues) {
+      assert.ok(z >= 40 && z <= 47, `drawer z-index ${z} must stay strictly within 40..47 (below overlays)`);
+    }
+    const targetZ = Number(target.style.zIndex || 0);
+    for (const other of allRoots) {
+      if (other === target) continue;
+      assert.ok(targetZ > Number(other.style.zIndex || 0), `focused drawer z=${targetZ} must stay strictly above sibling z=${other.style.zIndex}`);
+    }
+  }
+});
+
+test("regression: pinned drawer destroy() removes all global document/window/collie:skin listeners without leaking", () => {
+  const penA = makePen("TopicA", [{ id: "e1", role: "collie", text: "A1", at: "2026-12-28T08:00:00Z" }]);
+  const penB = makePen("TopicB", [{ id: "e2", role: "collie", text: "B1", at: "2026-12-28T08:01:00Z" }]);
+  const model = {
+    meadowTopics: [penA, penB],
+    barnTopics: [],
+    allPens: [penA, penB],
+    identity: { displayName: "Collie" },
+    attentionCards: [],
+    reviewCards: [],
+    liveAgents: [],
+    barnAgents: [],
+  };
+  const { drawer, doc, winObj } = createHarness(model, 1440);
+
+  const countListeners = () => ({
+    doc: doc._trackedListeners.length,
+    win: winObj._trackedListeners.length,
+  });
+
+  const baseline = countListeners();
+  assert.ok(baseline.doc > 0 && baseline.win > 0, "primary drawer attaches tracked document & window listeners");
+
+  // Repeated pinCurrentTopic -> unpinTopic and pinTopic -> closePinnedTopic cycles must return to exact baseline
+  for (let i = 0; i < 4; i++) {
+    drawer.open("topic", "TopicA");
+    assert.equal(drawer.pinCurrentTopic(), true);
+    const duringPin1 = countListeners();
+    assert.ok(duringPin1.doc > baseline.doc && duringPin1.win > baseline.win, "pinned drawer adds global listeners");
+    assert.equal(drawer.unpinTopic("TopicA"), true);
+    assert.deepEqual(countListeners(), baseline, `cycle ${i}: unpinTopic must tear down all pinned global listeners`);
+
+    assert.equal(drawer.pinTopic("TopicB"), true);
+    const duringPin2 = countListeners();
+    assert.ok(duringPin2.doc > baseline.doc && duringPin2.win > baseline.win, "pinTopic adds global listeners");
+    assert.equal(drawer.closePinnedTopic("TopicB"), true);
+    assert.deepEqual(countListeners(), baseline, `cycle ${i}: closePinnedTopic must tear down all pinned global listeners`);
+  }
+
+  // Destroying primary drawer itself must tear down every remaining document/window listener
+  drawer.destroy();
+  assert.deepEqual(countListeners(), { doc: 0, win: 0 }, "primary drawer.destroy() removes all tracked global listeners");
+});
+
+test("regression: createDrawer has no duplicate return keys, locates entries cleanly, and pinCurrentTopic focus notifies state change", async () => {
+  // 1. Static guard: return object literal of createDrawer() must contain zero duplicate property names
+  const drawerSrc = fs.readFileSync(path.join(ROOT, "static/drawer.js"), "utf8");
+  const retIdx = drawerSrc.lastIndexOf("    return {\n      open,");
+  assert.ok(retIdx > 0, "locate createDrawer return literal");
+  const retSlice = drawerSrc.slice(retIdx, drawerSrc.indexOf("\n  }\n", retIdx));
+  const topLevelKeys = [];
+  for (const line of retSlice.split("\n")) {
+    const m = line.match(/^      ([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[:,(])/);
+    if (m) topLevelKeys.push(m[1]);
+  }
+  const seen = new Set();
+  const dups = [];
+  for (const k of topLevelKeys) {
+    if (seen.has(k)) dups.push(k);
+    seen.add(k);
+  }
+  assert.deepEqual(dups, [], `createDrawer() return object must have zero duplicate keys, found: ${dups.join(", ")}`);
+  assert.ok(seen.has("reposition") && seen.has("locateEntry") && seen.has("locateTopicEntry"));
+
+  // 2. Functional guard: 1-arg locateEntry(entryId) works on open primary drawer, and focusing pinCurrentTopic triggers onDrawerStateChange
+  const penA = makePen("TopicA", [
+    { id: "e1", role: "user", text: "你好", at: "2026-12-28T08:00:00Z" },
+    { id: "e2", role: "collie", text: "目标消息", at: "2026-12-28T08:01:00Z" },
+  ]);
+  const penB = makePen("TopicB", [
+    { id: "e3", role: "collie", text: "另一话题", at: "2026-12-28T08:02:00Z" },
+  ]);
+  const model = {
+    meadowTopics: [penA, penB],
+    barnTopics: [],
+    allPens: [penA, penB],
+    identity: { displayName: "Collie" },
+    attentionCards: [],
+    reviewCards: [],
+    liveAgents: [],
+    barnAgents: [],
+  };
+  const { drawer, stageWrap, stateChanges } = createHarness(model, 1440);
+  drawer.open("topic", "TopicA");
+  const foundPrimary = await drawer.locateEntry("e2");
+  assert.equal(foundPrimary, true, "drawer.locateEntry(entryId) must locate entry in open primary drawer");
+
+  // Pin via pinCurrentTopic (header pin flow), open TopicB in primary, then focus pinned TopicA
+  assert.equal(drawer.pinCurrentTopic(), true);
+  drawer.open("topic", "TopicB");
+  const pinnedA = stageWrap.children.find((ch) => ch.dataset && ch.dataset.pinnedTopic === "TopicA");
+  const beforeCount = stateChanges.length;
+  pinnedA.dispatchEvent({ type: "pointerdown" });
+  assert.ok(stateChanges.length > beforeCount, "focusing a drawer pinned via pinCurrentTopic must notify drawer state change");
+  assert.equal(drawer.getActiveTopicKey(), "TopicA", "focused pinned drawer becomes active topic key");
+
+  // Opening pinned TopicA with locateEntryId delegates to locateTopicEntry cleanly
+  drawer.open("topic", "TopicA", { locateEntryId: "e2" });
+  assert.equal(drawer.getCurrentView().id, "TopicB", "primary drawer stays on TopicB while locating in pinned TopicA");
 });

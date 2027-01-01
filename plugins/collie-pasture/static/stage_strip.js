@@ -1159,6 +1159,9 @@
           triggerSelect();
         });
         card.addEventListener("keydown", (ev) => {
+          if (ev && ev.target && typeof ev.target.closest === "function" && ev.target.closest(".stage-card-pin-btn")) {
+            return;
+          }
           if (ev && (ev.key === "Enter" || ev.key === " ")) {
             ev.preventDefault();
             triggerSelect();

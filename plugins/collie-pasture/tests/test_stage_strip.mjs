@@ -1079,3 +1079,55 @@ test("adaptive card sizing by visible count: monotonic scaling, max-width cap, n
   assert.ok(styleCss.includes(".stage-card-excerpt"), "style.css styles readable excerpt for low-count cards");
   assert.ok(styleCss.includes("max-width: 248px"), "style.css enforces 248px max-width ceiling on stage cards");
 });
+
+test("regression: Stage Strip card keydown ignores Enter/Space on .stage-card-pin-btn so pin button handles keyboard activation", () => {
+  const { Mod } = loadStageStrip();
+  const stripEl = makeFakeElement("aside");
+  const listEl = makeFakeElement("div");
+  const selected = [];
+  const strip = Mod.createStageStrip({
+    stripEl,
+    listEl,
+    storage: makeMemoryStorage(),
+    getViewportWidth: () => 1440,
+    getViewportHeight: () => 900,
+    onSelectTopic: (key) => selected.push(key),
+    onTogglePinTopic: () => {},
+  });
+  const now = Date.now();
+  strip.update({
+    topics: [{ key: "TopicPinKey", title: "TopicPinKey", state: "working", lastActivityMs: now, latestMsgMs: now, agents: [{ name: "a1", state: "working" }] }],
+    activeTopicKey: "",
+    primaryTopicKey: "",
+    pinnedTopicKeys: [],
+    gameModeActive: false,
+  });
+
+  const card = listEl.querySelector(".stage-card");
+  const pinBtnEl = card && card.querySelector(".stage-card-pin-btn");
+  assert.ok(card && pinBtnEl, "stage card and pin button rendered");
+
+  // Enter & Space targeting .stage-card-pin-btn must NOT select the card or preventDefault on card handler
+  for (const key of ["Enter", " "]) {
+    let prevented = false;
+    card.dispatchEvent({
+      type: "keydown",
+      key,
+      target: pinBtnEl,
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, false, `card keydown must not preventDefault for ${JSON.stringify(key)} on pin button`);
+    assert.equal(selected.length, 0, `card keydown must not select topic for ${JSON.stringify(key)} on pin button`);
+  }
+
+  // Enter targeting the card itself still selects the topic
+  let cardPrevented = false;
+  card.dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    target: card,
+    preventDefault() { cardPrevented = true; },
+  });
+  assert.equal(cardPrevented, true, "card keydown prevents default for Enter on card itself");
+  assert.deepEqual(selected, ["TopicPinKey"], "card keydown selects topic when target is card itself");
+});

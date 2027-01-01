@@ -2742,6 +2742,26 @@
       });
     };
 
+    const drawerGlobalCleanups = [];
+    const addDrawerListener = (target, type, fn, opts) => {
+      if (!target || typeof target.addEventListener !== "function") return;
+      target.addEventListener(type, fn, opts);
+      drawerGlobalCleanups.push(() => {
+        try {
+          if (typeof target.removeEventListener === "function") {
+            target.removeEventListener(type, fn, opts);
+          }
+        } catch (_) {}
+      });
+    };
+
+    function cleanupDrawerListeners() {
+      while (drawerGlobalCleanups.length) {
+        const fn = drawerGlobalCleanups.pop();
+        try { fn(); } catch (_) {}
+      }
+    }
+
     function cleanupSelectionQuoteListeners() {
       clearTimeout(selQuoteTouchTimer);
       selQuoteTouchTimer = 0;
@@ -3258,8 +3278,8 @@
       }
     }
 
-    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-      document.addEventListener("visibilitychange", () => {
+    if (typeof document !== "undefined") {
+      addDrawerListener(document, "visibilitychange", () => {
         if (!document.hidden && currentView && (currentView.type === "topic" || currentView.type === "pen") && penDomState && penDomState.penKey === currentView.id && penDomState.stickToBottom) {
           scheduleOpenTopicReadSync(penDomState.penKey, {
             maxEntryNum: penDomState.lastDisplayedEntryNum,
@@ -3606,15 +3626,15 @@
       });
     }
     if (typeof window !== "undefined") {
-      window.addEventListener("mousemove", handleResizeMove, true);
-      window.addEventListener("mouseup", () => endResizeDrag(true), true);
-      window.addEventListener("pointermove", handlePopoverDragMove, true);
-      window.addEventListener("pointerup", handlePopoverDragEnd, true);
-      window.addEventListener("pointercancel", () => {
+      addDrawerListener(window, "mousemove", handleResizeMove, true);
+      addDrawerListener(window, "mouseup", () => endResizeDrag(true), true);
+      addDrawerListener(window, "pointermove", handlePopoverDragMove, true);
+      addDrawerListener(window, "pointerup", handlePopoverDragEnd, true);
+      addDrawerListener(window, "pointercancel", () => {
         endResizeDrag(true);
         endPopoverDrag(true);
       }, true);
-      window.addEventListener("blur", () => {
+      addDrawerListener(window, "blur", () => {
         endResizeDrag(true);
         endPopoverDrag(true);
       });
@@ -4935,11 +4955,74 @@
 
     // ---- Multi-Open Pinned Drawers Manager (owned strictly by primary drawer instance) ----
     const pinnedDrawers = isPinnedInstance ? null : new Map(); // topicKey -> { key, root, instance, slotIdx }
-    let zCounter = 62;
+    // Keep all drawers strictly within 40..47 so they never occlude overlays/modals
+    // (.weather-popover=48, .topic-context-menu=52, .toast=65, .sel-quote-pop=75, .pasture-search=76, .lightbox/.settings-backdrop=80).
+    const DRAWER_Z_BASE = 40;
+    const DRAWER_Z_MAX = 47;
+    let zCounter = DRAWER_Z_BASE;
     let focusedPinnedKey = "";
+
+    function getActiveDrawerRoots(includeRoot) {
+      const roots = [];
+      const seen = new Set();
+      const pushRoot = (r) => {
+        if (r && r.style && !seen.has(r)) {
+          seen.add(r);
+          roots.push(r);
+        }
+      };
+      if (root && root.style && (currentView || (root.classList && root.classList.contains("open")) || includeRoot === root)) {
+        pushRoot(root);
+      }
+      if (pinnedDrawers) {
+        for (const item of pinnedDrawers.values()) {
+          if (item && item.root) pushRoot(item.root);
+        }
+      }
+      if (includeRoot) pushRoot(includeRoot);
+      return roots;
+    }
+
+    function parseDrawerZ(r) {
+      const n = Number.parseInt(r && r.style ? r.style.zIndex || "" : "", 10);
+      return Number.isFinite(n) ? n : DRAWER_Z_BASE;
+    }
 
     function bumpDrawerZ(targetRoot) {
       if (!targetRoot || !targetRoot.style) return;
+      const activeRoots = getActiveDrawerRoots(targetRoot);
+      const curTargetZ = Number.parseInt(targetRoot.style.zIndex || "", 10);
+      const others = activeRoots.filter((r) => r !== targetRoot);
+
+      // Skip bumping when targetRoot already has an in-band z-index strictly above every other active drawer.
+      if (
+        Number.isFinite(curTargetZ)
+        && curTargetZ >= DRAWER_Z_BASE
+        && curTargetZ <= DRAWER_Z_MAX
+        && others.every((r) => parseDrawerZ(r) < curTargetZ)
+      ) {
+        if (curTargetZ > zCounter) zCounter = curTargetZ;
+        return;
+      }
+
+      // Rebase active drawer roots back to DRAWER_Z_BASE.. whenever zCounter reaches the upper bound,
+      // preserving relative z-order among other drawers and placing targetRoot strictly on top.
+      if (zCounter >= DRAWER_Z_MAX) {
+        const sortedOthers = others
+          .map((r, idx) => ({ r, z: parseDrawerZ(r), idx }))
+          .sort((a, b) => (a.z - b.z) || (a.idx - b.idx));
+        let nextZ = DRAWER_Z_BASE;
+        for (const item of sortedOthers) {
+          const clamped = Math.min(nextZ, DRAWER_Z_MAX - 1);
+          item.r.style.zIndex = String(clamped);
+          nextZ = clamped + 1;
+        }
+        const targetZ = Math.min(nextZ, DRAWER_Z_MAX);
+        targetRoot.style.zIndex = String(targetZ);
+        zCounter = targetZ;
+        return;
+      }
+
       zCounter += 1;
       targetRoot.style.zIndex = String(zCounter);
     }
@@ -5206,6 +5289,7 @@
         _onFocus: () => {
           focusedPinnedKey = entryRef.key;
           bumpDrawerZ(dom.pRoot);
+          notifyDrawerStateChange();
         },
         _onTopicRenamed: (oldK, newK) => migratePinnedTopicKey(oldK, newK),
         _onOpenLightbox: (src, name) => openLightbox(src, name),
@@ -5286,7 +5370,7 @@
       closeBtn.addEventListener("click", close);
     }
     if (typeof window !== "undefined") {
-      window.addEventListener("resize", () => {
+      addDrawerListener(window, "resize", () => {
         reposition();
         if (!isPinnedInstance) layoutPinnedDrawers();
       });
@@ -5320,8 +5404,12 @@
         const pinnedItem = pinnedDrawers.get(id);
         focusPinnedDrawer(id, { pulse: true, focusInput: !(opts && opts.autoFocus === false) });
         const locId = String((opts && opts.locateEntryId) || "").trim();
-        if (locId && pinnedItem && pinnedItem.instance && typeof pinnedItem.instance.locateEntry === "function") {
-          pinnedItem.instance.locateEntry(id, locId, opts && opts.locateFallbackEntry);
+        if (locId && pinnedItem && pinnedItem.instance) {
+          if (typeof pinnedItem.instance.locateTopicEntry === "function") {
+            pinnedItem.instance.locateTopicEntry(id, locId, opts && opts.locateFallbackEntry);
+          } else if (typeof pinnedItem.instance.locateEntry === "function") {
+            pinnedItem.instance.locateEntry(locId, { fallbackEntry: opts && opts.locateFallbackEntry });
+          }
         }
         return;
       }
@@ -11832,8 +11920,8 @@
       }
     }
 
-    if (global && typeof global.addEventListener === "function") {
-      global.addEventListener("collie:skin", () => {
+    if (global) {
+      addDrawerListener(global, "collie:skin", () => {
         if (currentView && ["barn", "trough", "silo"].includes(currentView.type)) {
           render();
           reposition();
@@ -11855,6 +11943,7 @@
           ? locateTopicEntry(currentView.id, entryId, locateOpts)
           : Promise.resolve(false)
       ),
+      locateTopicEntry: (topicKey, entryId, fallbackEntry) => locateTopicEntry(topicKey, entryId, { fallbackEntry }),
       loadOlderHistory: () => (penDomState && typeof penDomState.loadOlderHistory === "function" ? penDomState.loadOlderHistory({ fromApi: true }) : Promise.resolve(false)),
       isWide: () => {
         const { viewW } = getStageMetrics();
@@ -11923,12 +12012,10 @@
         return false;
       },
       setFixedPosition,
-      reposition,
       getDraftSnapshot,
       applyDraftSnapshot,
       pulseFocusHighlight,
       focusReplyInput: () => focusTopicReplyInput(),
-      locateEntry: (topicKey, entryId, fallbackEntry) => locateTopicEntry(topicKey, entryId, { fallbackEntry }),
       getCurrentView: () => (currentView ? { type: currentView.type, id: currentView.id, tab: currentView.opts?.tab || "" } : null),
       getAnchor: () => currentAnchor ? { ...currentAnchor } : null,
       getCustomPosition: () => customPosition ? { ...customPosition } : null,
@@ -11940,6 +12027,7 @@
       dismissSelectionQuote: () => dismissSelectionQuote(),
       destroy: () => {
         cleanupSelectionQuoteListeners();
+        cleanupDrawerListeners();
         if (currentView) close();
       },
       tryAcceptTopicSuggest: (ev) => {

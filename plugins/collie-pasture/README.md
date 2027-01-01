@@ -114,11 +114,11 @@ rm -rf "${COLLIE_DIR:-$HOME/.collie}/collie-pasture"
 | `/` or `Cmd+K` / `Ctrl+K` | Open native-aligned full-text search palette (meadow, Barn, agents & DB history) |
 | `Z` | Toggle **Zen Focus Mode** (`专注模式`) |
 | `T` | Toggle **Today Space** (`今日`) |
-| `Cmd+0..9` / `Ctrl+0..9` | Switch pasture auto-zones (`全部` / custom zones) |
+| `0-9` or `Cmd+0..9` / `Ctrl+0..9` | Switch pasture auto-zones (`全部` / custom zones) |
 | `N` | Open bottom-center Whistle composer (new topic or direct agent spawn) |
 | `V` | Toggle **Topic Flock** ↔ **Machine Camps** view |
 | `W` | Toggle weather & environment preview popover |
-| `1` / `2` / `3` / `4` | Filter Working / Scheduled / Pending Decision / Idle |
+| `Shift+1` / `Shift+2` / `Shift+3` / `Shift+4` | Filter Working / Scheduled / Pending Decision / Idle |
 | `Tab` | Cycle focus across pending decision cards |
 | `Space` | Reset camera & fit pasture |
 | `Esc` | Close active popover or clear filter |
