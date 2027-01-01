@@ -203,9 +203,11 @@ test("Topic-first architecture: 1 Sheep = 1 Active Topic, zero grass signposts, 
 
   // Scheduled topic sheep naps in the upper flat plaza band (strictly inside WALKABLE_GROUND_POLYGON)
   const schedNode = lay14.sheepNodes.find((n) => n.key === "话题-2");
-  assert.ok(schedNode);
+  const activeNode = lay14.sheepNodes.find((n) => n.key === "话题-0");
+  assert.ok(schedNode && activeNode);
   assert.equal(schedNode.state, "scheduled");
   assert.ok(schedNode.x >= 260 && schedNode.x <= 2524 && schedNode.y >= 640 && schedNode.y < 920, `Scheduled sheep should rest in upper flat plaza, got (${schedNode.x},${schedNode.y})`);
+  assert.ok(activeNode.y > schedNode.y, `Active sheep (${activeNode.y}) must sit in front of scheduled sheep (${schedNode.y})`);
 
   // All sheep strictly inside walkable meadow with generous anti-overlap spacing
   for (const n of lay14.sheepNodes) {
@@ -527,9 +529,12 @@ test("R4: Top-centered toast (no duplicate reply toast), weather eco <=40 across
   const normDist = Math.hypot((pt.x - 760) / 118, (pt.y - 648) / 78);
   assert.ok(normDist >= 1.0, `Rally target (${pt.x.toFixed(1)},${pt.y.toFixed(1)}) must stay outside mailbox obstacle`);
 
-  // 4. Native coat prefs sync action & 6-coat switcher present
+  // 4. Native coat prefs sync action & 6-coat switcher migrated into System Settings
+  const settingsSrc = fs.readFileSync(path.resolve(baseDir, "../static/settings.js"), "utf-8");
+  const appSrc = fs.readFileSync(path.resolve(baseDir, "../static/app.js"), "utf-8");
   assert.equal(typeof actions.saveCoatPref, "function");
-  assert.ok(drawerSrc.includes("切换边牧毛色") && drawerSrc.includes("actions.saveCoatPref"));
+  assert.ok(settingsSrc.includes("切换边牧毛色") && appSrc.includes("Actions.saveCoatPref"));
+  assert.equal(drawerSrc.includes("切换边牧毛色"), false);
 });
 
 test("R5: Anti-bunching sheep separation, 0-overlap topic pills, state-pill round-robin fly-to & completion golden stars", () => {
@@ -1075,7 +1080,7 @@ test("R12: Completed topics graze on meadow + unread badge + manual pen/meadow p
   }
   assert.equal(rendererSrc.includes("waterPoly"), false, "Old blue water rectangle overlay must be removed from renderer.js");
   assert.ok(layout.LANDMARKS.trough.badgeY < layout.LANDMARKS.trough.y, "Dog food plaque must sit strictly ABOVE the feeding station");
-  assert.ok(nWork.y - nIdle.y >= 120 && nIdle.y - nSched.y >= 60, `3-tier depth spacing must be unmistakable (work=${nWork.y}, idle=${nIdle.y}, sched=${nSched.y})`);
+  assert.ok(nWork.y - nIdle.y >= 90 && nIdle.y - nSched.y >= 150, `3-tier depth spacing must be unmistakable (work=${nWork.y}, idle=${nIdle.y}, sched=${nSched.y})`);
   assert.ok(nWork.scale > nIdle.scale && nIdle.scale > nSched.scale, "3-tier perspective scale must step down from foreground -> mid -> far");
   const htmlSrc2 = fs.readFileSync(path.resolve(baseDir, "../static/index.html"), "utf-8");
   const spritesSrc2 = fs.readFileSync(path.resolve(baseDir, "../static/sprites.js"), "utf-8");
@@ -3508,12 +3513,12 @@ test("R21: Topic Popover selection-quote reply (1:1 Collie native cleaning, owne
     d.setReplyQuote(colTarget, { focus: false });
     replyInput.value = "这个争抢怎么治理？";
     failNextSay = true;
-    replyForm.dispatchEvent({ type: "submit", isTrusted: true });
+    replyForm.querySelector(".reply-send-btn").dispatchEvent({ type: "click", isTrusted: true });
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(d.getReplyQuote()?.entry, "e1", "Failed send must preserve active quote for retry");
     assert.equal(reDraftEl.hidden, false);
 
-    replyForm.dispatchEvent({ type: "submit", isTrusted: true });
+    replyForm.querySelector(".reply-send-btn").dispatchEvent({ type: "click", isTrusted: true });
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(sayCalls.length, 1);
     assert.equal(sayCalls[0].payload.text, "这个争抢怎么治理？");
@@ -5649,7 +5654,9 @@ test("R27: Whistle composer aligns with Collie native #super-composer (.cbox + .
     const whistleSent = [];
     const uploaded = [];
 
-    const drw = drawer.createDrawer({
+    const SettingsMod = require("../static/settings.js");
+    const testSettings = SettingsMod.createSettingsManager({ storage: null });
+    const drwWithSettings = drawer.createDrawer({
       root,
       arrowEl: makeNode("div"),
       titleEl: makeNode("h2"),
@@ -5661,9 +5668,10 @@ test("R27: Whistle composer aligns with Collie native #super-composer (.cbox + .
       closeBtn: makeNode("button"),
       storage: { getItem: () => null, setItem() {} },
       store: live,
+      settings: testSettings,
       actions: {
         whistleSay: async (ev, params) => {
-          whistleSent.push({ trusted: ev.isTrusted, ...params });
+          whistleSent.push({ trusted: Boolean(ev && ev.isTrusted), ...params });
           return { entry: "e901" };
         },
         uploadFile: async (_blob, name) => {
@@ -5674,25 +5682,30 @@ test("R27: Whistle composer aligns with Collie native #super-composer (.cbox + .
       toast: () => {},
     });
 
-    // Open whistle popover (default tab: say)
-    drw.open("whistle", "", { tab: "say" });
+    // Open whistle popover (default tab: say — minimal bottom-center single input box)
+    drwWithSettings.open("whistle", "", { tab: "say" });
 
     const cbox = bodyEl.querySelector(".whistle-cbox");
     const ta = bodyEl.querySelector(".whistle-textarea");
     const attachBtn = bodyEl.querySelector(".whistle-attach-btn");
+    const closeInlineBtn = bodyEl.querySelector(".whistle-close-btn");
+    const sendBtn = bodyEl.querySelector(".whistle-send-btn");
+    assert.ok(cbox && ta && attachBtn && closeInlineBtn && sendBtn, "Minimal single-input .whistle-cbox/.whistle-cbar structure must render");
     const dispatchPill = bodyEl.querySelector(".whistle-dispatch-pill");
     const dispatchControls = bodyEl.querySelector(".whistle-dispatch-controls");
-    const dispatchReset = bodyEl.querySelector(".whistle-dispatch-reset");
-    const sendBtn = bodyEl.querySelector(".whistle-send-btn");
-    assert.ok(cbox && ta && attachBtn && dispatchPill && dispatchControls && sendBtn, "Native Collie-style .whistle-cbox/.whistle-cbar structure must render");
+    assert.ok(dispatchPill, "Collie-aligned 派活 · 默认 pill must render in whistle .cbar");
+    assert.equal(dispatchPill.getAttribute("aria-expanded"), "false", "Dispatch controls start collapsed by default");
+    assert.ok(dispatchControls && dispatchControls.hidden === true, "Dispatch controls hidden until toggled");
+    assert.equal(bodyEl.querySelector(".tab-btn"), null, "Mode switch tabs must be removed from whistle composer");
+    assert.equal(bodyEl.querySelector("details"), null, "Topic count / recent entries collapsibles must be removed");
+    assert.equal(root.dataset.placement, "bottom-center", "Whistle popover must be fixed at bottom-center");
 
-    // (a) Simplified layout: NO old multi-row verbose labels in default say tab!
+    // (a) Simplified layout: NO verbose labels or config clutter
     const allText = walkText(bodyEl);
     assert.equal(allText.includes("话题名称（可选，留空由 Collie 自动归类）"), false, "Verbose topic label must be removed");
     assert.equal(allText.includes("偏好引擎（可选）"), false, "Verbose engine label must be removed");
     assert.equal(allText.includes("新话题内容（支持 Ctrl/Cmd+V 粘贴图片）"), false, "Verbose task label must be removed");
-    assert.equal(dispatchControls.hidden, true, "Dispatch controls must start collapsed under 「派活 · 默认」 pill");
-    assert.equal(walkText(dispatchPill), "派活 · 默认");
+    assert.equal(allText.includes("全部话题"), false, "All-topics count collapsible must be removed");
     assert.equal(ta.placeholder, "告诉 Bingo 你要做什么…");
 
     // (b) Auto-focus immediately on open!
@@ -5721,57 +5734,46 @@ test("R27: Whistle composer aligns with Collie native #super-composer (.cbox + .
     assert.equal(ta.value, "");
     assert.equal(activeEl, ta, "Focus remains in textarea after send");
 
-    // (d) Expand 「派活 · 默认」 pill, select compact override, collapse -> shows 「本次 · ...」 & 「恢复默认」, sends override!
-    dispatchPill.dispatch("click");
-    assert.equal(dispatchControls.hidden, false);
-    const selects = dispatchControls.querySelectorAll("select");
-    const topicInp = dispatchControls.querySelector("input");
-    selects[0].value = "gpu-2";
-    selects[0].dispatch("change");
-    selects[1].value = "codex";
-    selects[1].dispatch("change");
-    topicInp.value = "压测排查";
-    topicInp.dispatch("input");
-    dispatchPill.dispatch("click"); // collapse
-    assert.equal(dispatchControls.hidden, true);
-    assert.equal(walkText(dispatchPill), "本次 · gpu-node · Codex · #压测排查");
-    assert.equal(dispatchReset.hidden, false);
-
-    ta.value = "跑一轮吞吐回归";
-    ta.dispatch("input");
-    ta.dispatch("keydown", { key: "Enter", isTrusted: true });
+    // (d) System Settings defaultDispatchMachine & defaultDispatchKind flow seamlessly into whistleSay!
+    testSettings.set("defaultDispatchMachine", "gpu-2");
+    testSettings.set("defaultDispatchKind", "codex");
+    drwWithSettings.open("whistle", "", { tab: "say", topic: "压测排查" });
+    const ta2 = bodyEl.querySelector(".whistle-textarea");
+    const sendBtn2 = bodyEl.querySelector(".whistle-send-btn");
+    ta2.value = "跑一轮吞吐回归";
+    ta2.dispatch("input");
+    ta2.dispatch("keydown", { key: "Enter", isTrusted: true });
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(whistleSent.length, 2);
     assert.equal(whistleSent[1].machine, "gpu-2");
     assert.equal(whistleSent[1].kind, "codex");
     assert.equal(whistleSent[1].topic, "压测排查");
 
-    // Reset button restores 「派活 · 默认」
-    dispatchReset.dispatch("click");
-    assert.equal(walkText(dispatchPill), "派活 · 默认");
-    assert.equal(dispatchReset.hidden, true);
+    // Resetting settings restores clean defaults
+    testSettings.reset();
 
     // (e) Image paste & attach button still work cleanly
     const fakeImg = { name: "screen.png", type: "image/png" };
-    ta.dispatch("paste", {
+    ta2.dispatch("paste", {
       clipboardData: {
         items: [{ kind: "file", type: "image/png", getAsFile: () => fakeImg }],
       },
     });
     await new Promise((r) => setTimeout(r, 15));
     assert.deepEqual(uploaded, ["screen.png"]);
-    assert.equal(sendBtn.disabled, false, "Image attachment alone enables send button");
+    assert.equal(sendBtn2.disabled, false, "Image attachment alone enables send button");
 
     const formEl = bodyEl.querySelector(".whistle-composer");
-    formEl.dispatch("submit", { isTrusted: true });
+    assert.equal(formEl.tagName, "DIV", "whistle composer is a div group, not a form");
+    sendBtn2.dispatch("click", { isTrusted: true });
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(whistleSent.length, 3);
     assert.equal(whistleSent[2].files.length, 1);
     assert.equal(whistleSent[2].files[0].path, "/tmp/uploads/screen.png");
 
-    // Verify CSS styles for native whistle composer exist
+    // Verify CSS styles for minimal bottom-center whistle composer exist
     const cssSrc = fs.readFileSync(path.resolve(baseDir, "../static/style.css"), "utf-8");
-    assert.ok(cssSrc.includes(".whistle-cbox") && cssSrc.includes(".whistle-cbar") && cssSrc.includes(".whistle-dispatch-pill") && cssSrc.includes(".whistle-send-btn"));
+    assert.ok(cssSrc.includes(".whistle-cbox") && cssSrc.includes(".whistle-cbar") && cssSrc.includes(".whistle-close-btn") && cssSrc.includes(".whistle-send-btn") && cssSrc.includes(".popover.popover-whistle-say"));
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
@@ -8044,10 +8046,17 @@ test("R39: Deterministic conflict-free sheep character assignment & lazy loading
     assert.equal(Math.min(...vals), 1, "Every character must be used at least once when K=50, N=36");
     assert.equal(Math.max(...vals), 2, "No character may be used more than ceil(50/36)=2 times");
 
-    // 5b. Shrinking back from 50 to 25 (<= N) restores 100% uniqueness immediately
+    // 5b. Shrinking back from 50 to 25 (<= N) preserves 100% of existing assignments (never drifts on subset/zone switch)
     const shrunk25 = overflow50.slice(0, 25);
     const m25 = sprites.syncSkinSheepCharacters("large-cast-36", shrunk25);
-    assert.equal(new Set(Array.from(m25.values()).map((c) => c.id)).size, 25, "Shrinking below N must restore 100% uniqueness");
+    for (const k of shrunk25) {
+      assert.equal(m25.get(k).id, m50.get(k).id, `Topic ${k} must keep its assigned character when shrinking to a subset`);
+    }
+    // Returning to full 50 preserves all 50 assignments as well
+    const m50Again = sprites.syncSkinSheepCharacters("large-cast-36", overflow50);
+    for (const k of overflow50) {
+      assert.equal(m50Again.get(k).id, m50.get(k).id, `Topic ${k} must keep its assigned character when returning from subset`);
+    }
 
     // 6. Lazy on-demand loading for large casts (> 8 chars): preloadSkin only loads assigned active characters, NOT all 36!
     const origImage = globalThis.Image;

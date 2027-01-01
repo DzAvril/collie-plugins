@@ -340,7 +340,7 @@ test("1. Independent Zen watchlist CRUD & persistence: decoupled from Collie nat
   assert.deepEqual(store2.getZenTopicKeys(), []);
 });
 
-test("2. Zen mode filtering, foreground-center symmetric layout (1..N) & non-Zen restoration", () => {
+test("2. Zen mode filtering, foreground-center organic layout (1..N) & non-Zen restoration", () => {
   // Verify computeZenForegroundSlots geometry for 1..12 topics
   const zone = Layout.ZEN_COMFORT_ZONE;
   for (const count of [1, 2, 3, 4, 5, 6, 8, 12]) {
@@ -354,7 +354,7 @@ test("2. Zen mode filtering, foreground-center symmetric layout (1..N) & non-Zen
       sumX += s.x;
     }
     const meanX = sumX / count;
-    assert.ok(Math.abs(meanX - zone.centerX) <= 2.5, `count=${count}: meanX=${meanX} must be centered near ${zone.centerX}`);
+    assert.ok(Math.abs(meanX - zone.centerX) <= 180, `count=${count}: meanX=${meanX} must stay balanced near ${zone.centerX}`);
     // Pairwise spacing check (zero crowding/pileups)
     for (let i = 0; i < slots.length; i++) {
       for (let j = i + 1; j < slots.length; j++) {
@@ -831,15 +831,13 @@ test("8. Zen auto-enroll: explicit topic creation via whistle (say & spawn) vs n
   const { drawer, bodyEl } = createTestDrawerHarness({ storage, store, actions });
 
   // A. In Zen mode, creating a new topic with explicit topic name via whistle (say) auto-enrolls & persists immediately
-  drawer.open("whistle", "", { tab: "say" });
+  drawer.open("whistle", "", { tab: "say", topic: "ZenExplicitSay" });
   const sayForm = bodyEl.querySelector(".whistle-composer");
-  const sayTopicInput = bodyEl.querySelector(".whistle-chip-input");
   const sayTextarea = bodyEl.querySelector(".whistle-textarea");
-  assert.ok(sayForm && sayTopicInput && sayTextarea, "Whistle say form elements must exist");
+  assert.ok(sayForm && sayTextarea, "Whistle say form elements must exist");
 
-  sayTopicInput.value = "ZenExplicitSay";
   sayTextarea.value = "请帮我排查 Zen 新话题";
-  sayForm.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  sayForm.querySelector(".whistle-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(sayCalls.length, 1);
@@ -862,12 +860,12 @@ test("8. Zen auto-enroll: explicit topic creation via whistle (say & spawn) vs n
 
   // B. In Zen mode, directSpawn with explicit topic also auto-enrolls
   drawer.open("whistle", "", { tab: "spawn" });
-  const spawnForm = bodyEl.querySelectorAll(".card").find((el) => el.tagName === "FORM");
+  const spawnForm = bodyEl.querySelector(".whistle-spawn-composer");
   const spawnTopicInput = spawnForm.querySelector(".input");
   const spawnTextarea = spawnForm.querySelector(".reply-textarea");
   spawnTopicInput.value = "ZenExplicitSpawn";
   spawnTextarea.value = "直派执行单测";
-  spawnForm.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  spawnForm.querySelector(".reply-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(spawnCalls.length, 1);
@@ -875,13 +873,11 @@ test("8. Zen auto-enroll: explicit topic creation via whistle (say & spawn) vs n
 
   // C. In NON-Zen mode, creating a new topic (explicit or unnamed) MUST NOT auto-enroll
   store.setZenMode(false);
-  drawer.open("whistle", "", { tab: "say" });
+  drawer.open("whistle", "", { tab: "say", topic: "NonZenTopic" });
   const nonZenForm = bodyEl.querySelector(".whistle-composer");
-  const nonZenTopicInput = bodyEl.querySelector(".whistle-chip-input");
   const nonZenTextarea = bodyEl.querySelector(".whistle-textarea");
-  nonZenTopicInput.value = "NonZenTopic";
   nonZenTextarea.value = "非 Zen 模式创建";
-  nonZenForm.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  nonZenForm.querySelector(".whistle-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(store.isZenTopic("NonZenTopic"), false, "Non-Zen mode creation must NOT auto-enroll into Zen");
@@ -930,7 +926,7 @@ test("9. Zen auto-enroll: unnamed/draft first message -> async backend classific
   const form = bodyEl.querySelector(".whistle-composer");
   const ta = bodyEl.querySelector(".whistle-textarea");
   ta.value = "帮我分析一下内存泄漏原因";
-  form.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  form.querySelector(".whistle-send-btn").dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   await new Promise((r) => setTimeout(r, 0));
 
   assert.deepEqual(store.getZenTopicKeys(), [], "No topic enrolled yet while backend topic is still empty");
@@ -1100,4 +1096,128 @@ test("11. Zen auto-enroll: directSpawn worker resolution, SSE-before-POST race, 
   assert.equal(store.renameZenTopic("抢跑到达话题", "重命名后的Zen话题"), true);
   assert.equal(store.isZenTopic("抢跑到达话题"), false);
   assert.equal(store.isZenTopic("重命名后的Zen话题"), true);
+});
+
+test("12. Zen organic depth scatter: front-to-back recency, non-grid scatter, determinism, anti-overlap & bounds", () => {
+  const nowMs = Date.UTC(2026, 11, 23, 17, 30, 0);
+  const zone = Layout.ZEN_COMFORT_ZONE;
+
+  // 1. Scale sweep across 1..20 Zen topics: bounds, walkable clearance, anti-overlap, determinism & front-to-back recency
+  for (const n of [1, 2, 3, 4, 6, 8, 12, 16, 20]) {
+    const topics = Array.from({ length: n }, (_, i) => ({
+      topic: `zen-org-${i}`,
+      title: `zen-org-${i}`,
+      pinned: false,
+      latest_at: new Date(nowMs - i * 8 * 60_000).toISOString(),
+      preview: `Zen 话题 ${i}`,
+    }));
+    const zenKeys = topics.map((t) => t.topic);
+    const model = Store.computePastureModel({
+      superSnap: {
+        router: { alive: true, status: "idle" },
+        topics,
+        workers: [],
+        entries: [],
+        pending: [],
+        waiting_timers: [],
+      },
+      manualMeadowTopics: zenKeys,
+      zenMode: true,
+      zenTopicKeys: zenKeys,
+      nowMs,
+    });
+
+    const layA = Layout.computeLayout(model, "topic", { zenMode: true, zenTopicKeys: zenKeys, activitySortMode: "recent" });
+    const layB = Layout.computeLayout(model, "topic", { zenMode: true, zenTopicKeys: zenKeys, activitySortMode: "recent" });
+
+    assert.equal(layA.sheepNodes.length, n, `n=${n}: all Zen topics must be placed`);
+    assert.deepEqual(
+      layA.sheepNodes.map((s) => [s.key, s.x, s.y]),
+      layB.sheepNodes.map((s) => [s.key, s.x, s.y]),
+      `n=${n}: Zen organic layout must be 100% deterministic`
+    );
+
+    // Within ZEN_COMFORT_ZONE, walkable polygon & clear of mailbox collider
+    for (const s of layA.sheepNodes) {
+      assert.equal(s.zenPlaced, true);
+      assert.ok(s.x >= zone.minX && s.x <= zone.maxX, `n=${n}: ${s.key} x=${s.x} escaped ZEN_COMFORT_ZONE`);
+      assert.ok(s.y >= zone.minY && s.y <= zone.maxY, `n=${n}: ${s.key} y=${s.y} escaped ZEN_COMFORT_ZONE`);
+      assert.ok(Layout.isPointInGroundPolygon(s.x, s.y, 0), `n=${n}: ${s.key} (${s.x},${s.y}) escaped walkable polygon`);
+      assert.equal(Layout.isWalkable(s.x, s.y, 18), true, `n=${n}: ${s.key} (${s.x},${s.y}) collided with obstacle`);
+    }
+
+    // Anti-overlap minimum pairwise spacing
+    const minReq = n <= 12 ? 120 : 95;
+    for (let i = 0; i < layA.sheepNodes.length; i++) {
+      for (let j = i + 1; j < layA.sheepNodes.length; j++) {
+        const a = layA.sheepNodes[i];
+        const b = layA.sheepNodes[j];
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        assert.ok(dist >= minReq, `n=${n}: ${a.key} & ${b.key} too close (${dist.toFixed(1)}px < ${minReq}px)`);
+      }
+    }
+
+    // Front-to-back recency gradient (newest in foreground = larger Y & larger scale; oldest in back = smaller Y)
+    const byRank = layA.sheepNodes.slice().sort((a, b) => a.activityRank - b.activityRank);
+    if (n >= 2) {
+      assert.ok(
+        byRank[0].y > byRank[n - 1].y,
+        `n=${n}: newest ${byRank[0].key} (y=${byRank[0].y}) must sit in front of oldest ${byRank[n - 1].key} (y=${byRank[n - 1].y})`
+      );
+      assert.ok(
+        byRank[0].scale >= byRank[n - 1].scale,
+        `n=${n}: newest perspective scale (${byRank[0].scale}) must be >= oldest (${byRank[n - 1].scale})`
+      );
+    }
+    if (n >= 6) {
+      const tier = Math.max(2, Math.floor(n / 3));
+      const frontAvgY = byRank.slice(0, tier).reduce((s, x) => s + x.y, 0) / tier;
+      const backAvgY = byRank.slice(-tier).reduce((s, x) => s + x.y, 0) / tier;
+      assert.ok(
+        frontAvgY - backAvgY >= 180,
+        `n=${n}: recent front tier avg Y (${frontAvgY.toFixed(1)}) must sit well in front of older back tier (${backAvgY.toFixed(1)})`
+      );
+    }
+  }
+
+  // 2. Non-grid scatter check at 12 Zen topics: breaks horizontal rows & vertical columns
+  const topics12 = Array.from({ length: 12 }, (_, i) => ({
+    topic: `zen-scatter-${i}`,
+    title: `zen-scatter-${i}`,
+    latest_at: new Date(nowMs - i * 12 * 60_000).toISOString(),
+  }));
+  const keys12 = topics12.map((t) => t.topic);
+  const model12 = Store.computePastureModel({
+    superSnap: { router: { alive: true, status: "idle" }, topics: topics12, workers: [], entries: [], pending: [], waiting_timers: [] },
+    manualMeadowTopics: keys12,
+    zenMode: true,
+    zenTopicKeys: keys12,
+    nowMs,
+  });
+  const lay12 = Layout.computeLayout(model12, "topic", { zenMode: true, zenTopicKeys: keys12 });
+  const xs12 = lay12.sheepNodes.map((s) => s.x);
+  const ys12 = lay12.sheepNodes.map((s) => s.y);
+  assert.ok(Math.max(...xs12) - Math.min(...xs12) >= 850, "12 Zen topics should scatter broadly across X in comfort zone");
+  assert.ok(Math.max(...ys12) - Math.min(...ys12) >= 320, "12 Zen topics should span deep front-to-back Y in comfort zone");
+
+  const rowBands = new Map();
+  const colBands = new Map();
+  for (const s of lay12.sheepNodes) {
+    const rb = Math.round(s.y / 14);
+    const cb = Math.round(s.x / 18);
+    rowBands.set(rb, (rowBands.get(rb) || 0) + 1);
+    colBands.set(cb, (colBands.get(cb) || 0) + 1);
+  }
+  assert.ok(Math.max(...rowBands.values()) <= 2, `Zen layout must break horizontal rows (max ${Math.max(...rowBands.values())} in 14px Y-band)`);
+  assert.ok(Math.max(...colBands.values()) <= 2, `Zen layout must break vertical columns (max ${Math.max(...colBands.values())} in 18px X-band)`);
+  assert.ok(rowBands.size >= 9, `12 Zen topics should scatter across >= 9 distinct Y-bands, got ${rowBands.size}`);
+
+  // 3. Topic-ID determinism: different topic keys produce distinct jittered positions at same count
+  const slotsAlpha = Layout.computeZenForegroundSlots(5, ["alpha-1", "alpha-2", "alpha-3", "alpha-4", "alpha-5"]);
+  const slotsBeta = Layout.computeZenForegroundSlots(5, ["beta-9", "beta-8", "beta-7", "beta-6", "beta-5"]);
+  assert.notDeepEqual(
+    slotsAlpha.map((s) => [s.x, s.y]),
+    slotsBeta.map((s) => [s.x, s.y]),
+    "Different topic IDs must produce distinct deterministic jitter fingerprints"
+  );
 });

@@ -1347,11 +1347,25 @@
     return { sid, chars, byId, state };
   }
 
+  const MAX_SHEEP_CHAR_ASSIGNMENTS = 512;
+
+  function setSheepCharAssignment(map, key, cid, maxTracked) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, cid);
+    while (map.size > maxTracked) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+
   /**
-   * Synchronize active scene topics to skin characters using deterministic conflict-free assignment:
-   * - Preserves existing topic -> character assignments whenever within balanced capacity (no jumping on refresh/add/remove).
-   * - When active topics <= N (chars.length), guarantees every active topic receives a unique character via FNV-1a + linear probing.
-   * - When active topics > N, balances reuse evenly across all N characters (maxCount - minCount <= 1).
+   * Synchronize active scene topics to skin characters using deterministic, drift-free assignment:
+   * - Never clears or overwrites existing topic -> character assignments within the same skin
+   *   (even when called with a filtered subset such as pasture zones, Zen mode, or mini-game sync).
+   * - For newly seen topics, assigns to least-used slots (balancing active batch first, then total
+   *   tracked skin assignments) via FNV-1a + linear probing.
+   * - Retains per-skin assignments in an LRU-bounded map (default cap 512) isolated by skinId.
    */
   function syncSkinSheepCharacters(skinId, activeTopicKeys) {
     const { chars, byId, state } = getSkinCharRegistry(skinId);
@@ -1368,54 +1382,63 @@
     }
     const sortedKeys = Array.from(uniqueSet).sort();
     if (!sortedKeys.length) {
-      state.map.clear();
       return result;
     }
 
     const N = chars.length;
-    const targetMax = Math.max(1, Math.ceil(sortedKeys.length / N));
-    const usage = new Array(N).fill(0);
-    const nextMap = new Map();
+    const maxTracked = Math.max(MAX_SHEEP_CHAR_ASSIGNMENTS, N * 8);
+    const activeUsage = new Array(N).fill(0);
+    const totalUsage = new Array(N).fill(0);
+    for (const cid of state.map.values()) {
+      const entry = byId.get(cid);
+      if (entry) totalUsage[entry.idx]++;
+    }
+
     const unassigned = [];
 
-    // Pass 1: stably keep existing assignments for active topics
+    // Pass 1: unconditionally preserve existing assignments for any already-mapped topic
     for (let i = 0; i < sortedKeys.length; i++) {
       const key = sortedKeys[i];
       const prevCid = state.map.get(key);
       const prevEntry = prevCid !== undefined ? byId.get(prevCid) : null;
-      if (prevEntry && usage[prevEntry.idx] < targetMax) {
-        nextMap.set(key, prevEntry.ch.id);
-        usage[prevEntry.idx]++;
+      if (prevEntry) {
+        setSheepCharAssignment(state.map, key, prevEntry.ch.id, maxTracked);
+        activeUsage[prevEntry.idx]++;
+        result.set(key, prevEntry.ch);
       } else {
         unassigned.push(key);
       }
     }
 
-    // Pass 2: deterministically assign new/rebalanced topics to least-used (empty-first) slots via linear probing
+    // Pass 2: deterministically assign newly seen topics to least-used slots via FNV-1a + linear probing
     for (let i = 0; i < unassigned.length; i++) {
       const key = unassigned[i];
-      let minUsage = usage[0];
+      let minActive = activeUsage[0];
       for (let j = 1; j < N; j++) {
-        if (usage[j] < minUsage) minUsage = usage[j];
+        if (activeUsage[j] < minActive) minActive = activeUsage[j];
+      }
+      let minTotal = Infinity;
+      for (let j = 0; j < N; j++) {
+        if (activeUsage[j] === minActive && totalUsage[j] < minTotal) {
+          minTotal = totalUsage[j];
+        }
       }
       const startIdx = hashTopicKey32(key) % N;
       let chosenIdx = startIdx;
       for (let offset = 0; offset < N; offset++) {
         const cand = (startIdx + offset) % N;
-        if (usage[cand] === minUsage) {
+        if (activeUsage[cand] === minActive && totalUsage[cand] === minTotal) {
           chosenIdx = cand;
           break;
         }
       }
-      nextMap.set(key, chars[chosenIdx].id);
-      usage[chosenIdx]++;
+      const chosen = chars[chosenIdx];
+      setSheepCharAssignment(state.map, key, chosen.id, maxTracked);
+      activeUsage[chosenIdx]++;
+      totalUsage[chosenIdx]++;
+      result.set(key, chosen);
     }
 
-    state.map = nextMap;
-    for (const [k, cid] of nextMap.entries()) {
-      const entry = byId.get(cid);
-      if (entry) result.set(k, entry.ch);
-    }
     return result;
   }
 
@@ -1433,13 +1456,17 @@
     }
     const { chars, byId, state } = getSkinCharRegistry(skinId);
     if (!chars.length) return null;
+    const N = chars.length;
+    const maxTracked = Math.max(MAX_SHEEP_CHAR_ASSIGNMENTS, N * 8);
     const key = String(topicKey || "default");
     const existingCid = state.map.get(key);
     if (existingCid !== undefined) {
       const existing = byId.get(existingCid);
-      if (existing) return existing.ch;
+      if (existing) {
+        setSheepCharAssignment(state.map, key, existing.ch.id, maxTracked);
+        return existing.ch;
+      }
     }
-    const N = chars.length;
     const usage = new Array(N).fill(0);
     for (const cid of state.map.values()) {
       const entry = byId.get(cid);
@@ -1459,12 +1486,7 @@
       }
     }
     const chosen = chars[chosenIdx];
-    const maxTracked = Math.max(256, N * 8);
-    if (state.map.size >= maxTracked) {
-      const oldestKey = state.map.keys().next().value;
-      if (oldestKey !== undefined) state.map.delete(oldestKey);
-    }
-    state.map.set(key, chosen.id);
+    setSheepCharAssignment(state.map, key, chosen.id, maxTracked);
     return chosen;
   }
 

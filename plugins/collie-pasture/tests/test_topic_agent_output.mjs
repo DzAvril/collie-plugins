@@ -1130,9 +1130,10 @@ test("Full renderPen() re-render via resetPosBtn and commitRename cleans up inli
   renameBtn.click();
   const renameForm = bodyEl.querySelector(".rename-bar");
   const renameInput = renameForm && renameForm.querySelector("input");
-  assert.ok(renameForm && renameInput, "rename form mounted");
+  const saveBtn = renameForm && renameForm.querySelectorAll("button").find((b) => b.textContent === "保存");
+  assert.ok(renameForm && renameInput && saveBtn, "rename bar mounted");
   renameInput.value = "话题A-改名后";
-  renameForm.dispatchEvent({ type: "submit", isTrusted: true, preventDefault() {} });
+  saveBtn.dispatchEvent({ type: "click", isTrusted: true, preventDefault() {} });
   // Wait for cross-realm async commitRename promise chain to flush
   await new Promise((resolve) => setTimeout(resolve, 0));
 

@@ -1031,7 +1031,7 @@
         for (let i = 0; i < liveList.length; i++) {
           if (liveList[i] && liveList[i].key) syncKeys.push(String(liveList[i].key));
         }
-        global.ColliePastureSprites.syncSkinSheepCharacters(skinId, syncKeys);
+        if (syncKeys.length) global.ColliePastureSprites.syncSkinSheepCharacters(skinId, syncKeys);
       }
 
       const presentKeys = new Set();

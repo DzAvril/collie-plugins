@@ -1010,6 +1010,17 @@
       badge.textContent = buildLocationBadgeLabel(tp.locationKind, tp.stateLabel);
       top.appendChild(badge);
 
+      const zoneLbl = tp.topicObj && tp.topicObj.zoneLabel ? String(tp.topicObj.zoneLabel).trim() : "";
+      if (zoneLbl) {
+        const zTag = doc.createElement("span");
+        zTag.className = "ss-zone-tag";
+        zTag.textContent = zoneLbl;
+        if (tp.topicObj.zoneColor && zTag.style && typeof zTag.style.setProperty === "function") {
+          zTag.style.setProperty("--zone-color", tp.topicObj.zoneColor);
+        }
+        top.appendChild(zTag);
+      }
+
       if (tp.totalCount > 0) {
         const cnt = doc.createElement("span");
         cnt.className = "ss-state-txt";
@@ -1276,8 +1287,13 @@
       }
       syncClearBtn();
       try { inputEl.focus({ preventScroll: true }); } catch (_) { inputEl.focus(); }
-      if (o.selectExisting && inputEl.value && typeof inputEl.select === "function") {
-        inputEl.select();
+      const shouldSelectExisting = o.selectExisting !== false;
+      if (shouldSelectExisting && inputEl.value) {
+        if (typeof inputEl.select === "function") {
+          inputEl.select();
+        } else if (typeof inputEl.setSelectionRange === "function") {
+          try { inputEl.setSelectionRange(0, inputEl.value.length); } catch (_) {}
+        }
       }
       if (!wasOpen) {
         topicsExpanded = false;

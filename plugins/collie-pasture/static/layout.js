@@ -869,6 +869,10 @@
     if (count === 0) return nodes;
     const posts = Array.isArray(signposts) ? signposts : [];
 
+    const densityScale = count > 24 ? Math.max(0.80, Math.sqrt(24 / count)) : 1.0;
+    const homePullX = count > 24 ? 0.05 : 0.08;
+    const homePullY = count > 24 ? 0.05 : 0.09;
+
     for (let step = 0; step < iters; step++) {
       // Pairwise soft repulsion
       for (let i = 0; i < count; i++) {
@@ -878,9 +882,9 @@
           const dx = b.x - a.x;
           const dy = b.y - a.y;
           const avgScale = (a.scale + b.scale) * 0.5;
-          // Generous elliptical separation for 2x world: >= 188px horizontal & >= 84px vertical even at far perspective scale
-          const minDx = Math.max(188, 240 * avgScale);
-          const minDy = Math.max(84, 114 * avgScale);
+          // Generous elliptical separation for 2x world, smoothly adapting for 25..40+ topics
+          const minDx = Math.max(158, Math.round(Math.max(188, 236 * avgScale) * densityScale));
+          const minDy = Math.max(82, Math.round(Math.max(92, 114 * avgScale) * densityScale));
           const nx = dx / minDx;
           const ny = dy / minDy;
           const dist = Math.hypot(nx, ny);
@@ -923,13 +927,13 @@
             n.y += Math.sin(ang) * (1.0 - dist) * minDy * 0.55;
           }
         }
-        // Gentle elastic pull toward each sheep's topic grazing center + obstacle/bounds resolution
-        n.x += (n.homeX - n.x) * 0.06;
-        n.y += (n.homeY - n.y) * 0.08;
+        // Gentle elastic pull toward each sheep's home center + obstacle/bounds resolution
+        n.x += (n.homeX - n.x) * homePullX;
+        n.y += (n.homeY - n.y) * homePullY;
         if (n.depthBand) {
           n.y = clamp(n.y, n.depthBand[0], n.depthBand[1]);
         }
-        const resolved = resolveCollision(n.x, n.y, 36 * n.scale);
+        const resolved = resolveCollision(n.x, n.y, Math.max(24, 36 * n.scale));
         n.x = resolved.x;
         n.y = resolved.y;
         n.scale = depthScale(n.y);
@@ -954,106 +958,283 @@
     foreground: Object.freeze([1305, 1465]),
   });
 
+  // Organic 2.5D front-to-back depth scatter parameters:
+  // More recent / higher-activity topics sit closer to the foreground (larger Y, larger perspective scale);
+  // older topics recede continuously toward the back (smaller Y), and scheduled/timer topics rest in the far back.
+  // X is distributed via a golden-ratio low-discrepancy sequence + per-topic-ID jitter to break rigid rows/columns.
+  const ORGANIC_DEPTH_CONFIG = Object.freeze({
+    frontY: 1438,
+    backY: 678,
+    nonSchedBackWithSchedY: 865,
+    scheduledFrontY: 808,
+    scheduledBackY: 662,
+    maxStepY: 135,
+    schedMaxStepY: 72,
+    goldenRatioConj: (Math.sqrt(5) - 1) / 2, // ~0.61803398875
+    xBaseOffset: 0.5,
+    xSchedOffset: 0.81,
+    xEdgePad: 96,
+    xJitterPx: 92,
+    yJitterMaxPx: 28,
+    yJitterMinPx: 12,
+  });
+
+  /**
+   * Compute an organic, deterministic 2.5D depth position for a topic by its front-to-back rank.
+   * - Y maps continuously from foreground (larger Y = newer/hotter) to background (smaller Y = older/scheduled),
+   *   plus per-topic-ID deterministic vertical undulation so topics never line up on flat horizontal rows.
+   * - X uses golden-ratio low-discrepancy dispersion across the polygon's walkable width at that depth
+   *   plus per-topic-ID jitter so topics never align into vertical columns.
+   * - Automatically adapts depth & width span for 1..40+ topics and enforces polygon + collider clearance.
+   */
+  function computeOrganicDepthSlot(rankIdx, totalCount, topicKey, opts) {
+    const o = opts || {};
+    const cfg = o.config || ORGANIC_DEPTH_CONFIG;
+    const isSched = Boolean(o.isScheduled);
+    const hasSched = Boolean(o.hasScheduled);
+    const idx = Math.max(0, Math.floor(Number(rankIdx) || 0));
+    const count = Math.max(1, Math.floor(Number(totalCount) || 1));
+    const key = String(topicKey || `topic-${idx}`);
+
+    // Two independent deterministic pseudo-random offsets in [-1, 1] keyed by topic ID
+    const uX = ((hashStr(`orgx:${key}`) % 10000) / 5000) - 1;
+    const uY = ((hashStr(`orgy:${key}`) % 10000) / 5000) - 1;
+
+    let rawY;
+    let minBandY;
+    let maxBandY;
+
+    if (isSched) {
+      minBandY = ACTIVITY_DEPTH_BANDS.scheduled[0] + 10;
+      maxBandY = ACTIVITY_DEPTH_BANDS.scheduled[1] - 10;
+      if (count === 1) {
+        rawY = (cfg.scheduledFrontY + cfg.scheduledBackY) * 0.5 + uY * 18;
+      } else {
+        const maxSpan = cfg.scheduledFrontY - cfg.scheduledBackY;
+        const span = Math.min(maxSpan, (count - 1) * cfg.schedMaxStepY);
+        const midY = (cfg.scheduledFrontY + cfg.scheduledBackY) * 0.5;
+        const yStart = midY + span * 0.5;
+        const stepY = span / (count - 1);
+        const t = idx / (count - 1);
+        const yJitterAmp = clamp(stepY * 0.30, 10, 20);
+        rawY = yStart - t * span + uY * yJitterAmp;
+      }
+      rawY = clamp(rawY, minBandY, maxBandY);
+    } else {
+      const yFront = cfg.frontY;
+      const yBackLimit = hasSched ? cfg.nonSchedBackWithSchedY : cfg.backY;
+      minBandY = yBackLimit;
+      maxBandY = 1455;
+      if (count === 1) {
+        rawY = 1385 + uY * 18;
+      } else {
+        const maxSpan = yFront - yBackLimit;
+        const span = Math.min(maxSpan, (count - 1) * cfg.maxStepY);
+        const stepY = span / (count - 1);
+        const t = idx / (count - 1);
+        const yJitterAmp = clamp(stepY * 0.34, cfg.yJitterMinPx, cfg.yJitterMaxPx);
+        rawY = yFront - t * span + uY * yJitterAmp;
+      }
+      rawY = clamp(rawY, minBandY, maxBandY);
+    }
+
+    // Respect top-corner bevel of WALKABLE_GROUND_POLYGON (y in [610, 740])
+    const bevelT = clamp((740 - rawY) / (740 - 610), 0, 1);
+    const polyLeft = 100 + bevelT * (260 - 100) + cfg.xEdgePad;
+    const polyRight = 2684 - bevelT * (2684 - 2524) - cfg.xEdgePad;
+    const centerX = (polyLeft + polyRight) * 0.5;
+    const maxHalfW = (polyRight - polyLeft) * 0.5;
+
+    // Smoothly widen horizontal scatter as topic count grows so 1..5 topics stay comfortably framed
+    const widthFactor = count <= 1 ? 0.14 : Math.min(1, 0.36 + (count - 1) * 0.14);
+    const halfW = maxHalfW * widthFactor;
+    const baseOffset = isSched ? cfg.xSchedOffset : cfg.xBaseOffset;
+    const uSeq = (baseOffset + idx * cfg.goldenRatioConj) % 1;
+    const normX = uSeq * 2 - 1;
+    const xJitter = uX * cfg.xJitterPx * Math.max(0.45, widthFactor);
+    const rawX = clamp(centerX + normX * halfW + xJitter, polyLeft, polyRight);
+
+    const safe = resolveCollision(rawX, rawY, 36);
+    const finalY = isSched
+      ? clamp(safe.y, ACTIVITY_DEPTH_BANDS.scheduled[0], ACTIVITY_DEPTH_BANDS.scheduled[1])
+      : clamp(safe.y, hasSched ? cfg.nonSchedBackWithSchedY - 20 : ACTIVITY_DEPTH_BANDS.scheduled[0], 1465);
+
+    return {
+      x: Math.round(safe.x * 10) / 10,
+      y: Math.round(finalY * 10) / 10,
+    };
+  }
+
   // Central foreground comfort zone for Zen focus mode:
-  // Centered around 1:1 comfort camera focus (x=1392) so 1..N Zen topics stay balanced & crisp,
-  // never scattering into the 2x wide-map left/right margins.
+  // Centered around 1:1 comfort camera focus (x=1392) so 1..N Zen topics stay balanced & crisp
+  // with organic front-to-back depth scatter, never scattering into the 2x wide-map left/right margins.
   const ZEN_COMFORT_ZONE = Object.freeze({
     centerX: 1392,
-    centerY: 1268,
-    minX: 760,
-    maxX: 2024,
-    minY: 1120,
-    maxY: 1410,
+    centerY: 1205,
+    minX: 740,
+    maxX: 2044,
+    minY: 960,
+    maxY: 1425,
     cameraFocusX: 1392,
     cameraFocusY: 1185,
   });
 
-  function buildCenterOutOrder(len) {
-    const out = [];
-    if (len <= 0) return out;
-    const mid = (len - 1) / 2;
-    const indices = Array.from({ length: len }, (_, i) => i);
-    indices.sort((a, b) => {
-      const da = Math.abs(a - mid);
-      const db = Math.abs(b - mid);
-      if (Math.abs(da - db) > 1e-6) return da - db;
-      return a - b;
-    });
-    return indices;
+  // Organic 2.5D front-to-back scatter parameters for Zen focus mode:
+  // Mirrors normal mode's recency-to-depth mapping & golden-ratio X dispersion within ZEN_COMFORT_ZONE,
+  // with per-topic-ID deterministic jitter and lightweight anti-overlap relaxation.
+  const ZEN_ORGANIC_CONFIG = Object.freeze({
+    frontY: 1404,
+    backY: 984,
+    maxStepY: 96,
+    singleY: 1288,
+    goldenRatioConj: (Math.sqrt(5) - 1) / 2, // ~0.61803398875
+    xBaseOffset: 0.5,
+    xEdgePad: 36,
+    xJitterPx: 74,
+    yJitterMinPx: 14,
+    yJitterMaxPx: 26,
+    relaxIterations: 22,
+  });
+
+  function clampZenPointSafe(wx, wy, radius) {
+    const r = Math.max(22, Number(radius || 32));
+    let x = clamp(Number(wx), ZEN_COMFORT_ZONE.minX, ZEN_COMFORT_ZONE.maxX);
+    let y = clamp(Number(wy), ZEN_COMFORT_ZONE.minY, ZEN_COMFORT_ZONE.maxY);
+    const resolved = resolveCollision(x, y, r);
+    x = clamp(resolved.x, ZEN_COMFORT_ZONE.minX, ZEN_COMFORT_ZONE.maxX);
+    y = clamp(resolved.y, ZEN_COMFORT_ZONE.minY, ZEN_COMFORT_ZONE.maxY);
+    if (!isWalkable(x, y, 20)) {
+      const dx = ZEN_COMFORT_ZONE.centerX - x;
+      const dy = ZEN_COMFORT_ZONE.centerY - y;
+      const d = Math.hypot(dx, dy) || 1;
+      for (let step = 12; step <= d; step += 12) {
+        const candX = clamp(x + (dx / d) * step, ZEN_COMFORT_ZONE.minX, ZEN_COMFORT_ZONE.maxX);
+        const candY = clamp(y + (dy / d) * step, ZEN_COMFORT_ZONE.minY, ZEN_COMFORT_ZONE.maxY);
+        if (isWalkable(candX, candY, 20)) {
+          x = candX;
+          y = candY;
+          break;
+        }
+      }
+    }
+    return { x, y };
   }
 
   /**
-   * Compute symmetric, evenly-spaced foreground-center slots for 1..N Zen topics.
-   * Guarantees every slot sits comfortably inside ZEN_COMFORT_ZONE & WALKABLE_GROUND_POLYGON
-   * with center-out priority placement and zero edge scatter.
+   * Compute organic, deterministic front-to-back scattered slots for 1..N Zen topics inside ZEN_COMFORT_ZONE.
+   * - Y maps continuously from foreground (newer/hotter = larger Y) to background (older = smaller Y),
+   *   with per-topic-ID deterministic vertical undulation to break flat rows.
+   * - X uses golden-ratio low-discrepancy dispersion + per-topic-ID jitter to break vertical columns.
+   * - Lightweight anti-overlap relaxation keeps sheep & overhead name bubbles crisp and strictly within bounds.
    */
-  function computeZenForegroundSlots(count) {
+  function computeZenForegroundSlots(count, topicKeys, opts) {
     const n = Math.max(0, Math.floor(Number(count) || 0));
     if (n === 0) return [];
+    const cfg = (opts && opts.config) || ZEN_ORGANIC_CONFIG;
+    const keys = Array.isArray(topicKeys) ? topicKeys : null;
 
-    let rowCounts;
-    let rowYs;
-    if (n <= 4) {
-      rowCounts = [n];
-      rowYs = [1282];
-    } else if (n <= 9) {
-      const front = Math.ceil(n / 2);
-      const back = n - front;
-      rowCounts = [front, back];
-      rowYs = [1340, 1196];
-    } else if (n <= 15) {
-      const r0 = Math.ceil(n / 3);
-      const r1 = Math.ceil((n - r0) / 2);
-      const r2 = n - r0 - r1;
-      rowCounts = [r0, r1, r2];
-      rowYs = [1372, 1252, 1136];
-    } else {
-      const numRows = Math.min(4, Math.ceil(n / 6));
-      rowCounts = [];
-      let rem = n;
-      for (let r = 0; r < numRows; r++) {
-        const take = Math.ceil(rem / (numRows - r));
-        rowCounts.push(take);
-        rem -= take;
-      }
-      rowYs = [];
-      for (let r = 0; r < numRows; r++) {
-        const t = numRows <= 1 ? 0 : r / (numRows - 1);
-        rowYs.push(Math.round(1382 - t * (1382 - 1128)));
+    const minX = ZEN_COMFORT_ZONE.minX + cfg.xEdgePad;
+    const maxX = ZEN_COMFORT_ZONE.maxX - cfg.xEdgePad;
+    const centerX = (minX + maxX) * 0.5;
+    const maxHalfW = (maxX - minX) * 0.5;
+    const widthFactor = n <= 1 ? 0.12 : Math.min(1, 0.34 + (n - 1) * 0.13);
+    const halfW = maxHalfW * widthFactor;
+
+    const maxSpanY = cfg.frontY - cfg.backY;
+    const spanY = n <= 1 ? 0 : Math.min(maxSpanY, (n - 1) * cfg.maxStepY);
+    const yStart = n <= 1
+      ? cfg.singleY
+      : Math.min(cfg.frontY, cfg.singleY + spanY * 0.5);
+    const stepY = n <= 1 ? 0 : spanY / (n - 1);
+    const yJitterAmp = n <= 1
+      ? 18
+      : clamp(stepY * 0.34, cfg.yJitterMinPx, cfg.yJitterMaxPx);
+
+    const nodes = [];
+    for (let idx = 0; idx < n; idx++) {
+      const key = String((keys && keys[idx]) || `zen-slot-${idx}`);
+      const uX = ((hashStr(`zenx:${key}`) % 10000) / 5000) - 1;
+      const uY = ((hashStr(`zeny:${key}`) % 10000) / 5000) - 1;
+
+      const t = n <= 1 ? 0 : idx / (n - 1);
+      const rawY = clamp(
+        yStart - t * spanY + uY * yJitterAmp,
+        ZEN_COMFORT_ZONE.minY + 12,
+        ZEN_COMFORT_ZONE.maxY - 12
+      );
+      const uSeq = (cfg.xBaseOffset + idx * cfg.goldenRatioConj) % 1;
+      const normX = uSeq * 2 - 1;
+      const xJitter = uX * cfg.xJitterPx * Math.max(0.45, widthFactor);
+      const rawX = clamp(centerX + normX * halfW + xJitter, minX, maxX);
+      const safe = clampZenPointSafe(rawX, rawY, 34);
+      const sc = depthScale(safe.y);
+
+      nodes.push({
+        id: `zen-${idx}`,
+        x: safe.x,
+        y: safe.y,
+        homeX: safe.x,
+        homeY: safe.y,
+        scale: sc,
+        rx: 22,
+        ry: 10,
+      });
+    }
+
+    // Lightweight anti-overlap relaxation inside ZEN_COMFORT_ZONE while preserving front-to-back depth gradient
+    if (nodes.length > 1) {
+      const iters = Math.max(8, Number(cfg.relaxIterations || 22));
+      const densityScale = n > 10 ? Math.max(0.76, Math.sqrt(10 / n)) : 1.0;
+      const homePullX = n > 10 ? 0.05 : 0.07;
+      const homePullY = n > 10 ? 0.08 : 0.11;
+
+      for (let step = 0; step < iters; step++) {
+        const isSettlePass = step >= iters - 2;
+        for (let i = 0; i < nodes.length; i++) {
+          for (let j = i + 1; j < nodes.length; j++) {
+            const a = nodes[i];
+            const b = nodes[j];
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const avgScale = (a.scale + b.scale) * 0.5;
+            const minDx = Math.max(158, Math.round(Math.max(186, 228 * avgScale) * densityScale));
+            const minDy = Math.max(96, Math.round(Math.max(108, 124 * avgScale) * densityScale));
+            const nx = dx / minDx;
+            const ny = dy / minDy;
+            const dist = Math.hypot(nx, ny);
+            if (dist < 1.0) {
+              const angle = dist > 0.001 ? Math.atan2(ny, nx) : ((i * 2.39996 + j) % (Math.PI * 2));
+              const push = (1.0 - dist) * 0.48;
+              const px = Math.cos(angle) * push * minDx;
+              const py = Math.sin(angle) * push * minDy;
+              a.x -= px * 0.5;
+              a.y -= py * 0.5;
+              b.x += px * 0.5;
+              b.y += py * 0.5;
+            }
+          }
+        }
+        for (let i = 0; i < nodes.length; i++) {
+          const nd = nodes[i];
+          if (!isSettlePass) {
+            nd.x += (nd.homeX - nd.x) * homePullX;
+            nd.y += (nd.homeY - nd.y) * homePullY;
+          }
+          const safe = clampZenPointSafe(nd.x, nd.y, Math.max(24, 34 * nd.scale));
+          nd.x = safe.x;
+          nd.y = safe.y;
+          nd.scale = depthScale(nd.y);
+        }
       }
     }
 
-    const usableW = ZEN_COMFORT_ZONE.maxX - ZEN_COMFORT_ZONE.minX;
-    const slots = [];
-    for (let r = 0; r < rowCounts.length; r++) {
-      const len = rowCounts[r];
-      if (len <= 0) continue;
-      const baseY = rowYs[r];
-      const idealSpacing = len === 2 ? 290 : len === 3 ? 256 : len === 4 ? 238 : 220;
-      const maxSpacing = len <= 1 ? 0 : usableW / Math.max(1, len - 1);
-      const dx = len <= 1 ? 0 : Math.min(idealSpacing, maxSpacing);
-      const mid = (len - 1) / 2;
-      const order = buildCenterOutOrder(len);
-      for (const colIdx of order) {
-        const offset = colIdx - mid;
-        const rawX = ZEN_COMFORT_ZONE.centerX + offset * dx;
-        const arcDy = rowCounts.length === 1 ? -Math.abs(offset) * 14 : -Math.abs(offset) * 6;
-        const rawY = clamp(baseY + arcDy, ZEN_COMFORT_ZONE.minY, ZEN_COMFORT_ZONE.maxY);
-        const safe = resolveCollision(
-          clamp(rawX, ZEN_COMFORT_ZONE.minX, ZEN_COMFORT_ZONE.maxX),
-          rawY,
-          36
-        );
-        slots.push({
-          id: `zen-${r}-${colIdx}`,
-          x: Math.round(clamp(safe.x, ZEN_COMFORT_ZONE.minX, ZEN_COMFORT_ZONE.maxX) * 10) / 10,
-          y: Math.round(clamp(safe.y, ZEN_COMFORT_ZONE.minY, ZEN_COMFORT_ZONE.maxY) * 10) / 10,
-          rx: 22,
-          ry: 10,
-        });
-      }
-    }
-    return slots;
+    return nodes.map((nd) => ({
+      id: nd.id,
+      x: Math.round(nd.x * 10) / 10,
+      y: Math.round(nd.y * 10) / 10,
+      rx: nd.rx,
+      ry: nd.ry,
+    }));
   }
 
   function resolveZenKeySet(model, opts) {
@@ -1199,16 +1380,43 @@
   }
 
   function createStickySpots() {
-    return { idle: new Map(), scheduled: new Map() };
+    return { idle: new Map(), scheduled: new Map(), byZone: new Map() };
   }
 
   const defaultStickySpots = createStickySpots();
+
+  function resolveZoneSticky(sticky, activeZoneId) {
+    const base = sticky || defaultStickySpots;
+    const z = String(activeZoneId || "all").trim().toLowerCase() || "all";
+    if (z === "all") return base;
+    if (!(base.byZone instanceof Map)) base.byZone = new Map();
+    if (!base.byZone.has(z)) {
+      base.byZone.set(z, { idle: new Map(), scheduled: new Map() });
+    }
+    return base.byZone.get(z);
+  }
 
   function resetStickySpots(sticky) {
     const target = sticky || defaultStickySpots;
     if (target && target.idle && typeof target.idle.clear === "function") target.idle.clear();
     if (target && target.scheduled && typeof target.scheduled.clear === "function") target.scheduled.clear();
+    if (target && target.byZone instanceof Map) target.byZone.clear();
     return target;
+  }
+
+  function resolveActiveZoneId(model, opts) {
+    const raw = (opts && opts.activeZoneId !== undefined)
+      ? opts.activeZoneId
+      : (model && model.activeZoneId);
+    const id = String(raw || "all").trim().toLowerCase();
+    return id || "all";
+  }
+
+  function topicMatchesActiveZone(tp, activeZoneId) {
+    if (!tp) return false;
+    if (!activeZoneId || activeZoneId === "all") return true;
+    if (activeZoneId === "today") return Boolean(tp.isToday);
+    return tp.zoneId === activeZoneId;
   }
 
   function pickBestStickySpot(state, occupiedList, keyHash, targetY) {
@@ -1376,15 +1584,35 @@
       opts && opts.zenMode !== undefined ? opts.zenMode : model?.zenMode
     );
     const zenKeySet = isZenMode ? resolveZenKeySet(model, opts) : null;
+    const activeZoneId = resolveActiveZoneId(model, opts);
 
-    // Roadside mailbox aggregates pending cards (in Zen mode, quiet for Zen-outside cards — those show in top HUD badge)
+    const allMeadowTopics = Array.isArray(model?.meadowTopics)
+      ? model.meadowTopics
+      : (Array.isArray(model?.pens) ? model.pens : []);
+    const zoneTopicKeySet = activeZoneId !== "all"
+      ? new Set(
+          (Array.isArray(model?.allPens) ? model.allPens : allMeadowTopics)
+            .filter((tp) => topicMatchesActiveZone(tp, activeZoneId))
+            .map((tp) => String(tp.key || "").trim())
+            .filter(Boolean)
+        )
+      : null;
+
+    // Roadside mailbox aggregates pending cards (filtered by Zen and activeZoneId; outside alerts surface in HUD / Zone Bar)
     const rawAttentionCards = model?.attentionCards || [];
     const rawReviewCards = model?.reviewCards || [];
-    const attentionCards = isZenMode
-      ? rawAttentionCards.filter((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+    const cardVisible = (c) => {
+      if (!c) return false;
+      const tk = String(c.topic || "").trim();
+      if (isZenMode && !zenKeySet.has(tk)) return false;
+      if (activeZoneId !== "all" && !zoneTopicKeySet.has(tk || "__free__")) return false;
+      return true;
+    };
+    const attentionCards = (isZenMode || activeZoneId !== "all")
+      ? rawAttentionCards.filter(cardVisible)
       : rawAttentionCards;
-    const reviewCards = isZenMode
-      ? rawReviewCards.filter((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+    const reviewCards = (isZenMode || activeZoneId !== "all")
+      ? rawReviewCards.filter(cardVisible)
       : rawReviewCards;
     const mailbox = {
       ...LANDMARKS.mailbox,
@@ -1399,6 +1627,7 @@
     if (!model) {
       return {
         mode,
+        activeZoneId,
         zenMode: isZenMode,
         zenTopicKeys: isZenMode ? Array.from(zenKeySet) : [],
         zenCenter: { x: ZEN_COMFORT_ZONE.cameraFocusX, y: ZEN_COMFORT_ZONE.cameraFocusY },
@@ -1425,19 +1654,22 @@
     const islands = [];
     const sheepNodes = [];
 
-    const allMeadowTopics = Array.isArray(model.meadowTopics)
-      ? model.meadowTopics
-      : (Array.isArray(model.pens) ? model.pens : []);
-    const meadowTopics = isZenMode
+    let meadowTopics = isZenMode
       ? allMeadowTopics.filter((tp) => tp && !tp.isFreePasture && !tp.isTimerOnly && zenKeySet.has(tp.key))
       : allMeadowTopics;
+    if (activeZoneId !== "all") {
+      meadowTopics = meadowTopics.filter((tp) => topicMatchesActiveZone(tp, activeZoneId));
+    }
 
     if (mode === "topic" && isZenMode) {
       const nowMs = Number(model.now || Date.now());
       const sortMode = String((opts && opts.activitySortMode) || "activity");
       const topicComparator = sortMode === "recent" ? compareTopicsByRecent : compareTopicsByActivity;
       const rankedTopics = meadowTopics.slice().sort((a, b) => topicComparator(a, b, nowMs));
-      const zenSlots = computeZenForegroundSlots(rankedTopics.length);
+      const zenSlots = computeZenForegroundSlots(
+        rankedTopics.length,
+        rankedTopics.map((tp) => tp.key || tp.title)
+      );
 
       rankedTopics.forEach((topic, idx) => {
         const st = resolveTopicState(topic);
@@ -1494,7 +1726,7 @@
       });
     } else if (mode === "topic") {
       const nowMs = Number(model.now || Date.now());
-      const sticky = (opts && opts.stickySpots) ? opts.stickySpots : defaultStickySpots;
+      const sticky = resolveZoneSticky((opts && opts.stickySpots) ? opts.stickySpots : defaultStickySpots, activeZoneId);
       const customPositions = (opts && opts.customPositions) || (model && model.customSheepPositions) || null;
       const sortMode = String((opts && opts.activitySortMode) || "activity");
       const topicComparator = sortMode === "recent" ? compareTopicsByRecent : compareTopicsByActivity;
@@ -1540,65 +1772,30 @@
         if (!activeSchedKeys.has(k)) sticky.scheduled.delete(k);
       }
 
-      // 2. Pre-compute activity rank within auto-placed idle topics & foreground topics
-      const autoIdleTopics = [];
-      const autoFgTopics = [];
+      // 2. Pre-compute front-to-back organic depth ranks for auto-placed (non-custom) topics
+      const autoNonSchedTopics = [];
+      const autoSchedTopics = [];
       for (const topic of rankedTopics) {
         const rawCustom = customPositions && typeof customPositions === "object" ? customPositions[topic.key] : null;
         const hasCustom = Boolean(rawCustom && Number.isFinite(Number(rawCustom.x)) && Number.isFinite(Number(rawCustom.y)));
         if (hasCustom) continue;
-        const st = resolveTopicState(topic);
-        if (st === "idle") autoIdleTopics.push(topic);
-        else if (st === "attention" || st === "working") autoFgTopics.push(topic);
+        if (isScheduledTopic(topic)) autoSchedTopics.push(topic);
+        else autoNonSchedTopics.push(topic);
       }
-      const idleTargetYByKey = new Map();
-      const idleCount = autoIdleTopics.length;
-      for (let i = 0; i < idleCount; i++) {
-        const t = idleCount <= 1 ? 0 : i / (idleCount - 1);
-        // Smooth front-to-back gradient: most active idle -> y=1248, least active idle -> y=926
-        idleTargetYByKey.set(autoIdleTopics[i].key, 1248 - t * (1248 - 926));
+      const autoNonSchedRankByKey = new Map();
+      for (let i = 0; i < autoNonSchedTopics.length; i++) {
+        autoNonSchedRankByKey.set(autoNonSchedTopics[i].key, i);
       }
-      const fgSlotIndexByKey = new Map();
-      for (let i = 0; i < autoFgTopics.length; i++) {
-        fgSlotIndexByKey.set(autoFgTopics[i].key, i);
+      const autoSchedRankByKey = new Map();
+      for (let i = 0; i < autoSchedTopics.length; i++) {
+        autoSchedRankByKey.set(autoSchedTopics[i].key, i);
       }
-
-      // 3. Seed occupied lists with existing sticky spots & user custom-placed sheep
-      const occupiedIdle = Array.from(sticky.idle.values());
-      const occupiedSched = Array.from(sticky.scheduled.values());
-      const occupiedStickyAll = [...occupiedIdle, ...occupiedSched];
-
-      if (customPositions && typeof customPositions === "object") {
-        for (const topic of rankedTopics) {
-          const cp = customPositions[topic.key];
-          if (!cp || !Number.isFinite(Number(cp.x)) || !Number.isFinite(Number(cp.y))) continue;
-          const st = resolveTopicState(topic);
-          const clamped = clampTopicDropPosition(cp.x, cp.y);
-          occupiedStickyAll.push({ x: clamped.x, y: clamped.y });
-          if (st === "scheduled") occupiedSched.push({ x: clamped.x, y: clamped.y });
-          else if (st === "idle") occupiedIdle.push({ x: clamped.x, y: clamped.y });
-        }
-      }
-
-      // Unified front-to-back foreground slot pool so attention & working never collide and stay ordered by activity
-      const FOREGROUND_SLOTS = [
-        { x: 1392, y: 1444, rx: 145, ry: 28 },
-        { x: 1050, y: 1438, rx: 145, ry: 28 },
-        { x: 1735, y: 1440, rx: 145, ry: 28 },
-        { x: 710,  y: 1430, rx: 140, ry: 28 },
-        { x: 2070, y: 1432, rx: 140, ry: 28 },
-        { x: 380,  y: 1420, rx: 130, ry: 28 },
-        { x: 2400, y: 1422, rx: 130, ry: 28 },
-        { x: 1220, y: 1354, rx: 155, ry: 30 },
-        { x: 1565, y: 1356, rx: 155, ry: 30 },
-        { x: 880,  y: 1348, rx: 150, ry: 30 },
-        { x: 1910, y: 1350, rx: 150, ry: 30 },
-        { x: 540,  y: 1344, rx: 145, ry: 30 },
-        { x: 2250, y: 1346, rx: 145, ry: 30 },
-      ];
+      const hasAutoScheduled = autoSchedTopics.length > 0;
+      const pendingStickySaves = [];
 
       for (const topic of rankedTopics) {
         const st = resolveTopicState(topic);
+        const isSched = isScheduledTopic(topic);
         const h = hashStr(topic.key || topic.title);
         const meta = extractTopicActivityMeta(topic, nowMs);
         let safe;
@@ -1606,6 +1803,7 @@
         let roamRy = 14;
         let locked = false;
         let customPlaced = false;
+        let needsStickySave = false;
 
         const rawCustom = customPositions && typeof customPositions === "object" ? customPositions[topic.key] : null;
         if (rawCustom && Number.isFinite(Number(rawCustom.x)) && Number.isFinite(Number(rawCustom.y))) {
@@ -1615,49 +1813,52 @@
           roamRy = st === "working" ? 22 : 0;
           locked = true;
           customPlaced = true;
-        } else if (st === "idle" || st === "scheduled") {
-          const map = st === "scheduled" ? sticky.scheduled : sticky.idle;
-          const occ = st === "scheduled" ? occupiedSched : occupiedIdle;
-          let spot = map.get(topic.key);
-          if (!spot) {
-            const targetY = st === "idle" ? idleTargetYByKey.get(topic.key) : undefined;
-            spot = pickBestStickySpot(st, occupiedStickyAll, h, targetY);
-            spot.latestMsgMs = meta.latestMs;
-            spot.pinned = Boolean(topic.pinned);
-            map.set(topic.key, spot);
-            occ.push(spot);
-            occupiedStickyAll.push(spot);
-          }
+        } else if ((st === "idle" || st === "scheduled") && (st === "scheduled" ? sticky.scheduled : sticky.idle).has(topic.key)) {
+          const spot = (st === "scheduled" ? sticky.scheduled : sticky.idle).get(topic.key);
           safe = { x: spot.x, y: spot.y };
           roamRx = spot.rx;
           roamRy = spot.ry;
           locked = true;
         } else {
-          const fgIdx = fgSlotIndexByKey.get(topic.key) || 0;
-          let slot;
-          if (fgIdx < FOREGROUND_SLOTS.length) {
-            slot = FOREGROUND_SLOTS[fgIdx];
+          const slot = isSched
+            ? computeOrganicDepthSlot(
+                autoSchedRankByKey.get(topic.key) ?? 0,
+                autoSchedTopics.length,
+                topic.key || topic.title,
+                { isScheduled: true, hasScheduled: true }
+              )
+            : computeOrganicDepthSlot(
+                autoNonSchedRankByKey.get(topic.key) ?? 0,
+                autoNonSchedTopics.length,
+                topic.key || topic.title,
+                { isScheduled: false, hasScheduled: hasAutoScheduled }
+              );
+          safe = { x: slot.x, y: slot.y };
+          if (st === "scheduled") {
+            roamRx = 24;
+            roamRy = 12;
+            needsStickySave = true;
+          } else if (st === "idle") {
+            roamRx = 32;
+            roamRy = 15;
+            needsStickySave = true;
+          } else if (st === "attention") {
+            roamRx = 34;
+            roamRy = 15;
           } else {
-            const extra = fgIdx - FOREGROUND_SLOTS.length;
-            const side = extra % 2 === 0 ? 1 : -1;
-            const c = resolveCollision(
-              1392 + side * (220 + (extra * 108) % 980),
-              clamp(1340 - Math.floor(extra / 6) * 20, ACTIVITY_DEPTH_BANDS.foreground[0] + 10, 1445),
-              38
-            );
-            slot = { x: c.x, y: c.y, rx: 135, ry: 28 };
+            roamRx = 86;
+            roamRy = 34;
           }
-          const jitterX = (((h % 21) - 10) * 1.1);
-          const jitterY = ((((h >> 5) % 9) - 4) * 0.8);
-          const clampedY = clamp(slot.y + jitterY, ACTIVITY_DEPTH_BANDS.foreground[0], ACTIVITY_DEPTH_BANDS.foreground[1]);
-          safe = resolveCollision(slot.x + jitterX, clampedY, 38);
-          safe.y = clamp(safe.y, ACTIVITY_DEPTH_BANDS.foreground[0], ACTIVITY_DEPTH_BANDS.foreground[1]);
-          roamRx = st === "attention" ? 36 : slot.rx;
-          roamRy = st === "attention" ? 16 : slot.ry;
+          // Leave newly placed auto nodes unlocked so relaxSheepPositions ensures clean minimum spacing
+          locked = false;
         }
 
         const sc = depthScale(safe.y);
-        const facing = st === "attention" ? (safe.x >= collieHome.x ? -1 : 1) : ((h & 1) === 0 ? 1 : -1);
+        const facing = st === "attention"
+          ? (safe.x >= collieHome.x ? -1 : 1)
+          : (Math.abs(safe.x - WALKABLE_GROUND_CENTER.x) > 360
+            ? (safe.x > WALKABLE_GROUND_CENTER.x ? -1 : 1)
+            : ((h & 1) === 0 ? 1 : -1));
         const dir = facing >= 0 ? "SE" : "SW";
         const focusRect = {
           x: Math.max(0, safe.x - 240),
@@ -1667,10 +1868,12 @@
         };
         const depthBand = customPlaced
           ? null
-          : (st === "scheduled"
+          : (isSched
             ? ACTIVITY_DEPTH_BANDS.scheduled
-            : (st === "idle" ? ACTIVITY_DEPTH_BANDS.idle : ACTIVITY_DEPTH_BANDS.foreground));
-        sheepNodes.push({
+            : (hasAutoScheduled
+              ? [ORGANIC_DEPTH_CONFIG.nonSchedBackWithSchedY - 20, 1465]
+              : [ACTIVITY_DEPTH_BANDS.scheduled[0], 1465]));
+        const node = {
           kind: "topic",
           key: topic.key,
           title: topic.title,
@@ -1698,7 +1901,11 @@
           phase: ((h % 628) / 100),
           flockExtra: 0,
           focusRect,
-        });
+        };
+        sheepNodes.push(node);
+        if (needsStickySave) {
+          pendingStickySaves.push({ node, state: st, latestMsgMs: meta.latestMs, pinned: Boolean(topic.pinned) });
+        }
         pens.push({
           pen: topic,
           x: focusRect.x,
@@ -1708,6 +1915,21 @@
           signpost: null,
           overflow: 0,
         });
+      }
+
+      // Relax all newly placed auto nodes against each other, locked sticky/custom nodes, and landmarks
+      relaxSheepPositions(sheepNodes, 24, []);
+      for (const item of pendingStickySaves) {
+        const map = item.state === "scheduled" ? sticky.scheduled : sticky.idle;
+        map.set(item.node.key, {
+          x: item.node.x,
+          y: item.node.y,
+          rx: item.node.roamRx,
+          ry: item.node.roamRy,
+          latestMsgMs: item.latestMsgMs,
+          pinned: item.pinned,
+        });
+        item.node.locked = true;
       }
     } else {
       // Machine distribution view: group topic sheep by primary machine cleanly without signposts
@@ -1787,13 +2009,17 @@
       });
     }
 
-    if (!isZenMode) {
+    if (!isZenMode && mode !== "topic") {
       relaxSheepPositions(sheepNodes, 24, []);
     }
-    // Anchor roaming home centers to the relaxed conflict-free positions
+    // Anchor roaming home centers and focusRects to the relaxed conflict-free positions
     for (const n of sheepNodes) {
       n.homeX = n.x;
       n.homeY = n.y;
+      if (n.focusRect) {
+        n.focusRect.x = Math.max(0, n.x - 240);
+        n.focusRect.y = Math.max(420, n.y - 180);
+      }
     }
 
     let zenCenter = { x: ZEN_COMFORT_ZONE.cameraFocusX, y: ZEN_COMFORT_ZONE.cameraFocusY };
@@ -1817,6 +2043,7 @@
 
     return {
       mode,
+      activeZoneId,
       zenMode: isZenMode,
       zenTopicKeys: isZenMode ? Array.from(zenKeySet) : [],
       zenCenter,
@@ -1850,14 +2077,19 @@
       opts && opts.zenMode !== undefined ? opts.zenMode : model?.zenMode
     );
     if (Boolean(prevLayout.zenMode) !== isZenMode) return null;
+    const activeZoneId = resolveActiveZoneId(model, opts);
+    if ((prevLayout.activeZoneId || "all") !== activeZoneId) return null;
     const zenKeySet = isZenMode ? resolveZenKeySet(model, opts) : null;
 
     const allMeadowTopics = Array.isArray(model.meadowTopics)
       ? model.meadowTopics
       : (Array.isArray(model.pens) ? model.pens : []);
-    const meadowTopics = isZenMode
+    let meadowTopics = isZenMode
       ? allMeadowTopics.filter((tp) => tp && !tp.isFreePasture && !tp.isTimerOnly && zenKeySet.has(tp.key))
       : allMeadowTopics;
+    if (activeZoneId !== "all") {
+      meadowTopics = meadowTopics.filter((tp) => topicMatchesActiveZone(tp, activeZoneId));
+    }
     if (prevLayout.sheepNodes.length !== meadowTopics.length) return null;
 
     const topicByKey = new Map();
@@ -1865,19 +2097,35 @@
     for (const sn of prevLayout.sheepNodes) {
       const tp = topicByKey.get(sn.key);
       if (!tp || tp.state !== sn.state) return null;
+      if (activeZoneId === "today" && Boolean(tp.isToday) !== Boolean(sn.topic?.isToday)) return null;
       sn.topic = tp;
       sn.title = tp.title;
       sn.activeAgentCount = Number(tp.activeAgentCount ?? (tp.agents ? tp.agents.length : 0));
       sn.timerCount = Number(tp.timerCount || 0);
     }
 
+    const zoneTopicKeySet = activeZoneId !== "all"
+      ? new Set(
+          (Array.isArray(model.allPens) ? model.allPens : allMeadowTopics)
+            .filter((tp) => topicMatchesActiveZone(tp, activeZoneId))
+            .map((tp) => String(tp.key || "").trim())
+            .filter(Boolean)
+        )
+      : null;
+    const cardVisible = (c) => {
+      if (!c) return false;
+      const tk = String(c.topic || "").trim();
+      if (isZenMode && !zenKeySet.has(tk)) return false;
+      if (activeZoneId !== "all" && !zoneTopicKeySet.has(tk || "__free__")) return false;
+      return true;
+    };
     const rawAttentionCards = model.attentionCards || [];
     const rawReviewCards = model.reviewCards || [];
-    const attentionCards = isZenMode
-      ? rawAttentionCards.filter((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+    const attentionCards = (isZenMode || activeZoneId !== "all")
+      ? rawAttentionCards.filter(cardVisible)
       : rawAttentionCards;
-    const reviewCards = isZenMode
-      ? rawReviewCards.filter((c) => c && zenKeySet.has(String(c.topic || "").trim()))
+    const reviewCards = (isZenMode || activeZoneId !== "all")
+      ? rawReviewCards.filter(cardVisible)
       : rawReviewCards;
     prevLayout.mailbox.attentionCount = attentionCards.length;
     prevLayout.mailbox.reviewCount = reviewCards.length;
@@ -1941,7 +2189,10 @@
     clampTopicDropPosition,
     isPointInBarnDropZone,
     ACTIVITY_DEPTH_BANDS,
+    ORGANIC_DEPTH_CONFIG,
+    computeOrganicDepthSlot,
     ZEN_COMFORT_ZONE,
+    ZEN_ORGANIC_CONFIG,
     computeZenForegroundSlots,
     resolveTopicState,
     isScheduledTopic,

@@ -220,6 +220,200 @@
     return data; // { path, name, size }
   }
 
+  const FILE_DL_MAX = 100 * 1024 * 1024;
+  const FILE_COPY_MAX = 20 * 1024 * 1024;
+
+  function buildFileApiUrl(path, opts) {
+    const clean = String(path || "").trim();
+    if (!clean || /[\x00-\x1f\x7f]/.test(clean)) return "";
+    const o = opts && typeof opts === "object" ? opts : {};
+    const params = [`path=${encodeURIComponent(clean)}`];
+    if (o.machine) params.push(`machine=${encodeURIComponent(String(o.machine).trim())}`);
+    if (o.as) params.push(`as=${encodeURIComponent(String(o.as).trim())}`);
+    if (o.download) params.push("download=1");
+    return `${API_BASE}/file?${params.join("&")}`;
+  }
+
+  function buildFileDownloadUrl(path, machine) {
+    return buildFileApiUrl(path, { machine, download: true });
+  }
+
+  function buildCollieWideFileUrl(path, machine) {
+    const clean = String(path || "").trim();
+    if (!clean || /[\x00-\x1f\x7f]/.test(clean)) return "";
+    const params = [`path=${encodeURIComponent(clean)}`];
+    if (machine) params.push(`machine=${encodeURIComponent(String(machine).trim())}`);
+    return `../../#/file?${params.join("&")}`;
+  }
+
+  function decodeFilePathHeader(res, headerName) {
+    const raw = res && res.headers && typeof res.headers.get === "function"
+      ? res.headers.get(headerName || "X-File-Path")
+      : "";
+    if (!raw) return "";
+    try { return decodeURIComponent(raw); } catch (_) { return raw; }
+  }
+
+  function buildFileMachineTries(filePath, machines, preferMachine) {
+    const list = Array.isArray(machines)
+      ? machines.filter((m) => m && !m.hub && (m.local || m.online))
+      : [];
+    const out = [];
+    const push = (id) => {
+      const k = String(id || "").trim();
+      if (!out.includes(k)) out.push(k);
+    };
+    if (preferMachine !== undefined && preferMachine !== null && String(preferMachine).trim()) {
+      push(String(preferMachine).trim());
+    } else {
+      const p = String(filePath || "").trim();
+      let best = null;
+      let bestLen = 0;
+      if (p.startsWith("/")) {
+        for (const m of list) {
+          const home = String(m.home || "").replace(/\/+$/, "");
+          if (home.length > 1 && (p === home || p.startsWith(home + "/")) && home.length > bestLen) {
+            best = m;
+            bestLen = home.length;
+          }
+        }
+      }
+      if (best) push(best.local ? "" : best.id);
+    }
+    push("");
+    for (const m of list) push(m.local ? "" : m.id);
+    return out;
+  }
+
+  /**
+   * Fetch a local or remote machine file via Collie Hub's native GET /api/file?path=... endpoint.
+   * Mirrors Collie native web/js/14-files-lightbox.js fetchFile() & findFile().
+   */
+  async function fetchFileContent(path, opts) {
+    const clean = String(path || "").trim();
+    if (!clean || /[\x00-\x1f\x7f]/.test(clean)) {
+      throw Object.assign(new Error("无效的文件路径，无法预览。"), { status: 400 });
+    }
+    const o = opts && typeof opts === "object" ? opts : {};
+    const timeoutMs = Number.isFinite(Number(o.timeoutMs)) ? Number(o.timeoutMs) : 20000;
+    const tries = buildFileMachineTries(clean, o.machines, o.machine);
+    for (const machine of tries) {
+      let signal = o.signal || undefined;
+      const timeoutSig = global.AbortSignal?.timeout?.(timeoutMs);
+      if (signal && timeoutSig && typeof global.AbortSignal?.any === "function") {
+        signal = global.AbortSignal.any([signal, timeoutSig]);
+      } else if (!signal) {
+        signal = timeoutSig;
+      }
+      const url = buildFileApiUrl(clean, { machine });
+      const res = await fetch(url, {
+        method: "GET",
+        credentials: "same-origin",
+        mode: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        referrerPolicy: "same-origin",
+        ...(signal ? { signal } : {}),
+      });
+      if (res.status === 404) {
+        let body = null;
+        try { body = await res.json(); } catch (_) { body = null; }
+        const cands = body && Array.isArray(body.candidates)
+          ? body.candidates.map((c) => String(c || "").trim()).filter(Boolean)
+          : [];
+        if (cands.length > 1) {
+          throw Object.assign(
+            new Error(`多个子目录中都存在该相对路径，无法自动确定：${cands.join("、")}`),
+            { status: 404, candidates: cands }
+          );
+        }
+        continue;
+      }
+      if (!res.ok) {
+        let errBody = null;
+        try { errBody = await res.json(); } catch (_) { errBody = null; }
+        const msg = (errBody && typeof errBody === "object" && errBody.error)
+          ? String(errBody.error)
+          : explainHttpError(res.status, false);
+        throw Object.assign(new Error(msg), { status: res.status, data: errBody });
+      }
+      const kind = String(res.headers?.get?.("X-File-Kind") || "text").trim().toLowerCase() || "text";
+      const headerSize = Number(res.headers?.get?.("X-File-Size") || 0) || 0;
+      const displayPath = decodeFilePathHeader(res, "X-File-Path") || clean;
+      const resolvedPath = decodeFilePathHeader(res, "X-Collie-Resolved-Path") || "";
+      const reqPath = resolvedPath || clean;
+      let text = "";
+      let blobSize = 0;
+      if (kind === "text") {
+        if (typeof res.blob === "function") {
+          const blob = await res.blob();
+          blobSize = Number(blob?.size || 0) || 0;
+          text = typeof blob?.text === "function" ? await blob.text() : "";
+        } else if (typeof res.text === "function") {
+          text = await res.text();
+          blobSize = text.length;
+        }
+      }
+      const size = headerSize || blobSize;
+      const truncated = kind === "text" && headerSize > 0 && blobSize > 0 && headerSize > blobSize;
+      return {
+        ok: true,
+        kind,
+        path: displayPath,
+        resolvedPath,
+        reqPath,
+        machine,
+        size,
+        text,
+        truncated,
+        downloadable: size <= FILE_DL_MAX,
+      };
+    }
+    throw Object.assign(
+      new Error(tries.length > 1 ? "在各台电脑上都没找到这个文件。" : "在当前电脑上未找到这个文件（可能已移动或清理）。"),
+      { status: 404, notFound: true }
+    );
+  }
+
+  /**
+   * Fetch full text of a truncated (>1 MB, <=20 MB) text file via GET /api/file?path=...&download=1 for Copy.
+   */
+  async function fetchFullFileText(path, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const url = buildFileDownloadUrl(path, o.machine);
+    if (!url) throw new Error("无效的文件路径");
+    const timeoutMs = Number.isFinite(Number(o.timeoutMs)) ? Number(o.timeoutMs) : 30000;
+    let signal = o.signal || undefined;
+    const timeoutSig = global.AbortSignal?.timeout?.(timeoutMs);
+    if (signal && timeoutSig && typeof global.AbortSignal?.any === "function") {
+      signal = global.AbortSignal.any([signal, timeoutSig]);
+    } else if (!signal) {
+      signal = timeoutSig;
+    }
+    const res = await fetch(url, {
+      method: "GET",
+      credentials: "same-origin",
+      mode: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      referrerPolicy: "same-origin",
+      ...(signal ? { signal } : {}),
+    });
+    if (!res.ok) {
+      let errBody = null;
+      try { errBody = await res.json(); } catch (_) { errBody = null; }
+      const msg = (errBody && typeof errBody === "object" && errBody.error)
+        ? String(errBody.error)
+        : explainHttpError(res.status, false);
+      throw Object.assign(new Error(msg), { status: res.status });
+    }
+    const headerSize = Number(res.headers?.get?.("X-File-Size") || res.headers?.get?.("Content-Length") || 0) || 0;
+    if (headerSize > FILE_COPY_MAX) {
+      throw new Error("文件超过 20 MB，建议直接下载原件。");
+    }
+    return res.text();
+  }
+
   /**
    * Fetch a local image via Collie Hub's native GET /api/file?path=...&as=image and return a cached blob: URL.
    */
@@ -424,6 +618,144 @@
   async function fetchTimers() {
     const res = await hubFetch("/super/timers", { method: "GET" });
     return res.data;
+  }
+
+  /* -------- Native Collie Dispatch Catalog APIs (/api/settings, /api/models, /api/agent-plugins) -------- */
+  const MODEL_CATALOG_TTL_MS = 60_000;
+  const SETTINGS_CACHE_TTL_MS = 15_000;
+  const AGENT_PLUGINS_TTL_MS = 30_000;
+  let _hubSettingsCache = null; // { at, data }
+  let _hubSettingsInFlight = null;
+  const _modelsCatalogCache = new Map(); // "kind@machine" -> { at, data }
+  const _modelsCatalogInFlight = new Map();
+  const _agentPluginsCache = new Map(); // machine -> { at, data }
+  const _agentPluginsInFlight = new Map();
+
+  function normDispatchKind(kind) {
+    const k = String(kind || "").trim().toLowerCase();
+    if (k === "antigravity") return "agy";
+    if (k === "cursor-agent") return "cursor";
+    if (k === "oh-my-pi") return "omp";
+    return k;
+  }
+
+  function emptyModelsCatalog(kind) {
+    const k = normDispatchKind(kind);
+    return {
+      models: [],
+      default: "",
+      default_effort: "",
+      efforts: k === "agy" ? []
+        : k === "pi" ? ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        : k === "omp" ? ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]
+        : ["low", "medium", "high", "xhigh", "max"],
+    };
+  }
+
+  /** Fetch Collie Hub settings (GET /api/settings) for authoritative worker_machine/kind/model/effort defaults. */
+  async function fetchHubSettings(opts) {
+    const force = Boolean(opts && opts.force);
+    const now = Date.now();
+    if (!force && _hubSettingsCache && (now - _hubSettingsCache.at) < SETTINGS_CACHE_TTL_MS) {
+      return _hubSettingsCache.data;
+    }
+    if (!force && _hubSettingsInFlight) return _hubSettingsInFlight;
+    const req = hubFetch("/settings", { method: "GET" })
+      .then((res) => {
+        const data = (res && res.data && typeof res.data === "object") ? res.data : { settings: {} };
+        _hubSettingsCache = { at: Date.now(), data };
+        return data;
+      })
+      .catch(() => (_hubSettingsCache ? _hubSettingsCache.data : { settings: {} }))
+      .finally(() => {
+        if (_hubSettingsInFlight === req) _hubSettingsInFlight = null;
+      });
+    _hubSettingsInFlight = req;
+    return req;
+  }
+
+  /**
+   * Fetch dynamic model & effort catalog from Collie Hub (GET /api/models?kind=...&machine=...).
+   * Matches Collie web/js/06-collie-asks-compose.js modelsFor() with zero hardcoded model lists.
+   */
+  async function fetchModelsCatalog(kind, machine, opts) {
+    const normKind = normDispatchKind(kind || "claude") || "claude";
+    const mach = String(machine || "").trim();
+    const key = `${normKind}@${mach}`;
+    const refresh = Boolean(opts && opts.refresh);
+    const now = Date.now();
+    const cached = _modelsCatalogCache.get(key);
+    if (!refresh && cached && (now - cached.at) < MODEL_CATALOG_TTL_MS) {
+      return cached.data;
+    }
+    if (!refresh && _modelsCatalogInFlight.has(key)) {
+      return _modelsCatalogInFlight.get(key);
+    }
+    const q = new URLSearchParams({ kind: normKind });
+    if (mach) q.set("machine", mach);
+    if (refresh) q.set("refresh", "1");
+    const req = hubFetch(`/models?${q.toString()}`, { method: "GET" })
+      .then((res) => {
+        const raw = res && res.data && typeof res.data === "object" ? res.data : null;
+        const normalized = raw
+          ? {
+              models: Array.isArray(raw.models) ? raw.models : [],
+              default: String(raw.default || ""),
+              default_effort: String(raw.default_effort || ""),
+              efforts: Array.isArray(raw.efforts) ? raw.efforts : emptyModelsCatalog(normKind).efforts,
+            }
+          : emptyModelsCatalog(normKind);
+        if (normalized.models.length > 0) {
+          _modelsCatalogCache.set(key, { at: Date.now(), data: normalized });
+        }
+        return normalized;
+      })
+      .catch(() => (cached ? cached.data : emptyModelsCatalog(normKind)))
+      .finally(() => {
+        if (_modelsCatalogInFlight.get(key) === req) _modelsCatalogInFlight.delete(key);
+      });
+    _modelsCatalogInFlight.set(key, req);
+    return req;
+  }
+
+  /** Fetch standalone ACP/custom agent plugins installed on a machine (GET /api/agent-plugins?machine=...). */
+  async function fetchAgentPlugins(machine, opts) {
+    const mach = String(machine || "").trim();
+    const force = Boolean(opts && opts.force);
+    const now = Date.now();
+    const cached = _agentPluginsCache.get(mach);
+    if (!force && cached && (now - cached.at) < AGENT_PLUGINS_TTL_MS) {
+      return cached.data;
+    }
+    if (!force && _agentPluginsInFlight.has(mach)) {
+      return _agentPluginsInFlight.get(mach);
+    }
+    const q = mach ? `?${new URLSearchParams({ machine: mach }).toString()}` : "";
+    const req = hubFetch(`/agent-plugins${q}`, { method: "GET" })
+      .then((res) => {
+        const raw = res && res.data && typeof res.data === "object" ? res.data : {};
+        const data = {
+          plugins: Array.isArray(raw.plugins) ? raw.plugins : [],
+          errors: Array.isArray(raw.errors) ? raw.errors : [],
+        };
+        _agentPluginsCache.set(mach, { at: Date.now(), data });
+        return data;
+      })
+      .catch(() => (cached ? cached.data : { plugins: [], errors: [] }))
+      .finally(() => {
+        if (_agentPluginsInFlight.get(mach) === req) _agentPluginsInFlight.delete(mach);
+      });
+    _agentPluginsInFlight.set(mach, req);
+    return req;
+  }
+
+  function resetDispatchCatalogCache() {
+    _hubSettingsCache = null;
+    _hubSettingsInFlight = null;
+    _modelsCatalogCache.clear();
+    _modelsCatalogInFlight.clear();
+    _agentPluginsCache.clear();
+    _agentPluginsInFlight.clear();
   }
 
   /** Fetch single-topic fresh snapshot via Collie native GET /api/super/topics/view?topic=... */
@@ -808,17 +1140,383 @@
     });
   }
 
+  /* ---------------- Hub Read-Cursor Bidirectional Sync (POST /api/chat/read) ---------------- */
+  const TOPIC_READ_KEY_MAX_RUNES = 64;
+  const TOPIC_READ_DEBOUNCE_MS = 180;
+  const ackedTopicReadCursor = new Map(); // normalized key -> max acked entry num
+  const inFlightTopicReadCursor = new Map(); // normalized key -> max in-flight entry num
+  const pendingTopicReadJobs = new Map(); // primary normalized key -> { id, num, keys: Set, timer, resolvers }
+  let ackedTopicReadFloor = 0;
+  let ackedGlobalReadCursor = 0;
+
+  function parseReadEntryNum(raw) {
+    if (typeof raw === "number") {
+      return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+    }
+    const s = String(raw || "").trim();
+    if (!s) return 0;
+    const m = /^e(\d+)$/i.exec(s);
+    if (m) return Number(m[1]) || 0;
+    if (/^\d+$/.test(s)) return Number(s) || 0;
+    return 0;
+  }
+
+  function normalizeReadEntryId(raw) {
+    const n = parseReadEntryNum(raw);
+    return n > 0 ? { id: `e${n}`, num: n } : { id: "", num: 0 };
+  }
+
+  /**
+   * 1:1 aligned with Collie Hub native stripPinnedTopicDisplayString + cleanTopicText + normalizeTopicKey.
+   */
+  function stripPinnedTopicDisplayString(raw) {
+    let s = typeof raw === "string" ? raw.trim() : "";
+    while (s) {
+      const low = s.toLowerCase();
+      if (low.startsWith("topic:")) {
+        s = s.slice(6).trim();
+        continue;
+      }
+      if (low.startsWith("t:")) {
+        s = s.slice(2).trim();
+        continue;
+      }
+      if (
+        low.startsWith("r:")
+        || low.startsWith("root:")
+        || low.startsWith("task:")
+        || low.startsWith("worker:")
+      ) {
+        return "";
+      }
+      return s;
+    }
+    return "";
+  }
+
+  function cleanTopicReadKey(raw) {
+    const stripped = stripPinnedTopicDisplayString(String(raw ?? ""));
+    if (!stripped || stripped === "__free__") return "";
+    let s = stripped
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\u0000-\u001F\u007F-\u009F]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s || s === "__free__") return "";
+    const chars = Array.from(s);
+    if (chars.length > TOPIC_READ_KEY_MAX_RUNES) {
+      s = chars.slice(0, TOPIC_READ_KEY_MAX_RUNES).join("").trim();
+    }
+    return s ? s.toLowerCase() : "";
+  }
+
+  function buildTopicReadKeys(input) {
+    const rawList = [];
+    const pushVal = (v) => {
+      if (v === null || v === undefined) return;
+      if (Array.isArray(v)) {
+        for (const item of v) pushVal(item);
+        return;
+      }
+      if (typeof v === "object") {
+        pushVal(v.topic);
+        pushVal(v.title);
+        pushVal(v.topicKey);
+        pushVal(v.key);
+        pushVal(v.rootId);
+        pushVal(v.root_id);
+        if (Array.isArray(v.topicKeys)) pushVal(v.topicKeys);
+        if (Array.isArray(v.topic_keys)) pushVal(v.topic_keys);
+        return;
+      }
+      rawList.push(String(v));
+    };
+    pushVal(input);
+    const out = [];
+    const seen = new Set();
+    for (const raw of rawList) {
+      const k = cleanTopicReadKey(raw);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(k);
+    }
+    return out;
+  }
+
+  function syncKnownReadCursors(snap) {
+    if (!snap || typeof snap !== "object") return;
+    const flNum = parseReadEntryNum(snap.topic_read_floor ?? snap.topicReadFloor);
+    if (flNum > ackedTopicReadFloor) {
+      ackedTopicReadFloor = flNum;
+      for (const [k, v] of ackedTopicReadCursor.entries()) {
+        if (v <= ackedTopicReadFloor) ackedTopicReadCursor.delete(k);
+      }
+    }
+    const glNum = parseReadEntryNum(snap.last_read_entry_id ?? snap.lastReadEntryId);
+    if (glNum > ackedGlobalReadCursor) {
+      ackedGlobalReadCursor = glNum;
+    }
+    const rawMap = snap.topic_read_cursors || snap.topicReadCursors;
+    if (rawMap && typeof rawMap === "object" && !Array.isArray(rawMap)) {
+      for (const [rk, rv] of Object.entries(rawMap)) {
+        const k = cleanTopicReadKey(rk);
+        const n = parseReadEntryNum(rv);
+        if (k && n > ackedTopicReadFloor && n > (ackedTopicReadCursor.get(k) || 0)) {
+          ackedTopicReadCursor.set(k, n);
+        }
+      }
+    }
+  }
+
+  function resetReadSyncState() {
+    for (const job of pendingTopicReadJobs.values()) {
+      if (job.timer) clearTimeout(job.timer);
+      for (const resolve of job.resolvers) {
+        try { resolve({ ok: false, skipped: true, reason: "reset" }); } catch (_) {}
+      }
+    }
+    pendingTopicReadJobs.clear();
+    ackedTopicReadCursor.clear();
+    inFlightTopicReadCursor.clear();
+    ackedTopicReadFloor = 0;
+    ackedGlobalReadCursor = 0;
+  }
+
+  function isTopicKeysCoveredByKnown(keys, num) {
+    if (num <= 0) return true;
+    if (num <= ackedTopicReadFloor) return true;
+    if (!keys.length) return true;
+    return keys.every((k) => Math.max(ackedTopicReadCursor.get(k) || 0, inFlightTopicReadCursor.get(k) || 0) >= num);
+  }
+
+  async function dispatchChatReadRequest(body, opts) {
+    const cfg = opts && typeof opts === "object" ? opts : {};
+    if (cfg.keepalive && typeof fetch === "function") {
+      try {
+        await fetch(API_BASE + "/chat/read", {
+          method: "POST",
+          credentials: "same-origin",
+          mode: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+          referrerPolicy: "same-origin",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+          keepalive: true,
+        });
+        return { ok: true, data: null, keepalive: true };
+      } catch (err) {
+        return { ok: false, degraded: true, error: err?.message || "keepalive_failed" };
+      }
+    }
+    try {
+      const res = await hubFetch("/chat/read", {
+        method: "POST",
+        body,
+        timeoutMs: Number(cfg.timeoutMs) || 8000,
+      });
+      if (res && res.data && typeof res.data === "object") {
+        syncKnownReadCursors(res.data);
+      }
+      return { ok: true, data: res ? res.data : null };
+    } catch (err) {
+      return { ok: false, degraded: true, status: err?.status || 0, error: err?.message || "read_sync_failed" };
+    }
+  }
+
+  function isExplicitEntryIdArg(val) {
+    if (typeof val === "number") return Number.isFinite(val) && val > 0;
+    if (typeof val === "string") return /^e\d+$/i.test(val.trim());
+    return false;
+  }
+
+  /**
+   * Sync a single topic's read cursor to Collie Hub via POST /api/chat/read.
+   * Supports both signatures:
+   *   1) markTopicRead(entryId, topicKeys, opts)
+   *   2) markTopicRead(topicKey, { maxEntryNum, entryId, rootId, title, topicKeys, immediate, debounceMs, keepalive })
+   *
+   * Strictly monotonic, debounced/deduplicated per topic, never advances global watermark,
+   * and silently degrades when offline or outside same-origin Hub proxy.
+   */
+  function markTopicRead(arg1, arg2, arg3) {
+    let rawEntry = 0;
+    let rawKeys = [];
+    let opts = {};
+
+    if (isExplicitEntryIdArg(arg1)) {
+      rawEntry = arg1;
+      if (Array.isArray(arg2) || typeof arg2 === "string") {
+        rawKeys = arg2;
+        opts = (arg3 && typeof arg3 === "object") ? arg3 : {};
+      } else if (arg2 && typeof arg2 === "object") {
+        rawKeys = arg2;
+        opts = (arg3 && typeof arg3 === "object") ? { ...arg2, ...arg3 } : arg2;
+      }
+    } else {
+      opts = (arg2 && typeof arg2 === "object") ? arg2 : {};
+      rawEntry = opts.entryId || opts.entry_id || opts.maxEntryNum || 0;
+      rawKeys = [arg1, opts.title, opts.topic, opts.rootId, opts.root_id, opts.topicKeys, opts.topic_keys];
+    }
+
+    const { id, num } = normalizeReadEntryId(rawEntry);
+    const keys = buildTopicReadKeys(rawKeys);
+    if (num <= 0 || keys.length === 0) {
+      return Promise.resolve({ ok: false, skipped: true, reason: "invalid_args" });
+    }
+    if (!opts.force && isTopicKeysCoveredByKnown(keys, num)) {
+      return Promise.resolve({ ok: true, skipped: true, reason: "already_acked", entry_id: id, topic_keys: keys });
+    }
+
+    const primaryKey = keys[0];
+    const debounceMs = opts.immediate || opts.keepalive
+      ? 0
+      : (Number.isFinite(Number(opts.debounceMs)) ? Math.max(0, Number(opts.debounceMs)) : TOPIC_READ_DEBOUNCE_MS);
+
+    const executeJob = async (job) => {
+      pendingTopicReadJobs.delete(primaryKey);
+      const finalKeys = Array.from(job.keys);
+      const finalNum = job.num;
+      const finalId = `e${finalNum}`;
+      if (!job.force && isTopicKeysCoveredByKnown(finalKeys, finalNum)) {
+        const skippedRes = { ok: true, skipped: true, reason: "already_acked", entry_id: finalId, topic_keys: finalKeys };
+        for (const resolve of job.resolvers) resolve(skippedRes);
+        return skippedRes;
+      }
+      const prevInFlight = new Map();
+      for (const k of finalKeys) {
+        const prev = inFlightTopicReadCursor.get(k) || 0;
+        prevInFlight.set(k, prev);
+        if (finalNum > prev) inFlightTopicReadCursor.set(k, finalNum);
+      }
+      const body = { entry_id: finalId, topic_keys: finalKeys };
+      const res = await dispatchChatReadRequest(body, { keepalive: job.keepalive, timeoutMs: job.timeoutMs });
+      for (const k of finalKeys) {
+        if ((inFlightTopicReadCursor.get(k) || 0) <= finalNum) {
+          inFlightTopicReadCursor.delete(k);
+        }
+        if (res.ok && finalNum > (ackedTopicReadCursor.get(k) || 0)) {
+          ackedTopicReadCursor.set(k, finalNum);
+        }
+      }
+      const payload = { ...res, entry_id: finalId, topic_keys: finalKeys };
+      for (const resolve of job.resolvers) resolve(payload);
+      return payload;
+    };
+
+    return new Promise((resolve) => {
+      let job = pendingTopicReadJobs.get(primaryKey);
+      if (job) {
+        if (num > job.num) job.num = num;
+        for (const k of keys) job.keys.add(k);
+        if (opts.force) job.force = true;
+        if (opts.keepalive) job.keepalive = true;
+        if (opts.timeoutMs) job.timeoutMs = opts.timeoutMs;
+        job.resolvers.push(resolve);
+        if (debounceMs === 0) {
+          if (job.timer) {
+            clearTimeout(job.timer);
+            job.timer = null;
+          }
+          executeJob(job);
+        }
+        return;
+      }
+
+      job = {
+        num,
+        keys: new Set(keys),
+        force: Boolean(opts.force),
+        keepalive: Boolean(opts.keepalive),
+        timeoutMs: opts.timeoutMs,
+        timer: null,
+        resolvers: [resolve],
+      };
+      pendingTopicReadJobs.set(primaryKey, job);
+
+      if (debounceMs === 0) {
+        executeJob(job);
+      } else {
+        job.timer = setTimeout(() => {
+          job.timer = null;
+          executeJob(job);
+        }, debounceMs);
+      }
+    });
+  }
+
+  /**
+   * Mark all topics read by advancing Collie Hub's topic_read_floor & last_read_entry_id
+   * via POST /api/chat/read { entry_id } (identical to Collie native markAllTopicsRead).
+   */
+  async function markAllTopicsRead(entryId, opts) {
+    const cfg = opts && typeof opts === "object" ? opts : {};
+    if (cfg.event) requireTrusted(cfg.event);
+    const { id, num } = normalizeReadEntryId(entryId);
+    if (num <= 0) {
+      return { ok: false, skipped: true, reason: "invalid_entry_id" };
+    }
+    if (!cfg.force && num <= ackedTopicReadFloor && num <= ackedGlobalReadCursor) {
+      return { ok: true, skipped: true, reason: "already_acked", entry_id: id };
+    }
+
+    // Cancel any debounced per-topic syncs subsumed by this floor advance
+    for (const [pk, job] of Array.from(pendingTopicReadJobs.entries())) {
+      if (job.num <= num) {
+        if (job.timer) clearTimeout(job.timer);
+        pendingTopicReadJobs.delete(pk);
+        for (const resolve of job.resolvers) {
+          resolve({ ok: true, skipped: true, reason: "subsumed_by_mark_all", entry_id: id });
+        }
+      }
+    }
+
+    const res = await dispatchChatReadRequest({ entry_id: id }, { keepalive: cfg.keepalive, timeoutMs: cfg.timeoutMs });
+    if (res.ok) {
+      if (num > ackedTopicReadFloor) {
+        ackedTopicReadFloor = num;
+        for (const [k, v] of ackedTopicReadCursor.entries()) {
+          if (v <= ackedTopicReadFloor) ackedTopicReadCursor.delete(k);
+        }
+      }
+      if (num > ackedGlobalReadCursor) {
+        ackedGlobalReadCursor = num;
+      }
+    }
+    return { ...res, entry_id: id };
+  }
+
   const api = Object.freeze({
     SEL_QUOTE_MAX_RUNES,
+    TOPIC_READ_KEY_MAX_RUNES,
+    TOPIC_READ_DEBOUNCE_MS,
     newClientMsgId,
     cleanSelectionQuoteText,
+    cleanTopicReadKey,
+    buildTopicReadKeys,
+    normalizeReadEntryId,
+    syncKnownReadCursors,
+    resetReadSyncState,
+    markTopicRead,
+    markAllTopicsRead,
     buildSayPayload,
     buildDecisionPickPayload,
     buildDecisionReplyPayload,
     buildPeerSayText,
     explainHttpError,
+    FILE_DL_MAX,
+    FILE_COPY_MAX,
     formatMessageWithFiles,
     uploadFile,
+    buildFileApiUrl,
+    buildFileDownloadUrl,
+    buildCollieWideFileUrl,
+    buildFileMachineTries,
+    fetchFileContent,
+    fetchFullFileText,
     fetchImageBlobUrl,
     pickDecision,
     replyDecision,
@@ -836,6 +1534,10 @@
     fetchWorkerScreen,
     fetchPaneAsk,
     fetchTimers,
+    fetchHubSettings,
+    fetchModelsCatalog,
+    fetchAgentPlugins,
+    resetDispatchCatalogCache,
     fetchTopicView,
     fetchEarlierEntries,
     fetchTopicOlderHistory,

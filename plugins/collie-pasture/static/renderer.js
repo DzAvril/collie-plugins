@@ -201,7 +201,7 @@
     return badges;
   }
 
-  function createRenderer({ canvas, minimapCanvas, minimapWrap, onHover, onClick, onDoubleClick, onStats, onWeatherChange, onCelebrate, onDropTopicToBarn, onMoveTopicSheep, onResetTopicSheepPosition, onTopicContextMenu }) {
+  function createRenderer({ canvas, minimapCanvas, minimapWrap, onHover, onClick, onDoubleClick, onStats, onWeatherChange, onCelebrate, onDropTopicToBarn, onMoveTopicSheep, onResetTopicSheepPosition, onTopicContextMenu, onFreePastureHint }) {
     const ctx = canvas.getContext("2d");
     const miniCtx = minimapCanvas ? minimapCanvas.getContext("2d") : null;
 
@@ -224,6 +224,7 @@
     let minimapEnabled = true;
     let reducedMotion = false;
     let labelsHidden = false;
+    let pinnedCharacterCoords = Object.create(null); // topicKey -> { x, y }
     let gameBridge = null;
     function isGameActive() {
       return Boolean(gameBridge && typeof gameBridge.isActive === "function" && gameBridge.isActive());
@@ -1391,6 +1392,32 @@
       };
     }
 
+    function collectSkinSyncTopicKeys(extraKeys) {
+      const keySet = new Set();
+      const addList = (arr) => {
+        if (!Array.isArray(arr)) return;
+        for (let i = 0; i < arr.length; i++) {
+          const item = arr[i];
+          const k = item && typeof item === "object" ? item.key : item;
+          if (k) keySet.add(String(k));
+        }
+      };
+      if (model) {
+        addList(model.allPens);
+        addList(model.meadowTopics);
+        addList(model.topics);
+      }
+      if (layout && Array.isArray(layout.sheepNodes)) {
+        addList(layout.sheepNodes);
+      }
+      if (extraKeys) {
+        for (const k of extraKeys) {
+          if (k) keySet.add(String(k));
+        }
+      }
+      return Array.from(keySet);
+    }
+
     function setSkin(nextSkinId, opts) {
       const resolved = SpritesMod && typeof SpritesMod.resolveSkinId === "function"
         ? SpritesMod.resolveSkinId(nextSkinId)
@@ -1405,8 +1432,9 @@
       treeCanopySpritesNight = null;
       treeCanopyDayRev = -1;
       treeCanopyNightRev = -1;
-      if (SpritesMod && typeof SpritesMod.syncSkinSheepCharacters === "function" && layout && Array.isArray(layout.sheepNodes)) {
-        SpritesMod.syncSkinSheepCharacters(skinId, layout.sheepNodes.map((sn) => sn.key));
+      if (SpritesMod && typeof SpritesMod.syncSkinSheepCharacters === "function") {
+        const allKeys = collectSkinSyncTopicKeys();
+        if (allKeys.length) SpritesMod.syncSkinSheepCharacters(skinId, allKeys);
       }
       if (assets && typeof assets.setSkin === "function") {
         assets.setSkin(skinId, { force });
@@ -1811,6 +1839,97 @@
       return labelsHidden;
     }
 
+    function pinnedBehaviorForState(state) {
+      if (state === "scheduled") return "nap";
+      if (state === "attention") return "attention";
+      if (state === "idle") return "lie";
+      return "idle";
+    }
+
+    function isTopicCharPinned(topicKey) {
+      const k = String(topicKey || "").trim();
+      return Boolean(k && Object.prototype.hasOwnProperty.call(pinnedCharacterCoords, k));
+    }
+
+    function getSheepWorldPosition(topicKey) {
+      const k = String(topicKey || "").trim();
+      if (!k) return null;
+      const m = sheepMotion.get(k);
+      if (m && Number.isFinite(m.x) && Number.isFinite(m.y)) return { x: Math.round(m.x), y: Math.round(m.y) };
+      const sn = layout && Array.isArray(layout.sheepNodes) ? layout.sheepNodes.find((x) => x.key === k) : null;
+      if (sn && Number.isFinite(sn.homeX) && Number.isFinite(sn.homeY)) return { x: Math.round(sn.homeX), y: Math.round(sn.homeY) };
+      return null;
+    }
+
+    function setPinnedCharacters(rawPinned) {
+      const prevKeys = new Set(Object.keys(pinnedCharacterCoords));
+      const next = Object.create(null);
+      if (rawPinned instanceof Set || Array.isArray(rawPinned)) {
+        for (const rawKey of rawPinned) {
+          const k = String(rawKey || "").trim();
+          if (!k || k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          const pos = getSheepWorldPosition(k) || { x: 1380, y: 1020 };
+          next[k] = pos;
+        }
+      } else if (rawPinned && typeof rawPinned === "object") {
+        for (const [rawKey, val] of Object.entries(rawPinned)) {
+          const k = String(rawKey || "").trim();
+          if (!k || k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          if (val && typeof val === "object" && Number.isFinite(Number(val.x)) && Number.isFinite(Number(val.y))) {
+            next[k] = { x: Number(val.x), y: Number(val.y) };
+          } else {
+            const pos = getSheepWorldPosition(k) || { x: 1380, y: 1020 };
+            next[k] = pos;
+          }
+        }
+      }
+      pinnedCharacterCoords = next;
+
+      const byKey = new Map();
+      if (layout && Array.isArray(layout.sheepNodes)) {
+        for (const sn of layout.sheepNodes) byKey.set(sn.key, sn);
+      }
+      // Freeze newly pinned topics in place
+      for (const [k, pos] of Object.entries(pinnedCharacterCoords)) {
+        const m = sheepMotion.get(k);
+        if (!m) continue;
+        const sn = byKey.get(k);
+        if (Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+          m.x = pos.x;
+          m.y = pos.y;
+        }
+        m.tx = m.x;
+        m.ty = m.y;
+        m.vx = 0;
+        m.vy = 0;
+        m.walkBlend = 0;
+        m.behavior = pinnedBehaviorForState(sn ? sn.state : "idle");
+        if (m.behavior === "nap" || m.behavior === "lie") {
+          if (m.dir === "NE") m.dir = "SE";
+          else if (m.dir === "NW") m.dir = "SW";
+        }
+      }
+      // Resume newly unpinned topics naturally
+      for (const k of prevKeys) {
+        if (Object.prototype.hasOwnProperty.call(pinnedCharacterCoords, k)) continue;
+        const sn = byKey.get(k);
+        const m = sheepMotion.get(k);
+        if (!sn || !m) continue;
+        if (sn.state === "working") {
+          const nextPt = pickRoamTarget(sn, m);
+          m.tx = nextPt.x;
+          m.ty = nextPt.y;
+          m.behavior = "trot";
+          m.pauseTimer = 0.25;
+        } else if (sn.state === "attention" || sn.state === "idle") {
+          m.tx = sn.homeX;
+          m.ty = sn.homeY;
+        }
+      }
+      renderOnce();
+      return Object.keys(pinnedCharacterCoords);
+    }
+
     function setWeatherPreset(presetName) {
       weather.setPreset(presetName);
       applyAtmosphereChange(false);
@@ -1865,7 +1984,8 @@
           if (!liveKeys.has(k)) sheepMotion.delete(k);
         }
         if (SpritesMod && typeof SpritesMod.syncSkinSheepCharacters === "function") {
-          SpritesMod.syncSkinSheepCharacters(skinId, Array.from(liveKeys));
+          const allKeys = collectSkinSyncTopicKeys(liveKeys);
+          if (allKeys.length) SpritesMod.syncSkinSheepCharacters(skinId, allKeys);
         }
         // Never retain a stale drag reference if the dragged topic left the meadow (e.g. archived via SSE)
         if (sheepDrag && !liveKeys.has(sheepDrag.key)) {
@@ -1916,10 +2036,32 @@
         }
       }
 
+      if (model && model.pinnedCharacters && typeof model.pinnedCharacters === "object") {
+        const nextPinMap = Object.create(null);
+        for (const [pk, pv] of Object.entries(model.pinnedCharacters)) {
+          if (pk && pv && Number.isFinite(Number(pv.x)) && Number.isFinite(Number(pv.y))) {
+            nextPinMap[pk] = { x: Number(pv.x), y: Number(pv.y) };
+          }
+        }
+        pinnedCharacterCoords = nextPinMap;
+      }
+
       if (layout && Array.isArray(layout.sheepNodes)) {
         for (const sn of layout.sheepNodes) {
           const m = sheepMotion.get(sn.key);
           if (!m) continue;
+          const pinPos = isTopicCharPinned(sn.key) ? pinnedCharacterCoords[sn.key] : null;
+          if (pinPos) {
+            m.x = pinPos.x;
+            m.y = pinPos.y;
+            m.tx = pinPos.x;
+            m.ty = pinPos.y;
+            m.vx = 0;
+            m.vy = 0;
+            m.walkBlend = 0;
+            m.behavior = pinnedBehaviorForState(sn.state);
+            continue;
+          }
           const prevCustom = Boolean(m._customPlaced);
           const nextCustom = Boolean(sn.customPlaced);
           const customMoved = nextCustom && (
@@ -2334,11 +2476,17 @@
         for (let i = 0; i < liveNodes.length; i++) {
           const sn = liveNodes[i];
           let m = sheepMotion.get(sn.key);
+          const isThisPinned = isTopicCharPinned(sn.key);
+          const pinCoord = isThisPinned ? pinnedCharacterCoords[sn.key] : null;
           if (!m) {
-            const initTarget = sn.state === "working" ? pickRoamTarget(sn, { x: sn.x, y: sn.y }) : { x: sn.homeX, y: sn.homeY };
+            const startX = pinCoord ? pinCoord.x : sn.x;
+            const startY = pinCoord ? pinCoord.y : sn.y;
+            const initTarget = (!isThisPinned && sn.state === "working")
+              ? pickRoamTarget(sn, { x: startX, y: startY })
+              : { x: startX, y: startY };
             m = {
-              x: sn.x,
-              y: sn.y,
+              x: startX,
+              y: startY,
               tx: initTarget.x,
               ty: initTarget.y,
               vx: 0,
@@ -2347,12 +2495,32 @@
               gaitPhase: sn.phase,
               walkBlend: 0,
               pauseTimer: sn.state === "working" ? 0.4 + (sn.phase % 1.4) : 2.5 + (sn.phase % 2.4),
-              behavior: sn.state === "scheduled" ? "nap" : sn.state === "idle" ? "lie" : sn.state === "attention" ? "attention" : "trot",
+              behavior: isThisPinned
+                ? pinnedBehaviorForState(sn.state)
+                : (sn.state === "scheduled" ? "nap" : sn.state === "idle" ? "lie" : sn.state === "attention" ? "attention" : "trot"),
               phase: sn.phase,
             };
             sheepMotion.set(sn.key, m);
           }
           const prevSheepGait = m.gaitPhase;
+
+          if (isThisPinned) {
+            if (pinCoord) {
+              m.x = pinCoord.x;
+              m.y = pinCoord.y;
+            }
+            m.tx = m.x;
+            m.ty = m.y;
+            m.vx = 0;
+            m.vy = 0;
+            m.walkBlend = 0;
+            m.behavior = pinnedBehaviorForState(sn.state);
+            if (m.behavior === "nap" || m.behavior === "lie") {
+              if (m.dir === "NE") m.dir = "SE";
+              else if (m.dir === "NW") m.dir = "SW";
+            }
+            continue;
+          }
 
           if (sn.state === "scheduled") {
             // STRICTLY stationary curled-up sleep near hillside windmill (never sleepwalks!)
@@ -2502,17 +2670,17 @@
           }
         }
 
-        // Runtime soft pairwise sheep repulsion: ONLY moves actively roaming/rallying sheep; NEVER pushes sleeping/stationary sheep off their home spot!
+        // Runtime soft pairwise sheep repulsion: ONLY moves actively roaming/rallying unpinned sheep; NEVER pushes sleeping/stationary/pinned sheep!
         for (let i = 0; i < liveNodes.length; i++) {
           const sna = liveNodes[i];
           const ma = sheepMotion.get(sna.key);
           if (!ma) continue;
-          const aMov = (sna.state === "working") || (isRallying && sna.state !== "scheduled");
+          const aMov = !isTopicCharPinned(sna.key) && ((sna.state === "working") || (isRallying && sna.state !== "scheduled"));
           for (let j = i + 1; j < liveNodes.length; j++) {
             const snb = liveNodes[j];
             const mb = sheepMotion.get(snb.key);
             if (!mb) continue;
-            const bMov = (snb.state === "working") || (isRallying && snb.state !== "scheduled");
+            const bMov = !isTopicCharPinned(snb.key) && ((snb.state === "working") || (isRallying && snb.state !== "scheduled"));
             if (!aMov && !bMov) continue;
             const dxP = mb.x - ma.x;
             const dyP = mb.y - ma.y;
@@ -4122,11 +4290,15 @@
             alpha: pillAlpha,
             unreadCount: unreadCnt,
             hasPending,
+            isPinned: isTopicCharPinned(sn.key),
             sprite,
             bubble: (bubble && animClock < bubble.until) ? bubble : null,
           });
         } else if (!isBeingDragged && !showPill) {
-          // Labels hidden: preserve compact pending `!` & unread badges above the sheep's head so alerts are never missed!
+          // Labels hidden: preserve compact pending `!`, unread & pin badges above the sheep's head so alerts are never missed!
+          if (isTopicCharPinned(sn.key)) {
+            drawCharacterPinBadge(ctx, m.x - 18 * sc, geom.topY + 2 * sc, pal);
+          }
           if (hasPending || unreadCnt > 0) {
             drawTopicCornerBadges(ctx, {
               anchorX: m.x + 20 * sc,
@@ -4343,6 +4515,31 @@
       });
     }
 
+    function drawCharacterPinBadge(ctx, cx, cy, pal) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.beginPath();
+      ctx.arc(0, 0, 7, 0, Math.PI * 2);
+      ctx.fillStyle = theme === "dark" ? "rgba(31, 46, 38, 0.92)" : "rgba(255, 255, 255, 0.94)";
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = pal && pal.ok ? pal.ok : "#2a8c57";
+      ctx.stroke();
+      // Restrained miniature pushpin icon
+      ctx.strokeStyle = pal && pal.ok ? pal.ok : "#2a8c57";
+      ctx.fillStyle = pal && pal.ok ? pal.ok : "#2a8c57";
+      ctx.lineWidth = 1.25;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(0, 1.5);
+      ctx.lineTo(0, 4.2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, -1.2, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
     function drawResolvedPillsPass(pal) {
       if (!pendingPills.length) {
         lastRenderedPillRects = [];
@@ -4414,6 +4611,9 @@
               p.w + pPad * 2,
               p.h + pPad * 2
             );
+          }
+          if (p.kind === "topic" && p.isPinned) {
+            drawCharacterPinBadge(ctx, p.x + 2, p.y + 1, pal);
           }
           if (p.kind === "topic" && (p.hasPending || p.unreadCount > 0)) {
             drawTopicCornerBadges(ctx, {
@@ -5079,7 +5279,7 @@
       if (!zoomedIn) return;
 
       const isNight = wState.nightAlpha > 0.5;
-      const camSig = `${isNight ? 1 : 0}|${Math.round(worldRect.x)}|${Math.round(worldRect.y)}|${Math.round(worldRect.w)}|${Math.round(worldRect.h)}|${layout.sheepNodes.length}`;
+      const camSig = `${isNight ? 1 : 0}|${Math.round(worldRect.x)}|${Math.round(worldRect.y)}|${Math.round(worldRect.w)}|${Math.round(worldRect.h)}|${layout.sheepNodes.length}|${layout.activeZoneId || "all"}`;
       const now = performance.now();
       // Throttle minimap redraws to ~8fps (125ms) unless camera viewport or night mode changed!
       if (camSig === lastMinimapCamSig && (now - lastMinimapDrawAt) < 125) {
@@ -5270,7 +5470,18 @@
       }
       sheepDrag = null;
       dragging = true;
-      dragStart = { x: e.clientX, y: e.clientY, tx: camera.state.tx, ty: camera.state.ty, moved: false };
+      const freePastureDragHit = (hit && hit.kind === "topic" && hit.data && hit.data.isFreePasture && !(layout && layout.zenMode))
+        ? hit.data
+        : null;
+      dragStart = {
+        x: e.clientX,
+        y: e.clientY,
+        tx: camera.state.tx,
+        ty: camera.state.ty,
+        moved: false,
+        freePastureDragHit,
+        freePastureNotified: false,
+      };
       canvas.classList.add("dragging");
       bumpHighFps(1200);
     });
@@ -5325,7 +5536,14 @@
       if (dragging) {
         const dx = e.clientX - dragStart.x;
         const dy = e.clientY - dragStart.y;
-        if (Math.hypot(dx, dy) > 4) dragStart.moved = true;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 4) dragStart.moved = true;
+        if (dist > SHEEP_DRAG_THRESHOLD_PX && dragStart.freePastureDragHit && !dragStart.freePastureNotified) {
+          dragStart.freePastureNotified = true;
+          if (typeof onFreePastureHint === "function") {
+            onFreePastureHint("drag", dragStart.freePastureDragHit);
+          }
+        }
         camera.panImmediate(dragStart.tx + dx, dragStart.ty + dy);
         renderOnce();
         return;
@@ -5495,6 +5713,13 @@
       const hit = hitTest(w.x, w.y);
       if (hit && hit.kind === "topic" && layout && Array.isArray(layout.sheepNodes)) {
         const sn = layout.sheepNodes.find((n) => n.key === hit.id);
+        if (hit.data && hit.data.isFreePasture) {
+          if (typeof onFreePastureHint === "function") {
+            e.preventDefault();
+            onFreePastureHint("contextmenu", hit.data);
+          }
+          return;
+        }
         if (typeof onTopicContextMenu === "function" && hit.data && !hit.data.isTimerOnly && !hit.data.isFreePasture) {
           e.preventDefault();
           onTopicContextMenu(hit, { x: sx, y: sy }, {
@@ -5785,6 +6010,10 @@
       isReducedMotion: () => reducedMotion,
       isWindAnimActive,
       setLabelsHidden,
+      setPinnedCharacters,
+      isCharacterPinned: (k) => isTopicCharPinned(k),
+      getSheepWorldPosition,
+      stepSimulationForTest: (dt) => updateSimulation(Math.min(0.1, Math.max(0.001, Number(dt) || 0.016))),
       getPinnedOverlays: () => ({ ...pinnedOverlays }),
       setOverlayPinned,
       toggleOverlayPinned,
@@ -5879,6 +6108,7 @@
             dir: v.dir,
             behavior: v.behavior,
             gaitPhase: v.gaitPhase,
+            walkBlend: v.walkBlend || 0,
             opacity: rs ? rs.opacity : 1,
             opacityCss: rs ? rs.opacityCss : "1",
             matched: rs ? rs.matched : true,

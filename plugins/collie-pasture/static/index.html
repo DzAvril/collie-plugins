@@ -16,262 +16,235 @@
       <div id="stage-wrap" class="stage-wrap">
         <canvas id="pasture-canvas" aria-label="青青草原 2.5D 写实草原实时态势画布"></canvas>
 
-        <!-- Layer 6: Minimal Translucent Floating Top HUD -->
+        <!-- Layer 6: Structured 3-Anchor Translucent Floating Top HUD -->
         <header class="hud-float" role="banner">
-          <div class="hud-capsule">
-            <a class="back-link" href="../../" title="返回 Collie 主界面">← Collie</a>
-            <span class="brand" title="青青草原（纯单机 2.5D 活草原）">
-              <img class="brand-icon" src="./icon.svg" alt="">
-              <span class="brand-text">青青草原</span>
-              <span id="sse-dot" class="sse-dot" title="实时连接状态"></span>
-            </span>
-          </div>
-
-          <div class="hud-capsule" role="group" aria-label="三态态势筛选">
-            <button id="filter-working" class="pill pill-working" type="button" title="快捷键 1：仅高亮正在执行的 Agent">
-              <span class="dot"></span>正在执行 <span id="cnt-working" class="count">0</span>
-            </button>
-            <button id="filter-scheduled" class="pill pill-scheduled" type="button" title="快捷键 2：聚焦等待定时的 Agent 与风车">
-              <span class="dot"></span>等待定时 <span id="cnt-scheduled" class="count">0</span>
-            </button>
-            <button id="filter-attention" class="pill pill-attention" type="button" title="快捷键 3 / Tab：定位确需拍板或有终端弹窗的 Agent">
-              <span class="dot"></span>待我拍板 <span id="cnt-attention" class="count">0</span>
-            </button>
-            <button id="filter-idle" class="pill pill-idle" type="button" title="快捷键 4：仅高亮草原上卧倒休息的空闲羊（再点取消）">
-              <span class="dot"></span>空闲中 <span id="cnt-idle" class="count">0</span>
-            </button>
-          </div>
-
-          <div class="hud-capsule hud-metrics">
-            <button id="hud-quota" class="pill pill-metric" type="button" title="点击查看狗粮储备（狗粮盆=5h 短期额度，麻布大粮袋=7d 长期额度）与手动刷新">
-              <span class="label">狗粮</span><span id="val-quota">--</span>
-            </button>
-            <button id="hud-silo" class="pill pill-metric" type="button" title="点击查看木谷仓单机 Token 复盘与 24h 火力">
-              <span class="label">谷仓</span><span id="val-silo">--</span>
-            </button>
-          </div>
-
-          <div class="hud-capsule">
-            <div class="seg" role="tablist" aria-label="放牧分组视图">
-              <button id="view-topic" type="button" class="active" role="tab" aria-selected="true" title="快捷键 V：一只羊代表一个活跃话题">话题羊群</button>
-              <button id="view-machine" type="button" role="tab" aria-selected="false" title="快捷键 V：按机器分布查看">机器分布</button>
-            </div>
-            <div class="zen-wrap">
-              <button id="btn-zen" class="pill pill-zen" type="button" aria-pressed="false" title="Zen 专注模式：仅展示关注名单内的话题并前景居中（快捷键 Z）">
-                <span class="zen-dot" aria-hidden="true"></span>
-                <span class="zen-label">Zen</span>
-                <span id="zen-count" class="count hidden">0</span>
-              </button>
-              <button id="btn-zen-outside-attn" class="pill pill-zen-outside hidden" type="button" aria-expanded="false" aria-controls="zen-outside-popover" title="Zen 外待拍板话题">
-                <span class="zen-outside-dot" aria-hidden="true"></span>
-                <span id="zen-outside-text">外 +0 !</span>
-              </button>
-              <div id="zen-outside-popover" class="zen-outside-popover hidden" role="dialog" aria-label="Zen 外待拍板话题">
-                <div class="zop-head">
-                  <span class="zop-title">Zen 外待拍板</span>
-                  <span id="zop-sub" class="zop-sub">点击定位并处理</span>
-                </div>
-                <div id="zop-list" class="zop-list" role="menu" aria-label="Zen 外待拍板列表"></div>
-                <div class="zop-foot">
-                  <button id="zop-exit-zen" class="zop-exit-btn" type="button">退出 Zen 查看全量</button>
-                </div>
+          <!-- Left Anchor: Identity + View Switcher -->
+          <div class="hud-slot hud-slot-left">
+            <div class="hud-capsule hud-brand-group">
+              <a class="back-link" href="../../" title="返回 Collie 主界面">← Collie</a>
+              <span class="brand" title="青青草原（纯单机 2.5D 活草原）">
+                <img class="brand-icon" src="./icon.svg" alt="">
+                <span class="brand-text">青青草原</span>
+                <span id="sse-dot" class="sse-dot" title="实时连接状态"></span>
+              </span>
+              <span class="hud-sep" aria-hidden="true"></span>
+              <div class="seg" role="tablist" aria-label="放牧分组视图">
+                <button id="view-topic" type="button" class="active" role="tab" aria-selected="true" title="快捷键 V：一只羊代表一个活跃话题">话题羊群</button>
+                <button id="view-machine" type="button" role="tab" aria-selected="false" title="快捷键 V：按机器分布查看">机器分布</button>
               </div>
             </div>
-            <div class="weather-wrap">
-              <button id="btn-weather" class="pill pill-weather" type="button" aria-expanded="false" aria-controls="weather-popover" title="点击展开环境天气面板（快捷键 W 切换预览）">
-                <span id="weather-icon" class="weather-icon">☀</span>
-                <span id="weather-temp" class="weather-temp hidden"></span>
-                <span id="weather-label" class="weather-label">白天</span>
+          </div>
+
+          <!-- Center Anchor: Live Status Spotlight (vertically aligned with #zone-bar center axis) -->
+          <div class="hud-slot hud-slot-center">
+            <div class="hud-capsule hud-status-group" role="group" aria-label="三态态势筛选">
+              <button id="filter-working" class="pill pill-working" type="button" title="点击仅高亮正在执行的 Agent（快捷键 Shift+1）">
+                <span class="dot"></span>正在执行 <span id="cnt-working" class="count">0</span>
               </button>
-              <div id="weather-popover" class="weather-popover hidden" role="dialog" aria-label="实时天气与草原环境">
-                <div class="wp-head">
-                  <div class="wp-main">
-                    <span id="wp-icon" class="wp-icon">☀</span>
-                    <div class="wp-title-col">
-                      <div id="wp-summary" class="wp-summary">晴朗</div>
-                      <div id="wp-loc" class="wp-loc">定位中…</div>
+              <button id="filter-scheduled" class="pill pill-scheduled" type="button" title="点击聚焦等待定时的 Agent 与风车（快捷键 Shift+2）">
+                <span class="dot"></span>等待定时 <span id="cnt-scheduled" class="count">0</span>
+              </button>
+              <button id="filter-attention" class="pill pill-attention" type="button" title="点击或按 Tab：定位确需拍板或有终端弹窗的 Agent（快捷键 Shift+3）">
+                <span class="dot"></span>待我拍板 <span id="cnt-attention" class="count">0</span>
+              </button>
+              <button id="filter-idle" class="pill pill-idle" type="button" title="点击仅高亮草原上卧倒休息的空闲羊（再点取消 · 快捷键 Shift+4）">
+                <span class="dot"></span>空闲中 <span id="cnt-idle" class="count">0</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Right Anchor: Unified Workspace Focus, Environment & Primary Action Capsule -->
+          <div class="hud-slot hud-slot-right">
+            <div class="hud-capsule hud-actions-group" role="group" aria-label="专注、环境与快捷操作">
+              <div class="zen-wrap">
+                <button id="btn-zen" class="pill pill-zen" type="button" aria-pressed="false" title="Zen 专注模式：仅展示关注名单内的话题并前景居中（快捷键 Z）">
+                  <span class="zen-dot" aria-hidden="true"></span>
+                  <span class="zen-label">Zen</span>
+                  <span id="zen-count" class="count hidden">0</span>
+                </button>
+                <button id="btn-zen-outside-attn" class="pill pill-zen-outside hidden" type="button" aria-expanded="false" aria-controls="zen-outside-popover" title="Zen 外待拍板话题">
+                  <span class="zen-outside-dot" aria-hidden="true"></span>
+                  <span id="zen-outside-text">外 +0 !</span>
+                </button>
+                <div id="zen-outside-popover" class="zen-outside-popover hidden" role="dialog" aria-label="Zen 外待拍板话题">
+                  <div class="zop-head">
+                    <span class="zop-title">Zen 外待拍板</span>
+                    <span id="zop-sub" class="zop-sub">点击定位并处理</span>
+                  </div>
+                  <div id="zop-list" class="zop-list" role="menu" aria-label="Zen 外待拍板列表"></div>
+                  <div class="zop-foot">
+                    <button id="zop-exit-zen" class="zop-exit-btn" type="button">退出 Zen 查看全量</button>
+                  </div>
+                </div>
+              </div>
+              <button id="btn-search" class="pill pill-search" type="button" aria-expanded="false" aria-controls="search-modal" aria-label="搜索话题、回复内容与 Agent" title="搜索话题、回复内容与 Agent（快捷键 / 或 Cmd+K）">
+                <svg class="search-btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="6.5"></circle>
+                  <path d="M16 16l4.2 4.2"></path>
+                </svg>
+                <span class="btn-search-label">搜索</span>
+                <span id="btn-search-kbd" class="btn-search-kbd" aria-hidden="true">/</span>
+              </button>
+              <span class="hud-sep hud-sep-env" aria-hidden="true"></span>
+              <div class="weather-wrap">
+                <button id="btn-weather" class="pill pill-weather" type="button" aria-expanded="false" aria-controls="weather-popover" title="点击展开环境天气面板（快捷键 W 切换预览）">
+                  <span id="weather-icon" class="weather-icon">☀</span>
+                  <span id="weather-temp" class="weather-temp hidden"></span>
+                  <span id="weather-label" class="weather-label">白天</span>
+                </button>
+                <div id="weather-popover" class="weather-popover hidden" role="dialog" aria-label="实时天气与草原环境">
+                  <div class="wp-head">
+                    <div class="wp-main">
+                      <span id="wp-icon" class="wp-icon">☀</span>
+                      <div class="wp-title-col">
+                        <div id="wp-summary" class="wp-summary">晴朗</div>
+                        <div id="wp-loc" class="wp-loc">定位中…</div>
+                      </div>
+                    </div>
+                    <span id="wp-mode-badge" class="badge working">自动环境</span>
+                  </div>
+                  <div class="wp-meta-grid">
+                    <div class="wp-meta-item">
+                      <span class="wp-meta-k">当地时间</span>
+                      <span id="wp-time" class="wp-meta-v">--:--</span>
+                    </div>
+                    <div class="wp-meta-item">
+                      <span class="wp-meta-k">风速 / 湿度</span>
+                      <span id="wp-wind" class="wp-meta-v">--</span>
+                    </div>
+                    <div class="wp-meta-item">
+                      <span class="wp-meta-k">日出 / 日落</span>
+                      <span id="wp-sun" class="wp-meta-v">06:15 / 18:30</span>
+                    </div>
+                    <div class="wp-meta-item">
+                      <span class="wp-meta-k">数据来源</span>
+                      <span id="wp-source" class="wp-meta-v">本机时钟</span>
                     </div>
                   </div>
-                  <span id="wp-mode-badge" class="badge working">自动环境</span>
-                </div>
-                <div class="wp-meta-grid">
-                  <div class="wp-meta-item">
-                    <span class="wp-meta-k">当地时间</span>
-                    <span id="wp-time" class="wp-meta-v">--:--</span>
+                  <div class="wp-controls">
+                    <button id="wp-auto-toggle" class="wp-switch active" type="button" role="switch" aria-checked="true">
+                      <span class="wp-switch-dot"></span>
+                      <span>自动随环境</span>
+                    </button>
+                    <button id="wp-refresh" class="btn sm" type="button" title="重新获取浏览器或 IP 定位并刷新实时天气">↻ 重新定位刷新</button>
                   </div>
-                  <div class="wp-meta-item">
-                    <span class="wp-meta-k">风速 / 湿度</span>
-                    <span id="wp-wind" class="wp-meta-v">--</span>
+                  <div class="wp-pin-section">
+                    <div class="wp-section-label">
+                      <span>固定城市</span>
+                      <button id="wp-unpin" class="wp-link-btn hidden" type="button" title="取消固定城市，恢复浏览器或 IP 自动定位">取消固定 / 恢复自动</button>
+                    </div>
+                    <div id="wp-pinned-bar" class="wp-pinned-bar hidden">
+                      <span class="wp-pinned-dot" aria-hidden="true"></span>
+                      <span id="wp-pinned-text" class="wp-pinned-text">已固定</span>
+                    </div>
+                    <div class="wp-city-search">
+                      <input id="wp-city-input" class="wp-city-input" type="text" name="city_search" placeholder="搜索城市固定（如 杭州 / Tokyo）" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" aria-label="搜索固定城市">
+                      <button id="wp-city-clear" class="wp-city-clear hidden" type="button" aria-label="清空城市搜索">×</button>
+                    </div>
+                    <div id="wp-city-results" class="wp-city-results hidden" role="listbox" aria-label="城市搜索结果"></div>
+                    <div id="wp-quick-cities" class="wp-quick-cities" role="group" aria-label="常用城市快捷固定"></div>
                   </div>
-                  <div class="wp-meta-item">
-                    <span class="wp-meta-k">日出 / 日落</span>
-                    <span id="wp-sun" class="wp-meta-v">06:15 / 18:30</span>
-                  </div>
-                  <div class="wp-meta-item">
-                    <span class="wp-meta-k">数据来源</span>
-                    <span id="wp-source" class="wp-meta-v">本机时钟</span>
-                  </div>
-                </div>
-                <div class="wp-controls">
-                  <button id="wp-auto-toggle" class="wp-switch active" type="button" role="switch" aria-checked="true">
-                    <span class="wp-switch-dot"></span>
-                    <span>自动随环境</span>
-                  </button>
-                  <button id="wp-refresh" class="btn sm" type="button" title="重新获取浏览器或 IP 定位并刷新实时天气">↻ 重新定位刷新</button>
-                </div>
-                <div class="wp-pin-section">
                   <div class="wp-section-label">
-                    <span>固定城市</span>
-                    <button id="wp-unpin" class="wp-link-btn hidden" type="button" title="取消固定城市，恢复浏览器或 IP 自动定位">取消固定 / 恢复自动</button>
+                    <span>快速预览天气与时段</span>
+                    <button id="wp-clear-preview" class="wp-link-btn hidden" type="button">恢复实时</button>
                   </div>
-                  <div id="wp-pinned-bar" class="wp-pinned-bar hidden">
-                    <span class="wp-pinned-dot" aria-hidden="true"></span>
-                    <span id="wp-pinned-text" class="wp-pinned-text">已固定</span>
+                  <div id="wp-preview-grid" class="wp-preview-grid" role="group" aria-label="预览草原天气与时段"></div>
+                  <div class="wp-section-label">
+                    <span>风速联动预览</span>
+                    <button id="wp-clear-wind" class="wp-link-btn hidden" type="button">恢复实时风速</button>
                   </div>
-                  <div class="wp-city-search">
-                    <input id="wp-city-input" class="wp-city-input" type="text" placeholder="搜索城市固定（如 杭州 / Tokyo）" autocomplete="off" aria-label="搜索固定城市">
-                    <button id="wp-city-clear" class="wp-city-clear hidden" type="button" aria-label="清空城市搜索">×</button>
-                  </div>
-                  <div id="wp-city-results" class="wp-city-results hidden" role="listbox" aria-label="城市搜索结果"></div>
-                  <div id="wp-quick-cities" class="wp-quick-cities" role="group" aria-label="常用城市快捷固定"></div>
+                  <div id="wp-wind-grid" class="wp-wind-grid" role="group" aria-label="预览草原风速档位"></div>
                 </div>
-                <div class="wp-section-label">
-                  <span>快速预览天气与时段</span>
-                  <button id="wp-clear-preview" class="wp-link-btn hidden" type="button">恢复实时</button>
-                </div>
-                <div id="wp-preview-grid" class="wp-preview-grid" role="group" aria-label="预览草原天气与时段"></div>
-                <div class="wp-section-label">
-                  <span>风速联动预览</span>
-                  <button id="wp-clear-wind" class="wp-link-btn hidden" type="button">恢复实时风速</button>
-                </div>
-                <div id="wp-wind-grid" class="wp-wind-grid" role="group" aria-label="预览草原风速档位"></div>
               </div>
-            </div>
-            <button id="btn-search" class="pill pill-search" type="button" aria-expanded="false" aria-controls="search-modal" aria-label="搜索话题、回复内容与 Agent" title="搜索话题、回复内容与 Agent（快捷键 / 或 Cmd+K）">
-              <svg class="search-btn-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="11" cy="11" r="6.5"></circle>
-                <path d="M16 16l4.2 4.2"></path>
-              </svg>
-              <span class="btn-search-label">搜索</span>
-              <span id="btn-search-kbd" class="btn-search-kbd" aria-hidden="true">/</span>
-            </button>
-            <button id="btn-labels" class="btn-icon" type="button" aria-pressed="true" title="隐藏/显示话题羊名称（当前显示，点击隐藏）" aria-label="隐藏/显示话题羊名称">
-              <svg id="labels-icon-on" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
-                <line x1="7" y1="7" x2="7.01" y2="7"></line>
-              </svg>
-              <svg id="labels-icon-off" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
-                <line x1="3" y1="3" x2="21" y2="21"></line>
-              </svg>
-            </button>
-            <button id="btn-effects" class="btn-icon" type="button" aria-pressed="true" title="动态特效（已开启）· 点击关闭光影与天气粒子以降低 CPU/GPU 占用" aria-label="切换动态特效与节能模式">
-              <svg id="effects-icon-on" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"></path>
-                <path d="M19 3v3"></path><path d="M17.5 4.5h3"></path>
-              </svg>
-              <svg id="effects-icon-off" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"></path>
-                <line x1="3" y1="3" x2="21" y2="21"></line>
-              </svg>
-            </button>
-            <button id="btn-sound" class="btn-icon" type="button" aria-pressed="false" title="牧场拟真音效（当前静音，点击开启完工羊叫与待拍板犬吠）" aria-label="切换牧场拟真音效">
-              <svg id="sound-icon-off" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-                <line x1="22" y1="9" x2="16" y2="15"></line>
-                <line x1="16" y1="9" x2="22" y2="15"></line>
-              </svg>
-              <svg id="sound-icon-on" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
-                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
-              </svg>
-            </button>
-            <button id="btn-bgm" class="btn-icon btn-bgm is-unavailable" type="button" aria-pressed="false" title="当前皮肤暂无背景音乐" aria-label="切换背景音乐">
-              <svg id="bgm-icon-off" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M9 18V5l12-2v13"></path>
-                <circle cx="6" cy="18" r="3"></circle>
-                <circle cx="18" cy="16" r="3"></circle>
-                <line x1="3" y1="3" x2="21" y2="21"></line>
-              </svg>
-              <svg id="bgm-icon-on" class="hidden" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M9 18V5l12-2v13"></path>
-                <circle cx="6" cy="18" r="3"></circle>
-                <circle cx="18" cy="16" r="3"></circle>
-              </svg>
-            </button>
-            <button id="btn-bgm-next" class="btn-icon btn-bgm-next hidden" type="button" title="切换下一首背景音乐" aria-label="切换下一首背景音乐">
-              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="5 4 15 12 5 20 5 4"></polygon>
-                <line x1="19" y1="5" x2="19" y2="19"></line>
-              </svg>
-            </button>
-            <button id="btn-bgm-loop" class="btn-icon btn-bgm-loop hidden" type="button" aria-pressed="false" title="歌单轮播（点击切换单曲循环）" aria-label="切换背景音乐循环模式">
-              <svg id="bgm-loop-icon-playlist" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="17 1 21 5 17 9"></polyline>
-                <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
-                <polyline points="7 23 3 19 7 15"></polyline>
-                <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
-              </svg>
-              <svg id="bgm-loop-icon-single" class="hidden" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="17 1 21 5 17 9"></polyline>
-                <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
-                <polyline points="7 23 3 19 7 15"></polyline>
-                <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
-                <path d="M11 10h1v5"></path>
-              </svg>
-            </button>
-            <div class="game-wrap">
-              <button id="btn-game" class="btn-icon btn-game" type="button" aria-expanded="false" aria-controls="game-popover" aria-pressed="false" title="游乐模式（牧羊赶圈 / 跳山羊 / 草原数羊眼力王 · 纯前端零侵入）" aria-label="打开游乐模式菜单">
-                <svg class="game-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <line x1="6" y1="12" x2="10" y2="12"></line>
-                  <line x1="8" y1="10" x2="8" y2="14"></line>
-                  <line x1="15" y1="13" x2="15.01" y2="13"></line>
-                  <line x1="18" y1="11" x2="18.01" y2="11"></line>
-                  <rect x="2" y="6" width="20" height="12" rx="4"></rect>
+              <div class="skin-wrap">
+                <button id="btn-skin" class="pill pill-skin" type="button" aria-expanded="false" aria-controls="skin-popover" title="切换草原画风皮肤（内置与外部扩展皮肤包）">
+                  <svg class="skin-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18.37 2.63 14 7l-1.59-1.59a2 2 0 0 0-2.82 0L8 7l9 9 1.59-1.59a2 2 0 0 0 0-2.82L17 10l4.37-4.37a2.12 2.12 0 1 0-3-3Z"></path>
+                    <path d="M9 8c-2 3-4 3.5-7 4l8 10c2-1 6-5 6-7"></path>
+                  </svg>
+                  <span id="skin-label" class="skin-label">草原</span>
+                </button>
+                <div id="skin-popover" class="skin-popover hidden" role="dialog" aria-label="切换画风皮肤">
+                  <div class="sp-head">
+                    <span class="sp-title">画风皮肤</span>
+                    <span class="sp-sub">一键实时热切换</span>
+                  </div>
+                  <div id="skin-list" class="sp-list" role="radiogroup" aria-label="可选画风皮肤"></div>
+                </div>
+              </div>
+              <button id="btn-settings" class="btn-icon btn-settings" type="button" aria-expanded="false" aria-controls="settings-modal" aria-label="打开牧场设置" title="牧场设置（话题与抽屉、场景与画面、音频与提醒）">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3"></circle>
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
                 </svg>
               </button>
-              <div id="game-popover" class="game-popover hidden" role="dialog" aria-label="选择草原小游戏">
-                <div class="gp-head">
-                  <span class="gp-title">游乐模式</span>
-                  <span id="gp-today-pill" class="gp-today-pill" title="今日累计游玩时长（牧羊赶圈 + 跳山羊 + 数羊眼力王）">今日已玩 00:00</span>
-                </div>
-                <div id="gp-list" class="gp-list" role="menu" aria-label="可选小游戏"></div>
-                <div id="gp-foot" class="gp-foot">纯前端零侵入 · 随时按 Esc 退出恢复</div>
-              </div>
+              <span class="hud-sep" aria-hidden="true"></span>
+              <button id="btn-whistle" class="btn-primary" type="button" title="快捷键 N：吹哨给 Collie 统筹或直派 Agent">♪ 吹哨</button>
             </div>
-            <div class="skin-wrap">
-              <button id="btn-skin" class="pill pill-skin" type="button" aria-expanded="false" aria-controls="skin-popover" title="切换草原画风皮肤（内置与外部扩展皮肤包）">
-                <svg class="skin-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M18.37 2.63 14 7l-1.59-1.59a2 2 0 0 0-2.82 0L8 7l9 9 1.59-1.59a2 2 0 0 0 0-2.82L17 10l4.37-4.37a2.12 2.12 0 1 0-3-3Z"></path>
-                  <path d="M9 8c-2 3-4 3.5-7 4l8 10c2-1 6-5 6-7"></path>
-                </svg>
-                <span id="skin-label" class="skin-label">草原</span>
-              </button>
-              <div id="skin-popover" class="skin-popover hidden" role="dialog" aria-label="切换画风皮肤">
-                <div class="sp-head">
-                  <span class="sp-title">画风皮肤</span>
-                  <span class="sp-sub">一键实时热切换</span>
-                </div>
-                <div id="skin-list" class="sp-list" role="radiogroup" aria-label="可选画风皮肤"></div>
-              </div>
-            </div>
-            <button id="btn-theme" class="btn-icon" type="button" title="切换日景 / 月夜主题">◐</button>
-            <button id="btn-settings" class="btn-icon btn-settings" type="button" aria-expanded="false" aria-controls="settings-modal" aria-label="打开牧场设置" title="牧场设置（话题与抽屉、场景与画面、音频与提醒）">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="3"></circle>
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-              </svg>
-            </button>
-            <button id="btn-whistle" class="btn-primary" type="button" title="快捷键 N：吹哨给 Collie 统筹或直派 Agent">♪ 吹哨</button>
           </div>
         </header>
+
+        <!-- Compact Centered Floating Auto-Zone Segmented Capsule (aligned with top HUD .seg language) -->
+        <nav id="zone-bar" class="zone-bar" aria-label="牧区切换">
+          <div class="zone-bar-capsule">
+            <div id="zone-bar-scroll" class="zone-bar-scroll" role="tablist" aria-label="牧区列表"></div>
+            <button id="btn-mark-all-read" class="zone-read-all-btn hidden" type="button" title="将全部未读话题标为已读并同步至 Collie 主程序" aria-label="全部已读并同步主程序">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 6 7 17l-5-5"></path>
+                <path d="m22 10-7.5 7.5L13 16"></path>
+              </svg>
+              <span id="btn-mark-all-read-label" class="zone-read-all-label">全部已读</span>
+            </button>
+            <span class="zone-bar-sep" aria-hidden="true"></span>
+            <button id="btn-zone-config" class="zone-config-btn" type="button" title="编辑自动分牧区规则（增删改牧区名与关键词）" aria-label="编辑自动分牧区规则">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="4" y1="21" x2="4" y2="14"></line>
+                <line x1="4" y1="10" x2="4" y2="3"></line>
+                <line x1="12" y1="21" x2="12" y2="12"></line>
+                <line x1="12" y1="8" x2="12" y2="3"></line>
+                <line x1="20" y1="21" x2="20" y2="16"></line>
+                <line x1="20" y1="12" x2="20" y2="3"></line>
+                <line x1="1" y1="14" x2="7" y2="14"></line>
+                <line x1="9" y1="8" x2="15" y2="8"></line>
+                <line x1="17" y1="16" x2="23" y2="16"></line>
+              </svg>
+            </button>
+          </div>
+        </nav>
+
+        <!-- Left Floating Zero-Chrome macOS Stage Manager (台前调度) -->
+        <aside id="stage-strip" class="stage-strip hidden" aria-label="台前调度" aria-hidden="true">
+          <span id="stage-strip-count" class="stage-strip-count-sr" aria-live="polite">0</span>
+          <div class="stage-strip-controls">
+            <button id="stage-strip-collapse" class="stage-strip-collapse" type="button" title="收起台前调度" aria-label="收起台前调度">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="15 18 9 12 15 6"></polyline>
+              </svg>
+            </button>
+            <button id="stage-strip-count-btn" class="stage-strip-count-btn" type="button" title="切换台前调度卡片数量（点击切换预设 · Shift+点击或右键直达设置）" aria-label="配置台前调度卡片数量">自动</button>
+          </div>
+          <div id="stage-strip-list" class="stage-strip-list" role="list" aria-label="当前空间活跃话题微缩窗"></div>
+          <button id="stage-strip-overflow" class="stage-strip-overflow hidden" type="button" title="查看全部活跃话题（支持滚轮翻页或点击搜索）" aria-label="查看其余活跃话题"></button>
+        </aside>
+        <button id="stage-strip-toggle" class="stage-strip-toggle hidden" type="button" aria-expanded="false" aria-controls="stage-strip" title="展开左侧台前调度">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="6" height="16" rx="1.5"></rect>
+            <rect x="12" y="4" width="9" height="7" rx="1.5"></rect>
+            <rect x="12" y="13" width="9" height="7" rx="1.5"></rect>
+          </svg>
+          <span class="stage-toggle-label">调度</span>
+          <span id="stage-strip-toggle-badge" class="stage-toggle-badge hidden"></span>
+        </button>
 
         <div id="banner" class="banner" role="status"></div>
         <div id="empty-hint" class="empty-hint hidden" role="status">
           <span>草原风和日丽，暂无活跃话题 · 点击边牧或按 <span class="kbd">N</span> 即可发起第一个话题</span>
           <button id="empty-hint-start" class="foot-btn" type="button">发起话题</button>
           <button id="empty-hint-close" class="empty-hint-close" type="button" aria-label="收起提示">×</button>
+        </div>
+        <div id="zone-empty-hint" class="empty-hint zone-empty-hint hidden" role="status">
+          <span id="zone-empty-text">当前牧区暂无活跃话题 · 按 <span class="kbd">0</span> 或 <span class="kbd">⌘0</span> 切回全部</span>
+          <button id="zone-empty-all" class="foot-btn" type="button">切回全部</button>
         </div>
         <div id="zen-empty-hint" class="empty-hint zen-empty-hint hidden" role="status">
           <span id="zen-empty-text">Zen 关注名单为空 · 按 <span class="kbd">/</span> 搜索或右键人物加入 Zen，按 <span class="kbd">Z</span> 退出</span>
@@ -460,34 +433,156 @@
           </div>
         </div>
 
-        <!-- Layer 6: Minimal Translucent Floating Bottom Corner Pills -->
+        <!-- Layer 6: Structured 3-Anchor Translucent Floating Bottom Bar -->
         <footer class="foot-float" role="contentinfo">
-          <div class="foot-capsule">
-            <span id="foot-sse">连接中…</span>
-            <span id="foot-fps" class="kbd-hint"></span>
-            <span class="kbd-hint foot-keys">
-              <span><span class="kbd">/</span> <span id="foot-search-kbd" class="kbd">⌘K</span> 搜</span>
-              <span><span class="kbd">Z</span> Zen</span>
-              <span><span class="kbd">N</span> 吹哨</span>
-              <span><span class="kbd">W</span> 天气</span>
-              <span><span class="kbd">V</span> 视图</span>
-              <span><span class="kbd">Tab</span> 拍板</span>
-              <span><span class="kbd">Space</span> 归位</span>
-            </span>
+          <div class="foot-slot foot-slot-left">
+            <div class="foot-capsule foot-status-group">
+              <span id="foot-sse" class="foot-sse-text">连接中…</span>
+              <span id="foot-fps" class="kbd-hint"></span>
+              <span class="hud-sep foot-ambience-sep" aria-hidden="true"></span>
+              <div class="foot-ambience-group" role="group" aria-label="画布显示、音效与游乐">
+                <button id="btn-labels" class="btn-icon btn-quiet-toggle" type="button" aria-pressed="true" title="隐藏/显示话题羊名称（当前显示，点击隐藏）" aria-label="隐藏/显示话题羊名称">
+                  <svg id="labels-icon-on" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
+                    <line x1="7" y1="7" x2="7.01" y2="7"></line>
+                  </svg>
+                  <svg id="labels-icon-off" class="hidden" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
+                    <line x1="3" y1="3" x2="21" y2="21"></line>
+                  </svg>
+                </button>
+                <button id="btn-effects" class="btn-icon btn-quiet-toggle" type="button" aria-pressed="true" title="动态特效（已开启）· 点击关闭光影与天气粒子以降低 CPU/GPU 占用" aria-label="切换动态特效与节能模式">
+                  <svg id="effects-icon-on" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"></path>
+                    <path d="M19 3v3"></path><path d="M17.5 4.5h3"></path>
+                  </svg>
+                  <svg id="effects-icon-off" class="hidden" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"></path>
+                    <line x1="3" y1="3" x2="21" y2="21"></line>
+                  </svg>
+                </button>
+                <button id="btn-sound" class="btn-icon" type="button" aria-pressed="false" title="牧场拟真音效（当前静音，点击开启完工羊叫与待拍板犬吠）" aria-label="切换牧场拟真音效">
+                  <svg id="sound-icon-off" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                    <line x1="22" y1="9" x2="16" y2="15"></line>
+                    <line x1="16" y1="9" x2="22" y2="15"></line>
+                  </svg>
+                  <svg id="sound-icon-on" class="hidden" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                    <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+                  </svg>
+                </button>
+                <button id="btn-bgm" class="btn-icon btn-bgm is-unavailable" type="button" aria-pressed="false" title="当前皮肤暂无背景音乐" aria-label="切换背景音乐">
+                  <svg id="bgm-icon-off" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 18V5l12-2v13"></path>
+                    <circle cx="6" cy="18" r="3"></circle>
+                    <circle cx="18" cy="16" r="3"></circle>
+                    <line x1="3" y1="3" x2="21" y2="21"></line>
+                  </svg>
+                  <svg id="bgm-icon-on" class="hidden" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 18V5l12-2v13"></path>
+                    <circle cx="6" cy="18" r="3"></circle>
+                    <circle cx="18" cy="16" r="3"></circle>
+                  </svg>
+                </button>
+                <button id="btn-bgm-next" class="btn-icon btn-bgm-next hidden" type="button" title="切换下一首背景音乐" aria-label="切换下一首背景音乐">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="5 4 15 12 5 20 5 4"></polygon>
+                    <line x1="19" y1="5" x2="19" y2="19"></line>
+                  </svg>
+                </button>
+                <button id="btn-bgm-loop" class="btn-icon btn-bgm-loop hidden" type="button" aria-pressed="false" title="歌单轮播（点击切换单曲循环）" aria-label="切换背景音乐循环模式">
+                  <svg id="bgm-loop-icon-playlist" width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="17 1 21 5 17 9"></polyline>
+                    <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                    <polyline points="7 23 3 19 7 15"></polyline>
+                    <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                  </svg>
+                  <svg id="bgm-loop-icon-single" class="hidden" width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="17 1 21 5 17 9"></polyline>
+                    <path d="M3 11V9a4 4 0 0 1 4-4h14"></path>
+                    <polyline points="7 23 3 19 7 15"></polyline>
+                    <path d="M21 13v2a4 4 0 0 1-4 4H3"></path>
+                    <path d="M11 10h1v5"></path>
+                  </svg>
+                </button>
+                <div class="game-wrap">
+                  <button id="btn-game" class="btn-icon btn-game" type="button" aria-expanded="false" aria-controls="game-popover" aria-pressed="false" title="游乐模式（牧羊赶圈 / 跳山羊 / 草原数羊眼力王 · 纯前端零侵入）" aria-label="打开游乐模式菜单">
+                    <svg class="game-icon" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="6" y1="12" x2="10" y2="12"></line>
+                      <line x1="8" y1="10" x2="8" y2="14"></line>
+                      <line x1="15" y1="13" x2="15.01" y2="13"></line>
+                      <line x1="18" y1="11" x2="18.01" y2="11"></line>
+                      <rect x="2" y="6" width="20" height="12" rx="4"></rect>
+                    </svg>
+                  </button>
+                  <div id="game-popover" class="game-popover hidden" role="dialog" aria-label="选择草原小游戏">
+                    <div class="gp-head">
+                      <span class="gp-title">游乐模式</span>
+                      <span id="gp-today-pill" class="gp-today-pill" title="今日累计游玩时长（牧羊赶圈 + 跳山羊 + 数羊眼力王）">今日已玩 00:00</span>
+                    </div>
+                    <div id="gp-list" class="gp-list" role="menu" aria-label="可选小游戏"></div>
+                    <div id="gp-foot" class="gp-foot">纯前端零侵入 · 随时按 Esc 退出恢复</div>
+                  </div>
+                </div>
+                <button id="btn-theme" class="btn-icon" type="button" title="切换日景 / 月夜主题" aria-label="切换日景 / 月夜主题">◐</button>
+              </div>
+              <span class="hud-sep foot-keys-sep" aria-hidden="true"></span>
+              <div class="foot-keys-wrap">
+                <button class="btn-icon foot-keys-btn" type="button" aria-label="快捷键一览" title="悬停或聚焦查看牧场快捷键">
+                  <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="5" width="20" height="14" rx="2.5"></rect>
+                    <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15h6"></path>
+                  </svg>
+                </button>
+                <div class="foot-keys-popover" role="tooltip" aria-label="牧场快捷键一览">
+                  <div class="foot-keys-head">牧场快捷键</div>
+                  <div class="kbd-hint foot-keys">
+                    <span><span class="kbd">/</span> <span id="foot-search-kbd" class="kbd">⌘K</span> 搜</span>
+                    <span><span class="kbd">T</span> 今日</span>
+                    <span><span class="kbd">0-9</span> <span class="kbd">⌘0-9</span> 牧区</span>
+                    <span><span class="kbd">Z</span> Zen</span>
+                    <span><span class="kbd">N</span> 吹哨</span>
+                    <span><span class="kbd">W</span> 天气</span>
+                    <span><span class="kbd">V</span> 视图</span>
+                    <span><span class="kbd">Tab</span> 拍板</span>
+                    <span><span class="kbd">Space</span> 归位</span>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
-          <div class="foot-capsule">
-            <button id="btn-barn" class="foot-btn" type="button" title="查看羊圈历史话题与归档唤回">羊圈 <span id="cnt-barn">0</span></button>
-            <button id="btn-windmill" class="foot-btn" type="button" title="查看风车定时与例行任务">定时 <span id="cnt-timers">0</span></button>
-            <button id="btn-zoom-out" class="foot-btn" type="button" title="缩小">−</button>
-            <span id="foot-zoom" class="foot-zoom">100%</span>
-            <button id="btn-zoom-in" class="foot-btn" type="button" title="放大">+</button>
-            <button id="btn-zoom-reset" class="foot-btn" type="button" title="重置视角 (Space)">⟲</button>
-            <button id="btn-postcard" class="foot-btn" type="button" title="复制牧场截图到剪贴板（Shift+点击下载）" aria-label="复制牧场截图到剪贴板">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
-                <circle cx="12" cy="13" r="4"></circle>
-              </svg>
-            </button>
+
+          <div class="foot-slot foot-slot-center">
+            <div class="foot-capsule hud-metrics" role="group" aria-label="资源额度与谷仓统计">
+              <button id="hud-quota" class="pill pill-metric" type="button" title="点击查看狗粮储备（狗粮盆=5h 短期额度，麻布大粮袋=7d 长期额度）与手动刷新">
+                <span class="label">狗粮</span><span id="val-quota">--</span>
+              </button>
+              <span class="hud-sep" aria-hidden="true"></span>
+              <button id="hud-silo" class="pill pill-metric" type="button" title="点击查看木谷仓单机 Token 复盘与 24h 火力">
+                <span class="label">谷仓</span><span id="val-silo">--</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="foot-slot foot-slot-right">
+            <div class="foot-capsule foot-tools-group">
+              <button id="btn-barn" class="foot-btn" type="button" title="查看羊圈历史话题与归档唤回">羊圈 <span id="cnt-barn">0</span></button>
+              <button id="btn-windmill" class="foot-btn" type="button" title="查看风车定时与例行任务">定时 <span id="cnt-timers">0</span></button>
+              <span class="hud-sep foot-zoom-sep" aria-hidden="true"></span>
+              <button id="btn-zoom-out" class="foot-btn foot-btn-icon foot-zoom-ctrl" type="button" title="缩小">−</button>
+              <span id="foot-zoom" class="foot-zoom foot-zoom-ctrl">100%</span>
+              <button id="btn-zoom-in" class="foot-btn foot-btn-icon foot-zoom-ctrl" type="button" title="放大">+</button>
+              <button id="btn-zoom-reset" class="foot-btn foot-btn-icon" type="button" title="重置视角 (Space)">⟲</button>
+              <span class="hud-sep" aria-hidden="true"></span>
+              <button id="btn-postcard" class="foot-btn foot-btn-icon" type="button" title="复制牧场截图到剪贴板（Shift+点击下载）" aria-label="复制牧场截图到剪贴板">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+                  <circle cx="12" cy="13" r="4"></circle>
+                </svg>
+              </button>
+            </div>
           </div>
         </footer>
         <!-- Anchored Nearby Floating Popover (replaces right-edge drawer) -->
@@ -500,6 +595,16 @@
             </div>
             <div class="popover-actions">
               <span id="popover-head-extra"></span>
+              <button id="popover-pin" class="popover-pin hidden" type="button" aria-label="固定抽屉" aria-pressed="false" title="固定抽屉（固定后可继续打开其他话题多开并排查看）">
+                <svg class="popover-pin-icon-off" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 17v5"></path>
+                  <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+                </svg>
+                <svg class="popover-pin-icon-on hidden" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 17v5" fill="none"></path>
+                  <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+                </svg>
+              </button>
               <button id="popover-widen" class="popover-widen hidden" type="button" aria-label="加宽显示" aria-pressed="false" title="加宽显示（方便查看宽表格/长内容）">
                 <svg id="popover-widen-icon-expand" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="16 8 20 12 16 16"></polyline>
@@ -526,19 +631,36 @@
     </main>
   </div>
 
-  <div id="lightbox" class="lightbox" role="dialog" aria-label="图片预览" aria-hidden="true">
-    <div class="lightbox-card">
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="内容预览" aria-hidden="true">
+    <div id="lightbox-card" class="lightbox-card">
       <div class="lightbox-head">
-        <span id="lightbox-title" class="lightbox-title"></span>
-        <button id="lightbox-close" class="popover-close" type="button" aria-label="关闭预览" title="关闭 (Esc)">×</button>
+        <div class="lightbox-head-main">
+          <div class="lightbox-title-row">
+            <span id="lightbox-title" class="lightbox-title"></span>
+            <span id="lightbox-badge" class="lightbox-badge" hidden></span>
+          </div>
+          <div id="lightbox-meta" class="lightbox-meta" hidden></div>
+        </div>
+        <div class="lightbox-actions">
+          <div id="lightbox-mode-seg" class="lightbox-mode-seg" role="group" aria-label="文档视图切换" hidden>
+            <button id="lightbox-mode-render" class="lightbox-act-btn is-active" type="button" data-doc-mode="rendered" aria-pressed="true">预览</button>
+            <button id="lightbox-mode-raw" class="lightbox-act-btn" type="button" data-doc-mode="raw" aria-pressed="false">源码</button>
+          </div>
+          <button id="lightbox-copy" class="lightbox-act-btn" type="button" title="复制全文" aria-label="复制全文" hidden>复制</button>
+          <a id="lightbox-download" class="lightbox-act-btn" href="#" download title="下载原件" aria-label="下载原件" hidden>下载</a>
+          <a id="lightbox-open-native" class="lightbox-act-btn" href="#" target="_blank" rel="noopener noreferrer" title="在 Collie 新标签打开" aria-label="在 Collie 新标签打开" hidden>新标签</a>
+          <button id="lightbox-close" class="popover-close" type="button" aria-label="关闭预览" title="关闭 (Esc)">×</button>
+        </div>
       </div>
-      <div class="lightbox-body">
+      <div id="lightbox-body" class="lightbox-body">
         <img id="lightbox-img" class="lightbox-img" alt="">
+        <div id="lightbox-svg" class="lightbox-svg" hidden></div>
+        <div id="lightbox-doc" class="lightbox-doc" hidden></div>
       </div>
     </div>
   </div>
 
-  <div id="sel-quote-pop" class="sel-quote-pop" role="group" aria-label="选区引用操作" aria-hidden="true">
+  <div id="sel-quote-pop" class="sel-quote-pop" role="toolbar" aria-label="选区操作" aria-hidden="true">
     <button type="button" class="sel-quote-btn" id="sel-quote-btn" tabindex="-1">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"></path><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"></path></svg>
       <span>引用回复</span>
@@ -558,7 +680,7 @@
               <path d="M16 16l4.2 4.2"></path>
             </svg>
           </label>
-          <input id="search-input" class="search-input ss-input" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-dropdown" placeholder="搜索话题、回复内容或 Agent（多词用空格分隔）…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+          <input id="search-input" class="search-input ss-input" type="text" name="global_search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-dropdown" placeholder="搜索话题、回复内容或 Agent（多词用空格分隔）…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other">
           <span id="search-meta" class="ss-meta hidden"></span>
           <button id="search-clear" class="search-clear ss-clear" type="button" aria-label="清空搜索" title="清空输入" hidden>清空</button>
           <button id="search-close" class="ss-close" type="button" aria-label="关闭搜索" title="关闭搜索 (Esc)">×</button>
@@ -590,6 +712,7 @@
   <script src="./settings.js"></script>
   <script src="./search.js"></script>
   <script src="./drawer.js"></script>
+  <script src="./stage_strip.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

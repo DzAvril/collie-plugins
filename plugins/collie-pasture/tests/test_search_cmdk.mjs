@@ -747,3 +747,61 @@ test("5. Topic drawer locateEntryId opens active/archive topics, loads older/act
   const replyTa = footEl.querySelector("textarea");
   assert.ok(replyTa && replyTa._focused, "Normal topic drawer open must keep auto-focus on reply input");
 });
+
+test("6. Search shortcuts (/ and Cmd+K) auto-select existing query text & zone-bar alignment polish", () => {
+  const doc = makeFakeDoc();
+  const sb = makeSandbox(doc);
+  loadScript("static/search.js", sb);
+
+  const modalEl = doc._register("search-modal", doc.createElement("div"));
+  modalEl.classList.add("hidden");
+  const inputEl = doc._register("search-input", doc.createElement("input"));
+  const clearBtn = doc._register("search-clear", doc.createElement("button"));
+  const panelEl = doc._register("search-panel", doc.createElement("div"));
+  const statusEl = doc._register("search-status", doc.createElement("div"));
+  const listEl = doc._register("search-list", doc.createElement("div"));
+  modalEl.append(inputEl, clearBtn, panelEl);
+  panelEl.append(statusEl, listEl);
+
+  const palette = sb.ColliePastureSearch.createSearchPalette({
+    modalEl,
+    inputEl,
+    clearBtn,
+    panelEl,
+    statusEl,
+    listEl,
+    getModel: () => ({ meadowTopics: [], barnTopics: [], liveAgents: [], barnAgents: [] }),
+    onSelect: () => {},
+  });
+
+  // Existing query text is automatically selected on default open() (used by / and Cmd+K)
+  inputEl.value = "已有关键词";
+  inputEl._selected = false;
+  palette.open();
+  assert.equal(inputEl._selected, true, "open() with existing text must auto-select input value");
+
+  // Explicit selectExisting: false still respected if ever requested
+  inputEl._selected = false;
+  palette.close();
+  palette.open({ selectExisting: false });
+  assert.equal(inputEl._selected, false, "explicit selectExisting: false must not select");
+
+  palette.destroy();
+
+  // Verify app.js passes selectExisting: true for BOTH / and Cmd+K shortcuts
+  const appSrc = fs.readFileSync(path.join(ROOT, "static/app.js"), "utf8");
+  const slashIdx = appSrc.indexOf('if (e.key === "/")');
+  assert.ok(slashIdx >= 0, "app.js must handle '/' shortcut");
+  const slashSnippet = appSrc.slice(slashIdx, slashIdx + 200);
+  assert.ok(slashSnippet.includes("selectExisting: true"), "'/' shortcut must open search with selectExisting: true");
+  const cmdkIdx = appSrc.indexOf("shouldTriggerCmdKShortcut");
+  assert.ok(cmdkIdx >= 0, "app.js must handle Cmd+K shortcut");
+  const cmdkSnippet = appSrc.slice(cmdkIdx, cmdkIdx + 200);
+  assert.ok(cmdkSnippet.includes("selectExisting: true"), "Cmd+K shortcut must open search with selectExisting: true");
+
+  // Verify zone-bar alignment & OCD visual polish in style.css
+  const cssSrc = fs.readFileSync(path.join(ROOT, "static/style.css"), "utf8");
+  assert.ok(cssSrc.includes(".zone-bar {\n  position: absolute;\n  top: 56px;"), ".zone-bar must have clean 56px breathing gap below top HUD");
+  assert.ok(cssSrc.includes("font-variant-numeric: tabular-nums;"), ".zone-count must use tabular-nums for crisp digit alignment");
+  assert.ok(cssSrc.includes("box-shadow: 0 0 0 1.5px var(--glass-bg);"), ".zone-corner-dot must have clean halo separation from digits");
+});
